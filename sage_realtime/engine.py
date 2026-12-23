@@ -340,6 +340,15 @@ class Session(SessionOperations):
         """One second, run directly (see step_g)."""
         return self.drive(self.step_g(*args, **kwargs))
 
+    def warm_up_g(self):
+        """Advance only the listener and thinker, without consuming an input unit."""
+        with torch.inference_mode():
+            embeds = self.listener.hear(np.zeros(16000, dtype=np.float32))
+            if embeds is None:
+                raise RuntimeError("the audio front end produced no frames for warm-up")
+            yield from self.thinker.hear_g(embeds)
+            yield from self.thinker.act_g(force="listen")
+
     def step_g(self, waveform: np.ndarray, *, frames=(), results=(), text: str | None = None, interrupt: bool = False, playing: bool = False, near_end: bool | None = None,
              hold: bool = False, ask: str | None = None, before_release=None, allow_result=False, reply_now: bool = False) -> Unit:
         """waveform: one second, float32 at 16 kHz. frames: PIL images seen

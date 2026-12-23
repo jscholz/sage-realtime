@@ -250,7 +250,9 @@ Use the result’s own `held_id` to grant a result from an earlier turn.
   them from 1 (audio resampled to 16 kHz; a second of silence it feeds when the
   client stops streaming has `source: "filler"`, a typed message
   `source: "text"`). Utterance boundaries, units and command application are
-  all expressed in `input_seq`.
+  all expressed in `input_seq`. Model priming is internal. It emits no events
+  and consumes no input seconds. Speech starting at sample 0 of the first
+  input has `input_seq: 1`, `started_seq: 1` and `audio_start_ms: 0`.
 - **`utterance_id`**: assigned when the model's speech detector starts a new
   stretch of the listener's speech (`sage.utterance {utterance_id,
   started_seq}`; `ended_seq` follows). The same id appears on

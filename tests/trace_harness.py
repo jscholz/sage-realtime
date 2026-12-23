@@ -16,6 +16,7 @@ from fastapi import WebSocketDisconnect
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from sage_realtime import dialogue, engine  # noqa: E402
+from sage_realtime.engine import Session as ModelSession  # noqa: E402
 from sage_realtime.server import app, realtime  # noqa: E402
 
 
@@ -47,6 +48,7 @@ class Scenario:
     names: tuple = ()
     assists: str = "server"
     answer_delay: float = 0
+    seeds: tuple = ()  # expected text fragments in held context steps before first input
     trailing: tuple = ()  # extra messages without a model step
 
 
@@ -75,6 +77,9 @@ class Session(engine.SessionOperations):
         self.inbox = engine.ResultInbox(policy="quiet")
         super().__init__(runtime, thinker, inbox=self.inbox, interruption=options.get("interruption"))
 
+    def count_tokens(self, text):
+        return len(text.split())
+
     def expect_reply(self):
         pass
 
@@ -84,9 +89,24 @@ class Session(engine.SessionOperations):
     def close(self):
         pass
 
+    def warm_up_g(self):
+        self.listener = Mock()
+        self.thinker.hear_g = Mock(return_value=iter(()))
+        self.thinker.act_g = Mock(return_value=iter(()))
+        yield from ModelSession.warm_up_g(self)
+        samples, = self.listener.hear.call_args.args
+        assert samples.shape == (16000,) and samples.dtype == np.float32 and not samples.any()
+        self.thinker.hear_g.assert_called_once_with(self.listener.hear.return_value)
+        self.thinker.act_g.assert_called_once_with(force="listen")
+        self.rt.warm_ups.append(self.n)
+
     def step_g(self, samples, *, results, hold, ask, **options):
         yield from ()
-        step = self.rt.steps.popleft()
+        if self.n < len(getattr(self.rt, "seeds", ())):
+            assert hold and self.rt.seeds[self.n] in options["text"]
+            step = Second()
+        else:
+            step = self.rt.steps.popleft()
         if frames := options.get("frames"):
             self.thinker.segment_images.append(frames)
         self.n += 1
@@ -135,7 +155,8 @@ class Service:
         self.cfg = cfg or self.cfg
         self.answer_delay = case.answer_delay
         self.active = set()
-        self.runtime = SimpleNamespace(steps=deque(case.steps), llm=None, details={}, vocoder=SimpleNamespace(voice="fake"))
+        self.runtime = SimpleNamespace(warm_ups=[], seeds=case.seeds, steps=deque(case.steps), llm=None,
+                                       details={}, vocoder=SimpleNamespace(voice="fake"))
         self.store = Mock()
         self.answers = deque(case.answers)
 
@@ -212,6 +233,8 @@ class Socket:
 
     async def feed(self, case, rt):
         options = dict(speak=case.speak, names=case.names)
+        if case.seeds:
+            options["profile"] = dict(agent=dict(name="Guide"), tell_model="seed")
         send = self.inbox.put_nowait
         if case.assists == "client":
             options.update(assists="client", units=True)
@@ -227,7 +250,9 @@ class Socket:
                 if kind == "grant" and command.get("held_id") == "first":
                     held = next(e for e in self.events if e["type"] in ("sage.reply_held", "held"))
                     command["held_id"] = held.get("held_id", held.get("id"))
-                if kind in ("response.cancel", "session.update", "sage.playback"):
+                if kind == "input_audio_buffer.append" and not rt:
+                    continue
+                if kind in ("response.cancel", "session.update", "sage.playback", "conversation.item.create", "input_audio_buffer.append"):
                     send(command)
                 elif kind == "units":
                     if rt:
@@ -259,7 +284,7 @@ class Socket:
         send(None if rt else dict(type="stop"))
 
 
-async def run(case, path, clock, session_factory=Session, cfg=None):
+async def run(case, path, clock, session_factory=Session, cfg=None, batched=False):
     from sage_realtime.server import hosted
 
     ids = count(1)
@@ -269,6 +294,15 @@ async def run(case, path, clock, session_factory=Session, cfg=None):
         reference = hosted.Reference(dict(llm=dict(model="fake"), whisper=dict(model="fake")),
                                      decider_factory=lambda **kw: models, transcriber_factory=lambda **kw: models)
     service = Service(case, reference=reference, cfg=cfg)
+    if batched:
+        from sage_realtime.thinker import drive
+
+        async def run_step(make_generator):
+            await asyncio.sleep(0)  # let the receiver queue input during startup
+            return drive(make_generator(), None)
+
+        service.batcher = Mock()
+        service.run_step = run_step
     models.answers = service.answers
     sock = Socket(service)
     server = app.create_app(service.cfg, service_factory=lambda cfg: service, session_factory=session_factory,
@@ -277,7 +311,10 @@ async def run(case, path, clock, session_factory=Session, cfg=None):
     async with asyncio.timeout(90):
         await asyncio.gather(handler(sock), sock.feed(case, path == "/v1/realtime"))
     trace = service.store.open.return_value
-    trace.close.assert_called_once_with(reason="left" if path == "/v1/realtime" else "stopped", units=len(case.steps), frames_seen=0)
+    expected = service.cfg.get("prime_silence_units", 2) if case.steps else 0
+    assert service.runtime.warm_ups == [len(case.seeds)] * expected
+    total = len(case.steps) + len(case.seeds)
+    trace.close.assert_called_once_with(reason="left" if path == "/v1/realtime" else "stopped", units=total, frames_seen=0)
     for call in trace.event.call_args_list:
         assert call.args[1].get("type") != "assist.error", call
     assert not (models.texts or models.decisions or service.answers or service.runtime.steps), "unused script"

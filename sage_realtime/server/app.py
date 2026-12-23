@@ -713,6 +713,7 @@ class SessionDriver:
                 await self.settings({})
             await self.seed_context(session)
             self.seed = []
+            warm_up_units = opts.policy.prime_silence_units
             receiver = asyncio.create_task(self.transport.receive())
             started = self.clock()
             while True:
@@ -784,6 +785,15 @@ class SessionDriver:
                     if self.hosted:
                         self.hosted.assist.observe_frame(jpeg)
                     frames = [Image.open(io.BytesIO(jpeg)).convert("RGB")]
+                # Context and first-audio profile seeds must precede warm-up.
+                if warm_up_units and source != "filler":
+                    for _ in range(warm_up_units):
+                        if s.batcher is not None:
+                            await s.run_step(session.warm_up_g)
+                        else:
+                            await s.on_gpu(lambda: session.drive(session.warm_up_g()))
+                    warm_up_units = 0
+
                 def timed_step(samples=samples, frames=frames, text=text, seq=message.get("seq")):
                     # waited = from receiving the second to the GPU starting on it (includes
                     # queueing behind other conversations, which happens on the GPU thread)

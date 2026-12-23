@@ -77,6 +77,11 @@ def client_cases():
     first = dict(grant, held_id="first")
     retry = hand("retry", unless_replied_after="item_2")
     return dict(
+        prime_audio=client(VOICE, LISTEN, seeds=("Guide",), speak="never"),
+        prime_text=client(Second(typed=QUESTION, delay=0, controls=(
+            # A partial append makes Realtime text live without stepping audio.
+            dict(type="input_audio_buffer.append", audio=base64.b64encode(bytes(480)).decode()),
+        )), say(ANSWER)),
         cleaned_audio=client(trailing=(
             update(input=dict(echo="raw", cleaned_audio=True)),
             dict(type="input_audio_buffer.append", audio=base64.b64encode(bytes(482)).decode()),
@@ -138,6 +143,18 @@ def client_cases():
                               Second(delay=21, controls=(first,)), LISTEN, answers=(ANSWER,)),
         alignment=client(VOICE, Second(filler=True, delay=1.6), LISTEN),
     )
+
+
+def test_warm_up():
+    history = dict(type="conversation.item.create", item=dict(
+        type="message", content=[dict(type="input_text", text="Earlier note")]))
+    update = dict(type="session.update", session=dict(sage=dict(
+        profile=dict(agent=dict(name="Robin"), tell_model="seed"))))
+    case = Scenario([Second(controls=(history, update)), LISTEN], assists="client",
+                    seeds=("Robin", "Earlier note"))
+    # The harness checks each forced listen and its position relative to the seeds.
+    for count in (0, 1, 4):
+        replay(case, "/v1/realtime", cfg=dict(Service.cfg, prime_silence_units=count))
 
 
 def test_meeting():
@@ -207,6 +224,7 @@ async def hosted_events():
 
 
 def compare(record=False):
+    test_warm_up()
     test_meeting()
     ok = True
     if record:
@@ -235,6 +253,20 @@ def compare(record=False):
                         events = replay(case, path)
                 else:
                     events = replay(case, path)
+            if name in ("prime_audio", "prime_text"):
+                with patch("sage_realtime.echo.available", return_value=True):
+                    for count in (0, 3):
+                        cfg = dict(Service.cfg, prime_silence_units=count)
+                        assert replay(case, path, cfg=cfg, batched=True) == events
+                units = [e for e in events if e["type"] in ("unit", "sage.unit")]
+                assert [u["input_seq"] for u in units] == list(range(1, len(case.steps) + 1))
+                if name == "prime_audio":
+                    assert units[0]["client_samples"] == [0, 24000 if transport == "realtime" else 16000]
+                    assert next(e for e in events if e["type"] == "sage.utterance")["started_seq"] == 1
+                    if transport == "realtime":
+                        assert next(e for e in events if e["type"] == "input_audio_buffer.speech_started")["audio_start_ms"] == 0
+                else:
+                    assert units[-2]["source"] == "text"
             actual = [json.dumps(event, sort_keys=True, ensure_ascii=False) + "\n" for event in events]
             example = TRACES.parents[1] / "docs/protocol/traces" / file.name
             publish = case.assists == "client" and transport == "realtime"
