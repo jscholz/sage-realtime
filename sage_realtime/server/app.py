@@ -53,6 +53,7 @@ from fastapi.staticfiles import StaticFiles
 from sage_protocol import PROTOCOL, Profile
 
 from .. import echo
+from ..conditioning import input_conditioner
 from ..config import ProcessConfig, SessionConfig, resolve, wake_names
 from .store import Store
 from .auth import RedactTokens, accept_socket, access_token
@@ -370,8 +371,8 @@ class SessionDriver:
         self.outcomes = {}
         self.hosted = self.local_events = None
         self.reference = getattr(service, "reference", None)
-        self.playback_lock = asyncio.Lock()
-        self.playback = echo.Playback(24000 if transport.realtime else 16000)
+        self.capture_rate = 24000 if transport.realtime else 16000
+        self._conditioner = None
         self.samples = 0
         self.audio_started = False
         self.initial = hello.get("sage", {})
@@ -396,12 +397,12 @@ class SessionDriver:
         self.seed: list[tuple[str, str]] = [(str(r), str(t)) for r, t in hello.get("context") or []]   # earlier turns (role, text), e.g. after a reconnect
 
     @property
-    def cleaned_audio(self):
-        return self.session_config.cleaned_audio
-
-    @cleaned_audio.setter
-    def cleaned_audio(self, mode):
-        self.session_config = replace(self.session_config, cleaned_audio=mode)
+    def conditioner(self):
+        # Default input need not be constructed before initial negotiation.
+        if self._conditioner is None:
+            opts = self.session_config
+            self._conditioner = input_conditioner(self.capture_rate, opts.capture_mode, opts.cleaned_audio, opts.policy)
+        return self._conditioner
 
     @property
     def owner(self):
@@ -462,12 +463,10 @@ class SessionDriver:
                 oldest = next((k for k, v in self.outcomes.items() if v["status"] != "queued"), None)
                 if oldest is not None:
                     del self.outcomes[oldest]
-        if message["type"] in ("audio", "interrupt"):
-            async with self.playback_lock:
-                if message["type"] == "audio":
-                    self.playback.feed_reference(message["reply_id"], message["samples"])
-                else:
-                    self.playback.flush()
+        if message["type"] == "audio":
+            await self.conditioner.feed_reply(message["reply_id"], message["samples"])
+        elif message["type"] == "interrupt":
+            await self.conditioner.flush()
         self.trace.event("out", message)
         if message["type"] == "sage.command" and self.reference:
             local = message["id"].startswith("local:")
@@ -578,10 +577,8 @@ class SessionDriver:
             return
         if audio:
             try:
-                async with self.playback_lock:
-                    rate = self.playback.rate
-                    self.playback = (echo.EchoCanceller(rate, policy=self.session_config.policy)
-                                     if audio["echo"] == "raw" else echo.Playback(rate))
+                self._conditioner = input_conditioner(
+                    self.capture_rate, audio["echo"], audio.get("cleaned_audio"), self.session_config.policy)
             except Exception:
                 await self.send(dict(type="error", **receipt, code="unsupported_sage_setting",
                                      message="Could not initialize audio processing."), local=local)
@@ -612,8 +609,8 @@ class SessionDriver:
         permit, mute, quiet = d.speech_settings()
         sage = dict(protocol=PROTOCOL, assists=effective, units=self.session_config.units, speak=permit, mute=mute, quiet=quiet)
         sage["input"] = dict(echo=self.session_config.capture_mode)
-        if self.cleaned_audio is not None:
-            sage["input"]["cleaned_audio"] = self.cleaned_audio
+        if self.session_config.cleaned_audio is not None:
+            sage["input"]["cleaned_audio"] = self.session_config.cleaned_audio
         if self.transport.realtime:
             sage["interrupt_response"] = self.session_config.interrupt_response
         if attention is not None or profile:
@@ -632,8 +629,7 @@ class SessionDriver:
             await self.seed_context(session, profile=self.session_config.profile)
 
     async def note_playback(self, report):
-        async with self.playback_lock:
-            accepted = self.playback.note_playback(report)
+        accepted = await self.conditioner.note_playback(report)
         if accepted:
             self.trace.event("client", report)
             if self.hosted:
@@ -793,18 +789,20 @@ class SessionDriver:
     async def run(self) -> str:
         from ..dialogue import Dialogue
         from ..engine import Session
+        from ..interruption import InterruptionPolicy
 
         s, cfg, opts = self.s, self.cfg, self.session_config
         if not hasattr(s.runtime.vocoder, "fork") and s.runtime.vocoder.voice != s.voices[opts.voice]:
             await s.on_gpu(s.runtime.vocoder.set_voice, s.voices[opts.voice])      # original sound stage: one global stream, one conversation
+        interruption = InterruptionPolicy(opts.policy)
         session = await s.on_gpu(self.session_factory or Session, s.runtime, s.prompt, tail=opts.tail, assist_bias=opts.assist_bias, assist_units=cfg.assist_units,
                                  assist_after=cfg.assist_after, assist_min_speech_ms=cfg.assist_min_speech_ms, barge_in=opts.barge_in,
-                                 policy=opts.policy, echo_guard=opts.echo_guard,
+                                 policy=opts.policy, interruption=interruption, echo_guard=opts.echo_guard,
                                  frame_memory=cfg.frame_memory, voice=s.voices[opts.voice], window=tuple(cfg.context_window),
                                  decision=cfg.decision.model_dump(exclude_unset=True) if cfg.decision else None)
         make_dialogue = self.dialogue_factory or Dialogue
         self.dialogue = make_dialogue(session, clock=self.clock, uuid_factory=self.uuid_factory,
-                                      policy=opts.policy, camera=opts.camera,
+                                      policy=opts.policy, interruption=interruption, camera=opts.camera,
                                       immediate_holds=True, tail_interrupt=opts.barge_in)
         receiver = None
         reason = "stopped"
@@ -864,17 +862,17 @@ class SessionDriver:
                 if source == "audio":
                     await self.start_audio(session)
                     if not self.transport.realtime:
-                        raw = samples
-                        samples = self.playback.process(samples, (self.samples, self.samples + len(samples)))
-                        if isinstance(self.playback, echo.EchoCanceller):
-                            message["levels"] = self.playback.prepare_levels(samples, raw)
+                        await self.conditioner.append(samples)
+                        second = await anext(self.conditioner.seconds(), None)
+                        if second is None:
+                            continue
+                        samples, message["levels"] = second
                         if self.hosted:
                             self.hosted.assist.observe_audio(samples.astype("<f4", copy=False).tobytes())
                     start = self.samples
-                    self.samples += 24000 if self.transport.realtime else 16000
+                    self.samples += self.capture_rate
                     span = [start, self.samples]
-                async with self.playback_lock:
-                    self.dialogue.update_playback(self.playback.playing, self.playback.remaining_s, self.playback.offset_evidence)
+                self.dialogue.update_playback(await self.conditioner.snapshot())
                 self.trace.heard(samples)
                 self.trace.event("in", dict(type=message["type"], seq=message.get("seq"), queued=message.get("queued"),
                                             has_frame=bool(message.get("frame")), text=message.get("text")))
@@ -932,6 +930,8 @@ class SessionDriver:
             try:
                 for event in self.dialogue.close_reply():
                     await self.send(event)
+                if not self.transport.realtime:
+                    await self.conditioner.close()
                 await self.send(dict(type="bye", reason=reason))
             except BaseException:                     # also a cancelled task (client gone): carry on closing
                 pass

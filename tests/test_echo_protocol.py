@@ -150,8 +150,9 @@ def aec_conversation():
 
     service = Service(Scenario([]))
     conversation = RealtimeConversation(service, Socket(service), {}, "test")
-    conversation.driver.playback = EchoCanceller()
-    conversation.driver.cleaned_audio = "aec3"
+    from dataclasses import replace
+    driver = conversation.driver
+    driver.session_config = replace(driver.session_config, capture_mode="raw", cleaned_audio="aec3")
     return conversation
 
 
@@ -159,7 +160,7 @@ def test_short_aec3_alignment():
     async def run():
         conversation = aec_conversation()
         driver = conversation.driver
-        aec = driver.playback
+        aec = driver.conditioner.playback
         mic = np.arange(24240, dtype="<i2")
         render = mic.astype(np.float32) / 32768
         aec.feed_reference("reply", render)
@@ -206,30 +207,29 @@ def test_cleaned_backpressure():
 
         sock.send_text = slow_send
         # Force a gap after the first event in the blocked batch.
-        process = driver.playback.process
+        process = driver.conditioner.playback.process
 
         def short(pcm, span):
             clean = process(pcm, span)
             return clean[:-240] if span[0] == 0 else clean
 
-        driver.playback.process = short
+        driver.conditioner.playback.process = short
         sock.inbox.put_nowait(append(np.zeros(24251)))
         sock.inbox.put_nowait(None)
         receive = asyncio.create_task(conversation.receive())
         await asyncio.wait_for(blocked.wait(), 2)
-        assert not driver.playback_lock.locked()
+        assert not driver.conditioner.lock.locked()
         bye = asyncio.create_task(conversation.send(dict(type="bye")))
         await asyncio.sleep(0)
-        assert not driver.playback_lock.locked()
-        async with driver.playback_lock:
-            driver.playback = Playback(24000)
-            driver.cleaned_audio = None
+        assert not driver.conditioner.lock.locked()
+        async with driver.conditioner.lock:
+            assert driver.conditioner.playback.client_cursor == 24251
         resume.set()
         await asyncio.gather(receive, bye)
         assert [e["client_samples"] for e in sock.events] == [
             [0, 23776], [23776, 24016], [24016, 24251]]
         assert driver.queue.get_nowait()["type"] == "audio_started"
-        assert driver.queue.get_nowait()["levels"]["aec"] is False
+        assert driver.queue.get_nowait()["levels"](False)["aec"] is True
 
     asyncio.run(run())
 

@@ -27,6 +27,7 @@ import numpy as np
 import torch
 
 from .config import Policy
+from .interruption import InterruptionPolicy
 from .results import ReadyResult, ResultInbox
 from .routing import SpokenRequestRouter
 from .speech_tokens import SpeechTokenConfig, SpeechTokenModel
@@ -161,9 +162,11 @@ class Runtime:
 class SessionOperations:
     """Conversation state shared by sessions with different step implementations."""
 
-    def __init__(self, rt, thinker, *, inbox=None, use_gate=True, barge_in=True, echo_rms=None, policy=Policy(), echo_guard=True):
+    def __init__(self, rt, thinker, *, inbox=None, use_gate=True, barge_in=True, echo_rms=None,
+                 policy=Policy(), echo_guard=True, interruption=None):
         self.use_gate, self.barge_in = use_gate, barge_in
         self.policy = policy
+        self.interruption = interruption or InterruptionPolicy(policy)
         threshold = policy.echo_guard_rms if echo_rms is None else echo_rms
         self.echo_guard_rms = threshold if echo_guard else 0.
         self.rt, self.thinker = rt, thinker
@@ -218,32 +221,10 @@ class SessionOperations:
                                    reply_in_progress=self.generating)
 
     def gate_input(self, waveform, playing, near_end=None):
-        evidence = {}
-        if self.use_gate:
-            gated = self.rt.gate(waveform)
-            chunk = gated.audio
-            evidence = dict(speech=gated.speech, probability=round(gated.probability, 3), longest_ms=round(gated.longest_ms),
-                            plain_probability=round(gated.plain_probability, 3), plain_ms=round(gated.plain_ms),
-                            rms=round(float(np.sqrt(np.mean(np.asarray(waveform, dtype=np.float32) ** 2))), 5))
-            if playing and gated.speech and near_end is not True and evidence["rms"] < self.echo_guard_rms:
-                chunk = np.zeros_like(chunk)
-                evidence.update(speech=False, echo=True)
-        else:
-            chunk = np.asarray(waveform, dtype=np.float32)
-        p = self.policy
-        speaking = float(np.sqrt(np.mean(chunk**2))) > p.speaking_rms
-        # A late onset may leave only a few unamplified VAD frames.
-        # Require confirmed double talk and substantial surviving audio
-        # before accepting less than the usual 200 ms.
-        min_plain_ms = p.barge_plain_ms
-        if playing and near_end is True and evidence.get("rms", 0) >= p.barge_near_rms:
-            min_plain_ms = p.barge_strong_ms if evidence["plain_probability"] >= p.barge_strong_probability else p.barge_near_ms
-        barged = (self.barge_in and bool(evidence.get("speech"))
-                  and (near_end is True or (near_end is None and evidence["rms"] >= p.barge_rms))
-                  and evidence["plain_probability"] >= p.barge_probability
-                  and evidence["plain_ms"] >= min_plain_ms
-                  and self.generating)
-        return chunk, evidence, speaking, barged
+        gated = self.rt.gate(waveform) if self.use_gate else None
+        return self.interruption.gate(waveform, gated, playing=playing, near_end=near_end,
+                                      generating=self.generating, barge_in=self.barge_in,
+                                      echo_guard_rms=self.echo_guard_rms)
 
 
 class Session(SessionOperations):
@@ -251,7 +232,7 @@ class Session(SessionOperations):
                  video_window: tuple[int, int] = (16000, 12000), speech_seed: int | None = None, seed: int | None = None,
                  tail: str = "spread", speech_end_floor: float = 0.15, assist_bias: float = 0.0, assist_units: int = 3, assist_after: int = 1, assist_min_speech_ms: int = 0,
                  echo_rms: float | None = None, policy: Policy = Policy(), echo_guard: bool = True, barge_in: bool = True,
-                 frames_when: str = "always", route_spoken_requests: bool = True, use_gate: bool = True,
+                 interruption: InterruptionPolicy | None = None, frames_when: str = "always", route_spoken_requests: bool = True, use_gate: bool = True,
                  max_speak_tokens: int = 20, max_query_tokens: int = 256, final_max_tokens: int = 128, fade_end_ms: float = 40.0,
                  add_timestamps: bool = False, allow_interruption: bool = True, decision: dict | None = None,
                  frame_memory: int | None = None, voice: str | None = None, strong_boundary_eos: float = 0.99,
@@ -322,7 +303,8 @@ class Session(SessionOperations):
             thinker = Thinker(rt.llm, rt.tokenizer_file, exact=False, max_speak_tokens=max_speak_tokens, max_query_tokens=max_query_tokens,
                               add_timestamps=add_timestamps, window_high=window[0], window_low=window[1], seed=seed, **(decision or {}))
             super().__init__(rt, thinker, inbox=ResultInbox(policy=admission), use_gate=use_gate,
-                             barge_in=barge_in, echo_rms=echo_rms, policy=policy, echo_guard=echo_guard)
+                             barge_in=barge_in, echo_rms=echo_rms, policy=policy, echo_guard=echo_guard,
+                             interruption=interruption)
             self.thinker.start(system_prompt)
             self.frame_memory = frame_memory
             self.thinker.keep_frames = frame_memory
