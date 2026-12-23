@@ -8,12 +8,12 @@ from inspect import isawaitable, signature
 from time import monotonic
 from uuid import uuid4
 
-from sage_protocol import events as wire
+from ._contract import events as wire
 
 from .audit import configure, evaluate
 from .agent import Agent, Request, answer
 from .decider import Decider
-from .link import RealtimeLink, SageLink, append_event, error_id
+from .link import RealtimeLink, SageLink
 from .self_speech import SelfSpeechFilter
 from .profile import DEFAULT_USER_NAME, Profile
 from .supervisor import CHECK, HANDOFF, Decision, check_question, check_verdict, classify_reply, consult, personal_request
@@ -207,7 +207,7 @@ class Assist:
             raise
 
     def _profile_response(self, event):
-        key = error_id(event)
+        key = wire.error_id(event)
         if not key:
             # Do not treat a queued handshake or unrelated settings as confirmation.
             if getattr(self.link, "profile_receipts", False):
@@ -268,7 +268,7 @@ class Assist:
         if len(pcm) % 2:
             raise ValueError("PCM16 needs whole samples")
         self.observe_audio(pcm)
-        await self.link.send(append_event(pcm))
+        await self.link.send(wire.append_event(pcm))
 
     def observe_audio(self, pcm: bytes):
         """Tee an append already sent by another client, in its original format."""
@@ -522,7 +522,7 @@ class Assist:
                 self.log(event)
                 key = event.get("id")
             else:
-                key = error_id(event)
+                key = wire.error_id(event)
             status = event.get("status")
             if key and key == self._attention_command and (kind == "error" or status == "rejected"):
                 self._attention_turn = None

@@ -9,7 +9,10 @@
           "const": "conversation.item.create"
         },
         "event_id": {
-          "type": "string",
+          "type": [
+            "string",
+            "null"
+          ],
           "minLength": 1
         },
         "item": {
@@ -26,7 +29,8 @@
                   "enum": [
                     "user",
                     "assistant",
-                    "system"
+                    "system",
+                    null
                   ]
                 },
                 "content": {
@@ -117,7 +121,10 @@
           "const": "conversation.item.truncate"
         },
         "event_id": {
-          "type": "string",
+          "type": [
+            "string",
+            "null"
+          ],
           "minLength": 1
         },
         "item_id": {
@@ -147,7 +154,10 @@
           "const": "input_audio_buffer.commit"
         },
         "event_id": {
-          "type": "string",
+          "type": [
+            "string",
+            "null"
+          ],
           "minLength": 1
         }
       },
@@ -162,7 +172,10 @@
           "const": "input_audio_buffer.clear"
         },
         "event_id": {
-          "type": "string",
+          "type": [
+            "string",
+            "null"
+          ],
           "minLength": 1
         }
       },
@@ -177,7 +190,10 @@
           "const": "input_audio_buffer.append"
         },
         "event_id": {
-          "type": "string",
+          "type": [
+            "string",
+            "null"
+          ],
           "minLength": 1
         },
         "audio": {
@@ -196,7 +212,10 @@
           "const": "sage.playback"
         },
         "event_id": {
-          "type": "string",
+          "type": [
+            "string",
+            "null"
+          ],
           "minLength": 1
         },
         "reply_id": {
@@ -247,7 +266,10 @@
           "type": "boolean"
         },
         "unless_replied_after": {
-          "type": "string",
+          "type": [
+            "string",
+            "null"
+          ],
           "minLength": 1
         },
         "ttl_ms": {
@@ -273,7 +295,10 @@
           "minLength": 1
         },
         "correction_of": {
-          "type": "string",
+          "type": [
+            "string",
+            "null"
+          ],
           "minLength": 1
         },
         "query": {
@@ -299,7 +324,10 @@
           "maximum": 600000
         },
         "call_id": {
-          "type": "string",
+          "type": [
+            "string",
+            "null"
+          ],
           "minLength": 1
         }
       },
@@ -378,7 +406,10 @@
           "const": "sage.frames.clear"
         },
         "event_id": {
-          "type": "string",
+          "type": [
+            "string",
+            "null"
+          ],
           "minLength": 1
         }
       },
@@ -393,7 +424,10 @@
           "const": "sage.keepalive"
         },
         "event_id": {
-          "type": "string",
+          "type": [
+            "string",
+            "null"
+          ],
           "minLength": 1
         }
       },
@@ -408,14 +442,20 @@
           "const": "response.create"
         },
         "event_id": {
-          "type": "string",
+          "type": [
+            "string",
+            "null"
+          ],
           "minLength": 1
         },
         "sage": {
           "type": "object",
           "properties": {
             "held_id": {
-              "type": "string",
+              "type": [
+                "string",
+                "null"
+              ],
               "minLength": 1
             }
           }
@@ -432,7 +472,10 @@
           "const": "response.cancel"
         },
         "event_id": {
-          "type": "string",
+          "type": [
+            "string",
+            "null"
+          ],
           "minLength": 1
         }
       },
@@ -447,26 +490,41 @@
           "const": "session.update"
         },
         "event_id": {
-          "type": "string",
+          "type": [
+            "string",
+            "null"
+          ],
           "minLength": 1
         },
         "session": {
           "type": "object",
           "properties": {
             "audio": {
-              "type": "object",
+              "type": [
+                "object",
+                "null"
+              ],
               "properties": {
                 "input": {
-                  "type": "object",
+                  "type": [
+                    "object",
+                    "null"
+                  ],
                   "properties": {
                     "turn_detection": {
-                      "type": "object",
+                      "type": [
+                        "object",
+                        "null"
+                      ],
                       "properties": {
                         "interrupt_response": {
                           "type": "boolean"
                         },
                         "create_response": {
-                          "type": "boolean"
+                          "type": [
+                            "boolean",
+                            "null"
+                          ]
                         }
                       }
                     },
@@ -494,13 +552,19 @@
               }
             },
             "turn_detection": {
-              "type": "object",
+              "type": [
+                "object",
+                "null"
+              ],
               "properties": {
                 "interrupt_response": {
                   "type": "boolean"
                 },
                 "create_response": {
-                  "type": "boolean"
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
                 }
               }
             },
@@ -508,7 +572,10 @@
               "type": "object",
               "properties": {
                 "protocol": {
-                  "const": "sage.2"
+                  "enum": [
+                    "sage.2",
+                    null
+                  ]
                 },
                 "interrupt_response": {
                   "type": "boolean"
@@ -591,7 +658,10 @@
                   "additionalProperties": false
                 },
                 "names": {
-                  "type": "array",
+                  "type": [
+                    "array",
+                    "null"
+                  ],
                   "items": {
                     "type": "string"
                   }

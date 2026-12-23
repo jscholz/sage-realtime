@@ -47,6 +47,35 @@ async def capture():
     return sent
 
 
+def test_nullable_fields():
+    handover = dict(type="sage.handover", event_id="h", query="question")
+    inject = dict(type="sage.inject", event_id="i", query="question", content="answer")
+    grant = dict(type="response.create", event_id="r", sage=dict(held_id=None))
+    message = dict(type="message", role=None, content=[dict(type="input_text", text="hello")])
+    valid = [
+        dict(handover, utterance_id=None, unless_replied_after=None),
+        dict(inject, utterance_id=None, call_id=None, correction_of=None),
+        grant,
+        dict(type="conversation.item.create", event_id=None, item=message),
+    ]
+    for session in (dict(turn_detection=None), dict(turn_detection=dict(create_response=None)),
+                    dict(audio=None), dict(audio=dict(input=None)),
+                    dict(audio=dict(input=dict(turn_detection=None, transcription=None))),
+                    dict(sage=dict(protocol=None, names=None))):
+        valid.append(dict(type="session.update", session=session))
+    invalid = [
+        dict(handover, event_id=None), dict(handover, ttl_ms=None), dict(handover, unless_replied=None),
+        dict(inject, expires_ms=None), dict(inject, status=None),
+        dict(type="session.update", session=dict(sage=dict(profile=None))),
+        dict(type="session.update", session=dict(audio=dict(input=dict(turn_detection=False)))),
+        dict(type="conversation.item.create", item=dict(type="function_call_output", call_id=None, output="")),
+    ]
+    for value in ("", 1):
+        invalid.extend([dict(handover, unless_replied_after=value), dict(inject, call_id=value),
+                        dict(inject, correction_of=value), dict(grant, sage=dict(held_id=value))])
+    validate("client", valid, invalid)
+
+
 def test_protocol():
     sent = asyncio.run(capture())
     assert len(sent) == 13 and all(e["event_id"] for e in sent)
@@ -72,5 +101,6 @@ def test_protocol():
 
 
 if __name__ == "__main__":
+    test_nullable_fields()
     test_protocol()
     print("PASS")

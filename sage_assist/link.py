@@ -6,8 +6,7 @@ from typing import Protocol
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from sage_protocol import events as wire
-from sage_protocol.events import append_event, error_id
+from ._contract import events as wire
 
 
 class SageLink(Protocol):
@@ -86,7 +85,7 @@ class RealtimeLink:
                 if event.get("type") == wire.SAGE_COMMAND:
                     key = event.get("id")
                 elif event.get("type") == wire.ERROR:
-                    key = error_id(event)
+                    key = wire.error_id(event)
                 if key:
                     async with self.changed:
                         self.outcomes.pop(key, None)
@@ -118,7 +117,7 @@ class RealtimeLink:
         await self.socket.send(json.dumps({"event_id": uuid4().hex, **event}))
 
     async def append(self, pcm: bytes) -> None:
-        await self.send(append_event(pcm))
+        await self.send(wire.append_event(pcm))
 
     async def wait(self, event_id: str, *, final: bool = True, timeout_s: float = 17) -> dict:
         """Wait for a receipt, skipping queued acknowledgements by default."""

@@ -1,7 +1,7 @@
 """Frame session data for assist prompts."""
 import json
 
-from sage_protocol.profile import DEFAULT_USER_NAME, Profile, clean
+from ._contract import DEFAULT_USER_NAME, Profile, clean
 
 
 def prompt(template, profile):

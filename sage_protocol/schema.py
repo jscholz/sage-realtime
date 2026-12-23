@@ -4,6 +4,7 @@ from .profile import MAX_NAME, MAX_ALIASES, MAX_TEXT
 
 STRING = {"type": "string"}
 ID = {"type": "string", "minLength": 1}
+OPTIONAL_ID = dict(ID, type=["string", "null"])
 NULLABLE = {"type": ["string", "null"]}
 BOOL = {"type": "boolean"}
 COUNT = {"type": "integer", "minimum": 0}
@@ -24,7 +25,8 @@ def obj(optional=(), **fields):
 
 
 def client(kind, optional=(), **fields):
-    return obj(optional, type={"const": kind}, event_id=ID, **fields)
+    event_id = OPTIONAL_ID if "event_id" in optional else ID
+    return obj(optional, type={"const": kind}, event_id=event_id, **fields)
 
 
 def server(event_type, optional=(), **fields):
@@ -43,9 +45,13 @@ def schemas():
     source = {"oneOf": [obj(kind={"const": "model"}), obj(kind={"const": "result"}, call_id=ID),
                         obj(("command_id",), kind={"const": "inject"}, command_id=ID)]}
     seconds = dict(type="number", minimum=0)
-    detection = obj(("interrupt_response", "create_response"), interrupt_response=BOOL, create_response=BOOL)
-    audio = obj(("input",), input=obj(("turn_detection", "transcription"), turn_detection=detection,
-                                      transcription={"oneOf": [obj(model=ID), {"type": "null"}]}))
+    detection = obj(("interrupt_response", "create_response"), interrupt_response=BOOL, create_response={"type": ["boolean", "null"]})
+    detection["type"] = ["object", "null"]
+    audio_input = obj(("turn_detection", "transcription"), turn_detection=detection,
+                      transcription={"oneOf": [obj(model=ID), {"type": "null"}]})
+    audio_input["type"] = ["object", "null"]
+    audio = obj(("input",), input=audio_input)
+    audio["type"] = ["object", "null"]
     short = dict(STRING, maxLength=MAX_NAME)
     text = dict(STRING, maxLength=MAX_TEXT)
     agent = obj(("aliases",), name=dict(short, minLength=1),
@@ -58,7 +64,7 @@ def schemas():
         fields["additionalProperties"] = False
     part = {"oneOf": [obj(type=choices("input_text", "text", "output_text"), text=STRING),
                       obj(type=choices("input_image"), image_url=ID)]}
-    message = obj(("role",), type=choices("message"), role=choices("user", "assistant", "system"),
+    message = obj(("role",), type=choices("message"), role=choices("user", "assistant", "system", None),
                   content=dict(type="array", items=part, minItems=1))
     output = obj(type=choices("function_call_output"), call_id=ID, output=STRING)
     yield "client", [
@@ -70,18 +76,18 @@ def schemas():
         client(wire.SAGE_PLAYBACK, ("event_id", "queued_ms"), reply_id=ID, at_sample=COUNT,
                played_ms=seconds, queued_ms=seconds),
         client(wire.SAGE_HANDOVER, ("utterance_id", "unless_replied", "unless_replied_after", "ttl_ms"),
-               query=ID, utterance_id=NULLABLE, unless_replied=BOOL, unless_replied_after=ID, ttl_ms=dict(COUNT, maximum=600000)),
-        client(wire.SAGE_INJECT, ("status", "utterance_id", "expires_ms", "call_id", "correction_of"), correction_of=ID, query=ID, content=ID, status=STRING,
-               utterance_id=NULLABLE, expires_ms=dict(COUNT, maximum=600000), call_id=ID),
+               query=ID, utterance_id=NULLABLE, unless_replied=BOOL, unless_replied_after=OPTIONAL_ID, ttl_ms=dict(COUNT, maximum=600000)),
+        client(wire.SAGE_INJECT, ("status", "utterance_id", "expires_ms", "call_id", "correction_of"), correction_of=OPTIONAL_ID, query=ID, content=ID, status=STRING,
+               utterance_id=NULLABLE, expires_ms=dict(COUNT, maximum=600000), call_id=OPTIONAL_ID),
         client(wire.SAGE_QUIET, on=BOOL), client(wire.SAGE_MUTE, on=BOOL), client(wire.SAGE_CANCEL, target=ID),
         client(wire.SAGE_FRAMES_CLEAR, ("event_id",)), client(wire.SAGE_KEEPALIVE, ("event_id",)),
-        client(wire.RESPONSE_CREATE, ("sage", "event_id"), sage=obj(("held_id",), held_id=ID)),
+        client(wire.RESPONSE_CREATE, ("sage", "event_id"), sage=obj(("held_id",), held_id=OPTIONAL_ID)),
         client(wire.RESPONSE_CANCEL, ("event_id",)),
         client(wire.SESSION_UPDATE, ("event_id",), session=obj(("audio", "turn_detection", "sage"),
                audio=audio, turn_detection=detection,
                sage=obj((*settings, "attention_s", "names", "profile", "protocol", "interrupt_response"),
-                        protocol=protocol, interrupt_response=BOOL, attention_s=seconds,
-                        profile=profile, names=dict(type="array", items=STRING), **settings))),
+                        protocol=choices(wire.PROTOCOL, None), interrupt_response=BOOL, attention_s=seconds,
+                        profile=profile, names=dict(type=["array", "null"], items=STRING), **settings))),
     ]
     probability = dict(type="number", minimum=0, maximum=1)
     detector = dict(playout_offset_ms=dict(type="number"), playout_offset_reports=COUNT,
