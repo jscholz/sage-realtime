@@ -8,7 +8,8 @@ import json
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from trace_harness import Models, Scenario, Second, replay
+import protocol_schema
+from trace_harness import Models, Scenario, Second, Service, realtime, replay
 
 TRACES = Path(__file__).with_name("traces")
 QUESTION = "What is the capital of France?"
@@ -190,12 +191,33 @@ def test_meeting():
                 assert not any(e["type"] == "sage.reply_dropped" and e["held_id"] == offer["held_id"] for e in events)
 
 
+async def hosted_events():
+    """Exercise infrequent adapter events without waiting for a real idle timeout."""
+    events = []
+    link = Mock(offer=events.append)
+    service = Service(Scenario([]))
+    service.reference = Mock()
+    with patch("sage_realtime.echo.available", return_value=True):
+        adapter = realtime.LocalEvents(link, service, "example", "default", 24000)
+    await adapter.send(dict(type="context_trimmed", dropped_items=1, kept_items=2, kept_tokens=24))
+    await adapter.send(dict(type="heard", utterance_id="utt_1", text=QUESTION))
+    await adapter.send(dict(type="idle_warning", seconds_left=10))
+    await adapter.send(dict(type="bye", reason="idle"))
+    return events
+
+
 def compare(record=False):
     test_meeting()
     ok = True
     if record:
-        import protocol_schema
         protocol_schema.write()
+    emitted = asyncio.run(hosted_events())
+    published = {e["type"] for e in emitted}
+    extra = protocol_schema.ROOT / "traces/hosted_events.realtime.jsonl"
+    lines = "".join(json.dumps(event, sort_keys=True) + "\n" for event in emitted)
+    if record:
+        extra.write_text(lines, encoding="utf-8")
+    assert extra.read_text(encoding="utf-8") == lines
     for name, case in {**scenarios(), **client_cases()}.items():
         for transport, path in (("ws", "/ws"), ("realtime", "/v1/realtime")):
             if name in ("held_timeout", "result_timeout") and transport == "realtime":
@@ -216,6 +238,10 @@ def compare(record=False):
             actual = [json.dumps(event, sort_keys=True, ensure_ascii=False) + "\n" for event in events]
             example = TRACES.parents[1] / "docs/protocol/traces" / file.name
             publish = case.assists == "client" and transport == "realtime"
+            if transport == "realtime":
+                emitted.extend(events)
+                if publish:
+                    published.update(e["type"] for e in events)
             if record:
                 TRACES.mkdir(exist_ok=True)
                 file.write_text("".join(actual), encoding="utf-8")
@@ -230,6 +256,9 @@ def compare(record=False):
             if actual != expected:
                 ok = False
                 print("".join(difflib.unified_diff(expected, actual, file.name, "replay")))
+    protocol_schema.validate("server", emitted)
+    types = {e["properties"]["type"]["const"] for e in dict(protocol_schema.schemas())["server"]}
+    assert published == types, published ^ types
     return ok
 
 

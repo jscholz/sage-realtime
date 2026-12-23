@@ -6,6 +6,174 @@
       "type": "object",
       "properties": {
         "type": {
+          "const": "conversation.item.create"
+        },
+        "event_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "item": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "enum": [
+                    "message"
+                  ]
+                },
+                "role": {
+                  "enum": [
+                    "user",
+                    "assistant",
+                    "system"
+                  ]
+                },
+                "content": {
+                  "type": "array",
+                  "items": {
+                    "oneOf": [
+                      {
+                        "type": "object",
+                        "properties": {
+                          "type": {
+                            "enum": [
+                              "input_text",
+                              "text",
+                              "output_text"
+                            ]
+                          },
+                          "text": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "type",
+                          "text"
+                        ]
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "type": {
+                            "enum": [
+                              "input_image"
+                            ]
+                          },
+                          "image_url": {
+                            "type": "string",
+                            "minLength": 1
+                          }
+                        },
+                        "required": [
+                          "type",
+                          "image_url"
+                        ]
+                      }
+                    ]
+                  },
+                  "minItems": 1
+                }
+              },
+              "required": [
+                "type",
+                "content"
+              ]
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "enum": [
+                    "function_call_output"
+                  ]
+                },
+                "call_id": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "output": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "call_id",
+                "output"
+              ]
+            }
+          ]
+        }
+      },
+      "required": [
+        "type",
+        "item"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "conversation.item.truncate"
+        },
+        "event_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "item_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "content_index": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "audio_end_ms": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "type",
+        "item_id",
+        "content_index",
+        "audio_end_ms"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "input_audio_buffer.commit"
+        },
+        "event_id": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "type"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "input_audio_buffer.clear"
+        },
+        "event_id": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "type"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
           "const": "input_audio_buffer.append"
         },
         "event_id": {
@@ -296,8 +464,30 @@
                       "properties": {
                         "interrupt_response": {
                           "type": "boolean"
+                        },
+                        "create_response": {
+                          "type": "boolean"
                         }
                       }
+                    },
+                    "transcription": {
+                      "oneOf": [
+                        {
+                          "type": "object",
+                          "properties": {
+                            "model": {
+                              "type": "string",
+                              "minLength": 1
+                            }
+                          },
+                          "required": [
+                            "model"
+                          ]
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
                     }
                   }
                 }
@@ -308,12 +498,21 @@
               "properties": {
                 "interrupt_response": {
                   "type": "boolean"
+                },
+                "create_response": {
+                  "type": "boolean"
                 }
               }
             },
             "sage": {
               "type": "object",
               "properties": {
+                "protocol": {
+                  "const": "sage.2"
+                },
+                "interrupt_response": {
+                  "type": "boolean"
+                },
                 "attention_s": {
                   "type": "number",
                   "minimum": 0
@@ -330,35 +529,44 @@
                       "properties": {
                         "name": {
                           "type": "string",
+                          "maxLength": 64,
                           "minLength": 1
                         },
                         "aliases": {
                           "type": "array",
                           "items": {
-                            "type": "string"
-                          }
+                            "type": "string",
+                            "maxLength": 64
+                          },
+                          "maxItems": 8
                         }
                       },
                       "required": [
                         "name"
-                      ]
+                      ],
+                      "additionalProperties": false
                     },
                     "user": {
                       "type": "object",
                       "properties": {
                         "name": {
-                          "type": "string"
+                          "type": "string",
+                          "maxLength": 64
                         },
                         "role": {
-                          "type": "string"
+                          "type": "string",
+                          "maxLength": 64
                         }
-                      }
+                      },
+                      "additionalProperties": false
                     },
                     "abilities": {
-                      "type": "string"
+                      "type": "string",
+                      "maxLength": 1000
                     },
                     "about": {
-                      "type": "string"
+                      "type": "string",
+                      "maxLength": 1000
                     },
                     "tell_model": {
                       "enum": [
@@ -373,12 +581,14 @@
                       ]
                     },
                     "notes": {
-                      "type": "string"
+                      "type": "string",
+                      "maxLength": 1000
                     }
                   },
                   "required": [
                     "agent"
-                  ]
+                  ],
+                  "additionalProperties": false
                 },
                 "names": {
                   "type": "array",

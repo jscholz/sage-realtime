@@ -13,8 +13,9 @@ demo = ["soundfile>=0.13"]
 whisper = ["faster-whisper==1.2.1"]
 
 [tool.setuptools]
-packages = ["sage_assist"]
-package-dir = {sage_assist = "."}
+# The local sage_protocol symlink lets standalone source builds include the shared files.
+packages = ["sage_assist", "sage_protocol"]
+package-dir = {sage_assist = ".", sage_protocol = "sage_protocol"}
 
 [tool.setuptools.package-data]
 sage_assist = ["prompts/*.txt"]

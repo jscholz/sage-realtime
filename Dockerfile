@@ -10,6 +10,7 @@ ENV UV_LINK_MODE=copy UV_COMPILE_BYTECODE=1 PYTHONUNBUFFERED=1 HOME=/tmp
 # Less fragmentation: several conversations allocate and free caches of different sizes.
 ENV PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 COPY pyproject.toml uv.lock ./
+COPY --chmod=a+rX sage_protocol ./sage_protocol
 COPY --chmod=a+rX sage_assist ./sage_assist
 RUN uv sync --frozen --extra assist-whisper --no-install-project --no-dev
 COPY --chmod=a+rX sage_realtime ./sage_realtime

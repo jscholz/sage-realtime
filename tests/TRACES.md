@@ -64,9 +64,15 @@ Realtime supplies filler when input pauses. The long held and grant timeout
 cases use /ws so the clock can advance without extra model steps. The
 alignment case uses Realtime to check filler and sample counts.
 
-Recording also writes the schemas from `tests/protocol_schema.py` and copies
-client-assist Realtime goldens to `docs/protocol/traces/`. A normal replay
-checks those copies and the event sequence on both routes.
+Recording writes the schemas from `sage_protocol/schema.py` and copies
+client-assist Realtime goldens to `docs/protocol/traces/`. The additional
+`hosted_events.realtime.jsonl` example exercises the hosted adapter directly
+for context trimming, transcription, idle warning and session ending.
+
+Normal replay checks published copies, schema drift, all Realtime outputs
+and event order. Run `python tests/test_protocol.py` for serialized Assist
+and Bench requests and negative cases. Schema checks use the test-only
+`jsonschema>=4.4` package in the test interpreter or in `python3` on PATH.
 
 ## Step 4
 

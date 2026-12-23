@@ -1,11 +1,13 @@
 """One ordered stream and command receipts for one sage.2 session."""
 import asyncio
-import base64
 import json
 from collections.abc import AsyncIterator
 from typing import Protocol
 from urllib.parse import urlsplit
 from uuid import uuid4
+
+from sage_protocol import events as wire
+from sage_protocol.events import append_event, error_id
 
 
 class SageLink(Protocol):
@@ -15,16 +17,6 @@ class SageLink(Protocol):
 
     async def send(self, event: dict) -> None: ...
     async def aclose(self) -> None: ...
-
-
-def error_id(event):
-    detail = event.get("error")
-    nested = detail.get("event_id") if isinstance(detail, dict) else None
-    return nested or event.get("event_id")
-
-
-def append_event(pcm: bytes) -> dict:
-    return dict(type="input_audio_buffer.append", audio=base64.b64encode(pcm).decode())
 
 
 class RealtimeLink:
@@ -57,10 +49,10 @@ class RealtimeLink:
             async with asyncio.timeout(30):
                 created = await link._receive()
                 sage = created.get("session", {}).get("sage", {})
-                if sage.get("protocol") != "sage.2" or "client" not in sage.get("assists", []):
+                if sage.get("protocol") != wire.PROTOCOL or "client" not in sage.get("assists", []):
                     raise ValueError("Server needs sage.2 client assists")
                 requested = dict(settings, assists="client", units=True)
-                await link.send(dict(type="session.update", session=dict(sage=requested)))
+                await link.send(dict(type=wire.SESSION_UPDATE, session=dict(sage=requested)))
                 updated = await link._receive()
                 actual = updated.get("session", {}).get("sage", {})
                 if "profile" in requested:
@@ -91,9 +83,9 @@ class RealtimeLink:
             while True:
                 event = await self._receive()
                 key = None
-                if event.get("type") == "sage.command":
+                if event.get("type") == wire.SAGE_COMMAND:
                     key = event.get("id")
-                elif event.get("type") == "error":
+                elif event.get("type") == wire.ERROR:
                     key = error_id(event)
                 if key:
                     async with self.changed:
@@ -133,7 +125,7 @@ class RealtimeLink:
         async with asyncio.timeout(timeout_s), self.changed:
             while True:
                 outcome = self.outcomes.get(event_id)
-                if outcome and outcome.get("type") == "error":
+                if outcome and outcome.get("type") == wire.ERROR:
                     raise ValueError(outcome.get("error"))
                 if outcome and (not final or outcome["status"] != "queued"):
                     return outcome
@@ -144,7 +136,7 @@ class RealtimeLink:
     async def command(self, event: dict, *, final: bool = True, timeout_s: float | None = None) -> dict:
         event = {"event_id": uuid4().hex, **event}
         if timeout_s is None:
-            ttl = event.get("expires_ms", 600000) if event.get("type") == "sage.inject" else event.get("ttl_ms", 12000)
+            ttl = event.get("expires_ms", 600000) if event.get("type") == wire.SAGE_INJECT else event.get("ttl_ms", 12000)
             timeout_s = ttl / 1000 + 5
         async with asyncio.timeout(timeout_s):
             await self.send(event)
