@@ -52,16 +52,16 @@ class Wanted:
 
 class Dialogue:
     def __init__(self, session, *, camera: bool = False, tail_interrupt: bool = True, tail_interrupt_rms: float = 0.01, result_playback_slack: float = 0.5,
-                 max_pending_requests: int = 4, immediate_holds=False, clock=time.monotonic, new_id=None):
+                 max_pending_requests: int = 4, immediate_holds=False, tail_min_remaining=0.0, clock=time.monotonic, new_id=None, uuid_factory=uuid.uuid4):
         self.tail_interrupt = tail_interrupt       # off with the page's "Voice interrupts it": then only the model ends its replies
         self.session, self.camera, self.clock = session, camera, clock
         self.tail_interrupt_rms, self.result_playback_slack, self.max_pending = tail_interrupt_rms, result_playback_slack, max_pending_requests
-        self.new_id = new_id or (lambda: "task_" + uuid.uuid4().hex[:10])
+        self.new_id = new_id or (lambda: "task_" + uuid_factory().hex[:10])
         self.epoch = 0
         self.reported_playing = None
         self.reported_remaining = None             # seconds of the reply the client has yet to play (reports)
         self.tail_min_clean = 0.02                 # raw (AEC) sessions: cleaned level a tail cut needs
-        self.tail_min_remaining = 0.0              # server setting tail_min_remaining_s: don't tail-cut a reply's last moment
+        self.tail_min_remaining = tail_min_remaining              # server setting tail_min_remaining_s: don't tail-cut a reply's last moment
         self.playout_evidence = {}
         self.play_until = 0.0                  # when everything sent so far will have been played
         self.ready: list[ReadyResult] = []     # backend answers not yet handed to the model
@@ -81,7 +81,6 @@ class Dialogue:
         self.calls = {}           # pending call id -> utterance id
         self.deadlines = {}
         self.result_uids = {}
-        self.inbox = getattr(session, "inbox", None)
         self.interrupt_sent = False
         self.correction_grant = None
         self.granted_turns = {}
@@ -106,8 +105,20 @@ class Dialogue:
         self.grant_ttl = 8.0                   # a grant the model does not use within this many seconds lapses
         self.held: dict | None = None          # {id, at, utterance_id}: the model wanted to reply while it may not
         self.held_ttl = 20.0                   # seconds a held reply stays offered
-        self.new_hold_id = lambda: "held_" + uuid.uuid4().hex[:10]
+        self.new_hold_id = lambda: "held_" + uuid_factory().hex[:10]
         self.immediate_holds = immediate_holds  # report replacement on the speech onset itself
+
+    def update_playback(self, playing, remaining, offset_evidence):
+        self.reported_playing = playing
+        self.reported_remaining = remaining
+        self.playout_evidence = offset_evidence(self.reply["reply_id"]) if self.reply else {}
+
+    def close_reply(self):
+        return [self.finish("cancelled", "session_closed")] if self.reply else []
+
+    def configure_interruption(self, allowed, barge_in):
+        self.tail_interrupt = allowed and barge_in
+        self.session.configure_interruption(allowed=allowed, barge_in=self.tail_interrupt)
 
     def cancel(self, cause="response_cancel") -> list[dict]:
         """Flush playback now and reset the model at the next step."""
@@ -144,7 +155,7 @@ class Dialogue:
         if permit == "always" and self.held:
             out.append(dict(type="held_dropped", id=self.held["id"], reason="replaced"))
             self.held = None
-        if permit != "always" and (self.reply or self._replying()) and not self.cancelled:
+        if permit != "always" and (self.reply or self.session.generating) and not self.cancelled:
             out.extend(self.cancel("speak_withdrawn"))
 
         return out
@@ -199,6 +210,102 @@ class Dialogue:
             if not quiet:
                 self.session.expect_reply()
 
+    def _enqueue_events(self):
+        # A slow receipt can cross a deadline. Check coverage and expiry
+        # when the caller drains events after acknowledging the enqueue.
+        yield from self.expire()
+
+    def enqueue_handover(self, key, query, uid, deadline, *, ttl=12, unless_replied=False, after=None):
+        """Queue once per command. Distinct commands may repeat a query."""
+        if after is not None and after not in self.reply_order:
+            return "invalid_command", []
+        if any(w.id == key for w in self.wanted):
+            return "queued", []
+        if len(self.wanted) >= QUEUE_LIMIT:
+            return "queue_full", []
+        self.wanted.append(Wanted(key, query[:1000], uid, deadline, unless_replied, after, ttl))
+        return "queued", self._enqueue_events()
+
+    def enqueue_injection(self, key, query, content, status, uid, deadline, *, call=None, correction=None, after=None):
+        if after is not None and after not in self.reply_order:
+            return "invalid_command", []
+        if not isinstance(content, str) or not content.strip():
+            return "invalid_command", []
+        if self.mute:
+            return "muted", []
+        if call is not None and (not isinstance(call, str) or call not in self.pending):
+            return "unknown_call", []
+        if correction is not None and (not isinstance(correction, str) or not correction or not uid):
+            return "invalid_command", []
+        if not self.inject(key, query[:1000], content[:700], status, uid, deadline, call, correction):
+            return "queue_full", []
+        return "queued", self._enqueue_events()
+
+    def request_grant(self, held_id):
+        if self.mute or self.quiet:
+            return ("muted" if self.mute else "quiet"), []
+        if self.permit == "always":
+            return "not_needed", []
+        events, reason = self.grant_offer(held_id)
+        return reason or "applied", events
+
+    def speech_settings(self):
+        return self.permit, self.mute, self.quiet
+
+    def change_quiet(self, on):
+        changed = self.quiet != on
+        self.supervise(quiet=on)
+        return changed, []
+
+    def change_mute(self, on):
+        changed = self.mute != on
+        return changed, self.set_mute(on)
+
+    def change_permissions(self, permit, mute):
+        changed = self.permit != permit or mute != self.mute
+        events = self.set_mute(mute) if mute != self.mute else []
+        return changed, events + self.set_permit(permit)
+
+    def accept_result(self, task_id, query, content, status="ok"):
+        if task_id not in self.pending:
+            return "ignored", []
+        self.offer(task_id, query, content, status)
+        return "applied", []
+
+    def accept_output(self, task_id, decode):
+        """Decode only live calls, after dispatch on the conversation queue."""
+        query = self.pending.get(task_id)
+        if query is None:
+            return None, []
+        content, status = decode()
+        self.offer(task_id, query, content, status)
+        return (content, status), []
+
+    def stop_reply(self):
+        if self.reply or self.queued() or self.session.generating:
+            return "applied", self.cancel()
+        return "ignored", []
+
+    def cancel_target(self, target, *, command_id=None, call_id=None):
+        if self.reply and target == self.reply["reply_id"]:
+            return "applied", self.cancel("sage_cancel")
+        # Direct callers have no wire receipt cache.
+        if command_id is None:
+            command_id = target
+            call_id = next((k for k, w in self.handovers.items() if w.id == target), target)
+        if any(w.id == command_id for w in self.wanted) or "inject:" + command_id in self.injects:
+            self.revoke(command_id)
+            return "applied", [dict(type="sage.command", id=command_id, status="cancelled")]
+        if call_id not in self.pending:
+            return "not_queued", []
+        handover = self.handovers.pop(call_id, None)
+        self._remove_call(call_id)
+        self.authorized.pop(call_id, None)
+        events = []
+        if handover:
+            events.append(dict(type="sage.command", id=handover.id, status="cancelled", call_id=call_id))
+        return "applied", events
+
     def offer(self, task_id: str, query: str, content: str, status: str = "ok") -> None:
         uid = self.resolve(task_id)
         if self.full():
@@ -217,22 +324,23 @@ class Dialogue:
             now = self.clock()
             if granted is not None and now < granted + ttl + CALL_TIMEOUT and now < self.deadlines[task_id]:
                 self.authorized[task_id] = now + 60
+        return self._remove_call(task_id)
+
+    def _remove_call(self, task_id):
         self.pending.pop(task_id, None)
         self.deadlines.pop(task_id, None)
         return self.calls.pop(task_id, None)
 
     def full(self):
         # Reserve room for every outstanding answer.
-        return len(self.pending) + len(self.ready) + (len(self.inbox.ready) if self.inbox else 0) >= QUEUE_LIMIT
+        return len(self.pending) + len(self.ready) + self.session.result_count() >= QUEUE_LIMIT
 
     def park(self):
-        if self.inbox and self.inbox.ready:
-            self.ready[:0] = self.inbox.ready
-            self.inbox.ready.clear()
+        self.ready[:0] = self.session.take_results()
 
     def discard(self, key):
-        for queue in (self.ready, self.inbox.ready if self.inbox else []):
-            queue[:] = [r for r in queue if r.task_id != key]
+        self.ready[:] = [r for r in self.ready if r.task_id != key]
+        self.session.discard_result(key)
         self.kept.discard(key)
         self.ready_at.pop(key, None)
         self.offered.discard(key)
@@ -276,7 +384,7 @@ class Dialogue:
         self.mute = on
         out = []
         if on:
-            if self.reply or self._replying() or self.queued():
+            if self.reply or self.session.generating or self.queued():
                 out.extend(self.cancel("mute"))
             self.park()
             self.granted = False
@@ -361,12 +469,7 @@ class Dialogue:
 
     def step(self, *args, **kwargs) -> list[dict]:
         """One second, run directly (see step_g)."""
-        from .thinker import drive
-
-        return drive(self.step_g(*args, **kwargs), self.session.rt.llm)
-
-    def _replying(self) -> bool:
-        return not self.session.thinker.turn_ended or self.session.tail_open
+        return self.session.drive(self.step_g(*args, **kwargs))
 
     def _speech(self, unit, out, typed):
         if typed:
@@ -493,13 +596,13 @@ class Dialogue:
         if playing is None:
             playing = self.play_until > 0 and now < self.play_until + 0.5
         out = self.expire()
-        if self.granted and now - self.granted_at > self.grant_ttl and not self._replying():
+        if self.granted and now - self.granted_at > self.grant_ttl and not self.session.generating:
             self.granted = False
         if self.held and self.held["utterance_id"] != self.utterance_id:
             out.append(self.drop_hold("replaced"))
         cancel, self.cancelled = self.cancelled, False
         blocked = self.quiet or self.mute or cancel
-        idle = not self._replying() and not blocked
+        idle = not self.session.generating and not blocked
         allowed = self.may_speak()
         if blocked or not allowed:
             self.park()
@@ -513,13 +616,13 @@ class Dialogue:
                 (results if eligible else self.ready).append(result)
         asked = None
         # Direct suite requests have no command id. Wire commands wait for results.
-        busy_with_result = bool(results) or bool(self.inbox and self.inbox.ready)
+        busy_with_result = bool(results) or bool(session.result_count())
         if (idle and self.wanted and not (self.wanted[0].id and busy_with_result)
                 and len(self.pending) < self.max_pending and not self.full()):
             candidate = self.wanted[0]
             if candidate.id or allowed:  # direct requests need permission
                 asked = candidate
-        silent = self.mute or (not cancel and not asked and (self.quiet or not allowed) and not self._replying())
+        silent = self.mute or (not cancel and not asked and (self.quiet or not allowed) and not self.session.generating)
         options = {}
         if not allowed and results:
             options["allow_result"] = True
@@ -535,7 +638,7 @@ class Dialogue:
                 for key in stale:
                     self.discard(key)
             options["before_release"] = before_release
-        if self.granted and not self._replying() and not silent and not asked:
+        if self.granted and not self.session.generating and not silent and not asked:
             options["reply_now"] = True              # a grant: the model answers at its next free second
         # Reject echo before the engine can interrupt generation or mark
         # a new speaker. Preserve the original mic levels in cut evidence.

@@ -42,6 +42,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -102,7 +103,7 @@ def wake_names(names):
 
 
 class Service:
-    def __init__(self, cfg: dict):
+    def __init__(self, cfg: dict, *, runtime=None, store_factory=None, reference_factory=None):
         self.cfg = cfg
         self.gpu = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gpu")       # every model call runs here, one at a time
         self.batcher = None
@@ -110,19 +111,19 @@ class Service:
             from .batcher import Batcher
 
             self.batcher = Batcher(on_busy=lambda s, e: self._busy_add(s, e))   # replaces the executor for all GPU work
-        self.runtime = None
+        self.runtime = runtime
         self.active: set[str] = set()  # includes handshakes
         self.started = time.time()
         self.served = 0
         self.busy: list[tuple[float, float]] = []    # (start, end) of recent GPU calls, for the load figure
         self.worst_wait = 0.0                        # longest a second of audio waited for the GPU, last minute
         self.worst_wait_at = 0.0
-        self.store = Store(cfg["store"], cfg["ttl_days"], tuple(cfg["also_sweep"]), keep_frames=cfg["keep_frames"])
+        self.store = (store_factory or Store)(cfg["store"], cfg["ttl_days"], tuple(cfg["also_sweep"]), keep_frames=cfg["keep_frames"])
         self.reference = None
         if cfg.get("assist"):
             from .hosted import Reference
 
-            self.reference = Reference(cfg["assist"])
+            self.reference = (reference_factory or Reference)(cfg["assist"])
         self.prompt = Path(cfg["frontend_prompt"]).read_text()
         # Voices a caller may choose by name; "voice" (a file) is the default and is always offered.
         self.voices = {str(k): str(v) for k, v in (cfg.get("voices") or {}).items()}
@@ -384,7 +385,7 @@ class DemoAdapter:
                     message = command(message)
                 elif kind != "stop":
                     continue
-                message["received"] = time.monotonic()
+                message["received"] = self.driver.clock()
                 await self.driver.queue.put(message)
                 if kind == "stop":
                     return
@@ -396,7 +397,11 @@ class SessionDriver:
     """One caller: receives messages, runs sage_realtime.dialogue.Dialogue for
     each second and sends what it returns."""
 
-    def __init__(self, service: Service, transport, hello: dict, client: str):
+    def __init__(self, service: Service, transport, hello: dict, client: str, *,
+                 clock=time.monotonic, uuid_factory=uuid.uuid4, session_factory=None, dialogue_factory=None, hosted_factory=None):
+        self.hosted_factory = hosted_factory
+        self.clock, self.uuid_factory = clock, uuid_factory
+        self.session_factory, self.dialogue_factory = session_factory, dialogue_factory
         self.s, self.transport, self.cfg = service, transport, service.cfg
         transport.driver = self
         self.outcomes = {}
@@ -411,7 +416,7 @@ class SessionDriver:
         self.samples = 0
         self.audio_started = False
         self.initial = hello.get("sage", {})
-        self.id = uuid.uuid4().hex[:12]
+        self.id = uuid_factory().hex[:12]
         self.tail = hello.get("tail") if hello.get("tail") in ("spread", "oneshot") else self.cfg["tail"]
         self.camera = bool(hello.get("camera")) and bool(self.cfg["vision"])
         self.assist = float(hello["assist"]) if hello.get("assist") in (0, 3, 5) else float(self.cfg["assist_bias"])
@@ -424,11 +429,11 @@ class SessionDriver:
                                                       runtime=service.runtime.details, backend=self.reference.describe() if self.reference else None))
         self.queue: asyncio.Queue = asyncio.Queue(maxsize=4)
         self.tasks: set[asyncio.Task] = set()
-        self.last_speech = time.monotonic()
+        self.last_speech = self.clock()
         self.dialogue = None
         limit = self.cfg["max_session_seconds"]
         self.max_seconds = min(limit, int(hello["max_seconds"])) if isinstance(hello.get("max_seconds"), int) and hello["max_seconds"] > 0 else limit
-        self.last_activity = time.monotonic()      # a client event that is not audio (keepalive, settings, text...)
+        self.last_activity = self.clock()      # a client event that is not audio (keepalive, settings, text...)
         self.idle_warned = False
         config = self.cfg.get("assist") or {}
         careful = config.get("check_thinking", True)
@@ -444,7 +449,7 @@ class SessionDriver:
 
     def touch(self) -> None:
         """The client did something that is not streaming audio: not idle."""
-        self.last_activity = time.monotonic()
+        self.last_activity = self.clock()
 
     def command_key(self, key, local):
         # Keep the two idempotency spaces disjoint, including after a mode switch.
@@ -522,7 +527,7 @@ class SessionDriver:
         if event["type"] == "conversation.item.create":
             await function_output(self, event["item"])
         else:
-            await self.queue.put(dict(command(event), _local=True, received=time.monotonic()))
+            await self.queue.put(dict(command(event), _local=True, received=self.clock()))
 
     async def display(self, message):
         self.trace.event("assist", message)
@@ -544,11 +549,13 @@ class SessionDriver:
         link = LocalLink(self.receive_local)
         demo = not self.transport.realtime
         self.local_events = LocalEvents(link, self.s, self.id, self.voice, 16000 if demo else 24000)
-        self.hosted = Hosted(self.reference, link, self.display, demo=demo, camera=self.camera, names=names,
+        make_hosted = self.hosted_factory or Hosted
+        self.hosted = make_hosted(self.reference, link, self.display, clock=self.clock, uuid_factory=self.uuid_factory,
+                             demo=demo, camera=self.camera, names=names,
                              supervised=self.supervised, careful=self.check_thinking, fast_options=self.reference.config.get("fast_check"))
 
     def _waited(self, received: float) -> float:
-        waited = time.monotonic() - received
+        waited = self.clock() - received
         self.s.note_wait(waited)
         return waited
 
@@ -559,7 +566,8 @@ class SessionDriver:
             options = {"assists": None}
         owner = options.get("assists", self.owner)
         hosting = owner == "server" and self.reference is not None
-        permit = options.get("speak", d.permit)
+        permit, mute, _ = d.speech_settings()
+        permit = options.get("speak", permit)
         if self.hosted and owner == "client" and "speak" not in options and permit == "when_addressed":
             permit = "never"
         profile = self.profile
@@ -576,7 +584,7 @@ class SessionDriver:
         attention = options.get("attention_s", self.attention_s)
         interrupt = options.get("interrupt_response", self.interrupt_response)
         units = options.get("units", self.units_on)
-        mute = options.get("mute", d.mute)
+        mute = options.get("mute", mute)
         if options.get("protocol") not in (None, "sage.2"):
             await self.send(dict(type="error", **receipt, code="unsupported_sage_setting", message=f"Unsupported protocol {options.get('protocol')!r}; this server speaks sage.2"), local=local)
             return
@@ -613,8 +621,7 @@ class SessionDriver:
         self.attention_s = attention
         if self.transport.realtime:
             self.interrupt_response = interrupt
-            d.session.allow_interruption = interrupt
-            d.session.barge_in = d.tail_interrupt = interrupt and self.barge
+            d.configure_interruption(interrupt, self.barge)
         self.explicit_names |= isinstance(options.get("names"), list)
         self.owner, self.names, self.profile = owner, names, profile
         if self.reference:
@@ -623,8 +630,8 @@ class SessionDriver:
                 self.hosted.assist.profile = profile
                 self.hosted.assist.wake_enabled = permit == "when_addressed"
         self.units_on = units
-        events = d.set_mute(mute) if mute != d.mute else []
-        for event in events + d.set_permit(permit):
+        _, events = d.change_permissions(permit, mute)
+        for event in events:
             await self.send(event)
         await self.send_settings(receipt)
 
@@ -632,7 +639,8 @@ class SessionDriver:
         d, profile, attention = self.dialogue, self.profile, self.attention_s
         hosting = self.hosted is not None
         effective = "none" if self.owner == "server" and not hosting else self.owner
-        sage = dict(protocol="sage.2", assists=effective, units=self.units_on, speak=d.permit, mute=d.mute, quiet=d.quiet)
+        permit, mute, quiet = d.speech_settings()
+        sage = dict(protocol="sage.2", assists=effective, units=self.units_on, speak=permit, mute=mute, quiet=quiet)
         sage["input"] = dict(echo="raw" if isinstance(self.playback, echo.EchoCanceller) else "cancelled")
         if self.cleaned_audio is not None:
             sage["input"]["cleaned_audio"] = self.cleaned_audio
@@ -661,9 +669,20 @@ class SessionDriver:
             if self.hosted:
                 self.hosted.assist.self_speech.note_playback(report)
 
-    async def control(self, message, session):
-        from ..dialogue import QUEUE_LIMIT, Wanted
+    def apply_function_output(self, item):
+        from .realtime import decode_output
 
+        task_id = item.get("call_id")
+        answer, events = self.dialogue.accept_output(task_id, lambda: decode_output(item))
+        if answer is None:
+            return events
+        content, status = answer
+        if self.hosted and self.transport.realtime:
+            self.hosted.assist.observe_agent_answer(content)
+        self.trace.event("backend", dict(type="agent_answer", task_id=task_id, status=status, content=content))
+        return events
+
+    async def control(self, message, session):
         d, kind = self.dialogue, message["type"]
         local = message.get("_local", False)
         if kind == "playback":
@@ -682,19 +701,16 @@ class SessionDriver:
                 self.hosted.assist.observe_audio(message["raw"])
             return
         if kind == "function_output":
-            from .realtime import apply_function_output
-
-            apply_function_output(self, message["item"])
-            return
-        if kind == "result":
-            task_id = message["args"][0]
-            if task_id in d.pending:
-                d.offer(*message["args"])
-            return
-        if kind == "stop_reply":
-            if d.reply or d.queued() or d._replying():
-                for event in d.cancel():
-                    await self.send(event)
+            events = self.apply_function_output(message["item"])
+        elif kind == "result":
+            _, events = d.accept_result(*message["args"])
+        elif kind == "stop_reply":
+            _, events = d.stop_reply()
+        else:
+            events = None
+        if events is not None:
+            for event in events:
+                await self.send(event)
             return
         if kind == "speak":
             return await self.settings(dict(speak=message.get("permit"), names=message.get("names")))
@@ -714,18 +730,13 @@ class SessionDriver:
 
         if kind in ("quiet", "mute") and not isinstance(message.get("on"), bool):
             return await outcome("rejected", reason="invalid_command")
-        previous_mode = d.mute, d.quiet
+        mode_changed = False
         if kind == "grant":
-            held = message.get("held_id")
-            if d.quiet or d.mute:
-                return await outcome("rejected", reason="muted" if d.mute else "quiet")
-            if d.permit == "always":
-                return await outcome("rejected", reason="not_needed")
-            drops, rejection = d.grant_offer(held)
-            for dropped in drops:
-                await self.send(dropped)
-            if rejection:
-                return await outcome("rejected", reason=rejection)
+            status, events = d.request_grant(message.get("held_id"))
+            for event in events:
+                await self.send(event)
+            if status != "applied":
+                return await outcome("rejected", reason=status)
         elif kind in ("handover", "inject"):
             query = message.get("query")
             uid = message.get("utterance_id")
@@ -734,31 +745,21 @@ class SessionDriver:
             if (not isinstance(query, str) or not query.strip() or (uid is not None and (not isinstance(uid, str) or not uid))
                     or not isinstance(message.get("unless_replied", False), bool)
                     or not isinstance(message.get("status", "ok"), str)
-                    or (after is not None and (not isinstance(after, str) or after not in d.reply_order))
+                    or (after is not None and not isinstance(after, str))
                     or type(ttl) is not int or not 0 <= ttl <= 600000):
                 return await outcome("rejected", reason="invalid_command")
             deadline = message["received"] + ttl / 1000
             if kind == "handover":
-                if len(d.wanted) >= QUEUE_LIMIT:
-                    return await outcome("rejected", reason="queue_full")
-                d.wanted.append(Wanted(key, query[:1000], uid, deadline, message.get("unless_replied", False), after, ttl / 1000))
+                status, events = d.enqueue_handover(key, query, uid, deadline, ttl=ttl / 1000,
+                                                     unless_replied=message.get("unless_replied", False), after=after)
             else:
-                content = message.get("content")
-                if not isinstance(content, str) or not content.strip():
-                    return await outcome("rejected", reason="invalid_command")
-                if d.mute:
-                    return await outcome("cancelled", reason="muted")
-                call = message.get("call_id")
-                if call is not None and (not isinstance(call, str) or call not in d.pending):
-                    return await outcome("rejected", reason="unknown_call")
-                correction = message.get("correction_of")
-                if correction is not None and (not isinstance(correction, str) or not correction or not uid):
-                    return await outcome("rejected", reason="invalid_command")
-                if not d.inject(key, query[:1000], content[:700], message.get("status", "ok"),
-                                uid, deadline, call, correction):
-                    return await outcome("rejected", reason="queue_full")
+                status, events = d.enqueue_injection(key, query, message.get("content"), message.get("status", "ok"),
+                                                     uid, deadline, call=message.get("call_id"),
+                                                     correction=message.get("correction_of"), after=after)
+            if status != "queued":
+                return await outcome("cancelled" if status == "muted" else "rejected", reason=status)
             await outcome("queued", utterance_id=uid)
-            for event in d.expire():
+            for event in events:
                 await self.send(event)
             return
         elif kind == "cancel":
@@ -768,35 +769,25 @@ class SessionDriver:
             target = self.command_key(target, local)
             previous = self.outcomes.get(target, {})
             call = previous.get("call_id") if previous.get("status") == "applied" else message["target"]
-            if d.reply and message["target"] == d.reply["reply_id"]:
-                for event in d.cancel("sage_cancel"):
-                    await self.send(event)
-            elif previous.get("status") == "queued":
-                d.revoke(target)
-                await self.send(dict(type="sage.command", id=target, status="cancelled"))
-            elif call in d.pending:
-                handover = d.handovers.get(call)
-                d.resolve(call)
-                d.authorized.pop(call, None)
-                if handover:
-                    await self.send(dict(type="sage.command", id=handover.id, status="cancelled", call_id=call))
-            else:
-                return await outcome("rejected", reason="not_queued")
-        elif kind == "quiet":
-            d.supervise(quiet=message["on"])
-        elif kind == "mute":
-            for event in d.set_mute(message["on"]):
+            status, events = d.cancel_target(message["target"], command_id=target, call_id=call)
+            if status != "applied":
+                return await outcome("rejected", reason=status)
+            for event in events:
+                await self.send(event)
+        elif kind in ("quiet", "mute"):
+            change = d.change_quiet if kind == "quiet" else d.change_mute
+            mode_changed, events = change(message["on"])
+            for event in events:
                 await self.send(event)
         elif kind == "frames_clear":
-            held = sum(len(x) for x in session.thinker.segment_images)      # (the second being heard right now keeps its frame)
-            tokens = await self.s.on_gpu(session.thinker.forget_frames, 0)
+            held, tokens = await self.s.on_gpu(session.clear_frames)
             self.trace.event("frames", dict(type="cleared", in_memory=held, tokens=tokens))
             await self.send(dict(type="frames_cleared", dropped=held, tokens=tokens), local=local)
 
         elif kind != "keepalive":
             return await outcome("rejected", reason="unknown_command")
         await outcome("applied")
-        if previous_mode != (d.mute, d.quiet) and self.transport.realtime:
+        if mode_changed and self.transport.realtime:
             await self.send_settings({})
 
     async def seed_context(self, session, limit: int = 2000, *, profile=None) -> None:
@@ -807,10 +798,9 @@ class SessionDriver:
         background = " ".join(profile.describe().split())[:1000] if profile else ""
         if not turns and not background:
             return
-        enc = session.thinker.encode
         lines = [("You: " if r == "user" else "Me: ") + t for r, t in turns]
-        sizes = [len(enc(line + "\n")) for line in lines]
-        background_tokens = len(enc(background)) if background else 0
+        sizes = [session.count_tokens(line + "\n") for line in lines]
+        background_tokens = session.count_tokens(background) if background else 0
         limit -= background_tokens
         dropped = 0
         while lines and sum(sizes) > limit:
@@ -837,13 +827,15 @@ class SessionDriver:
         s, cfg = self.s, self.cfg
         if not hasattr(s.runtime.vocoder, "fork") and s.runtime.vocoder.voice != s.voices[self.voice]:
             await s.on_gpu(s.runtime.vocoder.set_voice, s.voices[self.voice])      # original sound stage: one global stream, one conversation
-        session = await s.on_gpu(Session, s.runtime, s.prompt, tail=self.tail, assist_bias=self.assist, assist_units=cfg["assist_units"],
+        session = await s.on_gpu(self.session_factory or Session, s.runtime, s.prompt, tail=self.tail, assist_bias=self.assist, assist_units=cfg["assist_units"],
                                  assist_after=cfg["assist_after"], assist_min_speech_ms=cfg["assist_min_speech_ms"], barge_in=self.barge, echo_rms=0.015 if self.echo else 0.0,
                                  frame_memory=cfg["frame_memory"], voice=s.voices[self.voice], window=tuple(cfg["context_window"]),
                                  decision=dict(cfg["decision"]) if cfg.get("decision") else None)
-        self.dialogue = Dialogue(session, camera=self.camera, immediate_holds=True, tail_interrupt=self.barge, tail_interrupt_rms=cfg["tail_interrupt_rms"],
-                                 result_playback_slack=cfg["result_playback_slack"], max_pending_requests=cfg["max_pending_requests"])
-        self.dialogue.tail_min_remaining = float(cfg.get("tail_min_remaining_s") or 0.0)
+        make_dialogue = self.dialogue_factory or Dialogue
+        self.dialogue = make_dialogue(session, clock=self.clock, uuid_factory=self.uuid_factory,
+                                      tail_min_remaining=float(cfg.get("tail_min_remaining_s") or 0.0),
+                                      camera=self.camera, immediate_holds=True, tail_interrupt=self.barge, tail_interrupt_rms=cfg["tail_interrupt_rms"],
+                                      result_playback_slack=cfg["result_playback_slack"], max_pending_requests=cfg["max_pending_requests"])
         receiver = None
         reason = "stopped"
         try:
@@ -855,13 +847,13 @@ class SessionDriver:
             await self.seed_context(session)
             self.seed = []
             receiver = asyncio.create_task(self.transport.receive())
-            started = time.monotonic()
+            started = self.clock()
             while True:
-                left = self.max_seconds - (time.monotonic() - started)
+                left = self.max_seconds - (self.clock() - started)
                 if left <= 0:
                     reason = "time limit"
                     break
-                idle = time.monotonic() - max(self.last_speech, self.last_activity)
+                idle = self.clock() - max(self.last_speech, self.last_activity)
                 if idle > cfg["idle_seconds"]:
                     reason = "idle"
                     break
@@ -894,7 +886,7 @@ class SessionDriver:
                 text = None
                 if message["type"] == "text":
                     samples, text = np.zeros(16000, dtype=np.float32), message["text"]
-                    self.last_speech = time.monotonic()
+                    self.last_speech = self.clock()
                 else:
                     samples = message["samples"]
                 source = "text" if text is not None else "filler" if message.get("filler") else "audio"
@@ -912,10 +904,7 @@ class SessionDriver:
                     self.samples += 24000 if self.transport.realtime else 16000
                     span = [start, self.samples]
                 async with self.playback_lock:
-                    self.dialogue.reported_playing = self.playback.playing
-                    self.dialogue.reported_remaining = self.playback.remaining_s
-                    reply = self.dialogue.reply
-                    self.dialogue.playout_evidence = self.playback.offset_evidence(reply["reply_id"]) if reply else {}
+                    self.dialogue.update_playback(self.playback.playing, self.playback.remaining_s, self.playback.offset_evidence)
                 self.trace.heard(samples)
                 self.trace.event("in", dict(type=message["type"], seq=message.get("seq"), queued=message.get("queued"),
                                             has_frame=bool(message.get("frame")), text=message.get("text")))
@@ -931,7 +920,7 @@ class SessionDriver:
                 def timed_step(samples=samples, frames=frames, text=text, seq=message.get("seq")):
                     # waited = from receiving the second to the GPU starting on it (includes
                     # queueing behind other conversations, which happens on the GPU thread)
-                    waited = time.monotonic() - received
+                    waited = self.clock() - received
                     s.note_wait(waited)
                     return self.dialogue.step(samples, frames=frames, text=text, seq=seq, levels=message.get("levels"), waited=waited)
 
@@ -940,7 +929,7 @@ class SessionDriver:
                         samples, frames=frames, text=text, seq=seq, levels=message.get("levels"), waited=self._waited(received)))
                 else:
                     outs = await s.on_gpu(timed_step)
-                latency = round(time.monotonic() - received, 3)
+                latency = round(self.clock() - received, 3)
                 for out in outs:
                     if out["type"] == "sage.utterance":
                         out["client_samples"] = span
@@ -951,7 +940,7 @@ class SessionDriver:
                                    queued_audio_ms=round(self.dialogue.queued() * 1000))
                         out["latency"] = latency              # received -> this second's results ready
                         if out["user_speaking"]:
-                            self.last_speech = time.monotonic()
+                            self.last_speech = self.clock()
                     typed = text if (out["type"] == "sage.utterance" and out.get("source") == "text"
                                      and out.get("ended_seq") == self.dialogue.input_seq) else None
                     await self.send(out, typed=typed)
@@ -971,8 +960,8 @@ class SessionDriver:
             for task in list(self.tasks):
                 task.cancel()
             try:
-                if self.dialogue.reply:
-                    await self.send(self.dialogue.finish("cancelled", "session_closed"))
+                for event in self.dialogue.close_reply():
+                    await self.send(event)
                 await self.send(dict(type="bye", reason=reason))
             except BaseException:                     # also a cancelled task (client gone): carry on closing
                 pass
@@ -1019,10 +1008,13 @@ def dump_gpu_holders(min_mb: float = 20.0) -> None:
         print(f"  {mb:8.1f} MB {tuple(obj.shape)} {obj.dtype} <- {chain}", flush=True)
 
 
-def create_app(cfg: dict):
+def create_app(cfg: dict, *, service_factory=None, session_factory=None, dialogue_factory=None, hosted_factory=None,
+               clock=time.monotonic, uuid_factory=uuid.uuid4):
     from contextlib import asynccontextmanager
 
-    service = Service(cfg)
+    service = (service_factory or Service)(cfg)
+    make_driver = partial(SessionDriver, clock=clock, uuid_factory=uuid_factory,
+                          session_factory=session_factory, dialogue_factory=dialogue_factory, hosted_factory=hosted_factory)
 
     @asynccontextmanager
     async def lifespan(app):
@@ -1086,7 +1078,7 @@ def create_app(cfg: dict):
 
         client = sock.headers.get("x-forwarded-for") or (sock.client.host if sock.client else "") or "local"
         try:
-            await serve_realtime(service, sock, client, allowed)
+            await serve_realtime(service, sock, client, allowed, clock=clock, driver_factory=make_driver)
         except Exception:
             import traceback
 
@@ -1107,12 +1099,12 @@ def create_app(cfg: dict):
             if service.runtime is None:
                 await sock.send_text(json.dumps(dict(type="error", seq=1, message="The service is still starting.")))
                 return await sock.close(code=1013)
-            with reservation(service, uuid.uuid4().hex) as (admit, why):
+            with reservation(service, uuid_factory().hex) as (admit, why):
                 if not admit:
                     await sock.send_text(json.dumps(dict(type="busy", seq=1, reason=why)))
                     return await sock.close(code=1013)
                 hello = json.loads(await asyncio.wait_for(sock.receive_text(), timeout=10))
-                conversation = SessionDriver(service, DemoAdapter(sock), hello if hello.get("type") == "hello" else {}, client)
+                conversation = make_driver(service, DemoAdapter(sock), hello if hello.get("type") == "hello" else {}, client)
                 service.served += 1
                 await conversation.run()
         except Exception:

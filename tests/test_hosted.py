@@ -4,13 +4,13 @@ import base64
 import json
 from contextlib import AsyncExitStack
 from unittest import TestCase
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock
 
 import numpy as np
 import websockets
 
 from test_traces import ANSWER, LISTEN, QUESTION, RESULT, VOICE, scenarios
-from trace_harness import Models, Scenario, Second, Service, Session, app, engine
+from trace_harness import Models, Scenario, Second, Service, Session, app
 from sage_assist import Assist, Profile, Transcript, reference_agent
 from sage_realtime.server import hosted, realtime
 
@@ -29,30 +29,27 @@ class Socket:
 
 
 async def run(case, mode):
-    fake = Service(case)
     models = Models(case)
     models.transcribe = AsyncMock(wraps=models.transcribe)
     config = dict(llm=dict(base_url="http://unused", model="fake"), whisper=dict(model="fake"), names=["unused"])
-    with (patch.object(hosted, "WhisperTranscriber", return_value=models),
-          patch.object(hosted, "OpenAICompatibleDecider", return_value=models),
-          patch.object(app, "Store", return_value=fake.store)):
-        server = app.create_app({**app.DEFAULTS, **fake.cfg, "voice": "fake", "assist": config})
-    service = server.state.service
-    service.runtime = fake.runtime
-    service.on_gpu = fake.on_gpu
-    service.admission = fake.admission
+    reference = hosted.Reference(config, decider_factory=lambda **kw: models, transcriber_factory=lambda **kw: models)
+    cfg = dict(app.DEFAULTS, **Service.cfg, voice="fake", assist=config)
     demo = mode == "demo"
     external = mode == "external"
     switch = mode == "switch"
     path = "/ws" if demo else "/v1/realtime"
-    handler = next(r.endpoint for r in server.routes if r.path == path)
     log, events = [], []
-    original = hosted.Hosted.log
 
-    def record(self, event):
-        assert not external, "second assist for a client-owned session"
-        log.append(event)
-        original(self, event)
+    class RecordingHosted(hosted.Hosted):
+        def log(self, event):
+            assert not external, "second assist for a client-owned session"
+            log.append(event)
+            super().log(event)
+
+    server = app.create_app(cfg, service_factory=lambda cfg: Service(case, cfg=cfg, reference=reference),
+                            session_factory=Session, hosted_factory=RecordingHosted)
+    service = server.state.service
+    handler = next(r.endpoint for r in server.routes if r.path == path)
 
     async def serve(socket):
         await handler(Socket(socket))
@@ -66,7 +63,6 @@ async def run(case, mode):
             await asyncio.sleep(.001)
 
     async with AsyncExitStack() as stack:
-        stack.enter_context(patch.object(hosted.Hosted, "log", record))
         listener = await stack.enter_async_context(websockets.serve(serve, "127.0.0.1", 0))
         url = f"ws://127.0.0.1:{listener.sockets[0].getsockname()[1]}{path}"
         if external:
@@ -180,12 +176,12 @@ async def run(case, mode):
 
 
 async def routing():
-    service = Service(Scenario([]))
-    service.reference = Mock()
+    service = Service(Scenario([Second("delegate", query="question"), RESULT]), reference=Mock())
     remote, local = AsyncMock(), AsyncMock()
     driver = app.SessionDriver(service, remote, {}, "test")
     driver.local_events = local
     driver.dialogue = Mock(input_seq=4)
+    driver.dialogue.change_quiet.return_value = False, []
     for origin, subscriber, other in ((True, local, remote), (False, remote, local)):
         other.reset_mock()
         subscriber.reset_mock()
@@ -200,10 +196,10 @@ async def routing():
         replies = [c.args[0] for c in subscriber.send.await_args_list]
         assert [r["type"] for r in replies] == ["error", "sage.command", "sage.command"]
         assert replies[1] == replies[2] and replies[1]["id"] == "local:same"
-        await driver.control(dict(type="frames_clear", _local=origin), Mock(thinker=Mock(segment_images=[])))
+        await driver.control(dict(type="frames_clear", _local=origin), Mock(clear_frames=lambda: (0, 0)))
         assert subscriber.send.await_args.args[0]["type"] == "frames_cleared"
         other.send.assert_not_awaited()
-    assert driver.dialogue.supervise.call_count == 2
+    assert driver.dialogue.change_quiet.call_count == 2
     await driver.send(dict(type="unit", shown=["inject:local:private", "inject:public"],
                            admitted=[dict(kind="inject", id=k) for k in ("local:private", "public")]))
     for subscriber, expected in ((local, "private"), (remote, "public")):
@@ -222,12 +218,15 @@ async def routing():
 
     driver.hosted = Mock()
     driver.hosted.assist = Assist(hosted.LocalLink(None))
-    driver.dialogue.pending = {}
+    from sage_realtime.dialogue import Dialogue
+    driver.dialogue = Dialogue(Session(service.runtime, ""), new_id=lambda: "call")
     await realtime.function_output(driver, dict(call_id="call", output='{"reply":"**Paris**"}'))
     # The in-flight step publishes the call after receipt but before dispatch.
-    driver.dialogue.pending["call"] = "question"
+    request, = [e for e in driver.dialogue.step(np.zeros(16000)) if e["type"] == "request"]
+    assert (request["task_id"], request["query"]) == ("call", "question")
     await driver.control(driver.queue.get_nowait(), None)
-    driver.dialogue.offer.assert_called_once_with("call", "question", "Paris", "ok")
+    reply, = [e for e in driver.dialogue.step(np.zeros(16000)) if e["type"] == "sage.reply.done"]
+    assert reply["text"] == "Paris" and reply["source"] == dict(kind="result", call_id="call")
     assert driver.hosted.assist.lines[-1] == (None, "[backend answered: Paris]")
 
 
@@ -277,10 +276,9 @@ async def gpu_cleanup_and_frames():
     buffer = io.BytesIO()
     Image.new("RGB", (2, 2)).save(buffer, "JPEG")
     for owner in ("server", "client"):
-        service = Service(Scenario([LISTEN]))
-        service.cfg = dict(service.cfg, vision=True)
+        service = Service(Scenario([LISTEN]), cfg=dict(Service.cfg, vision=True))
         transport = AsyncMock(realtime=False)
-        driver = app.SessionDriver(service, transport, dict(camera=True, sage=dict(assists=owner)), "test")
+        driver = app.SessionDriver(service, transport, dict(camera=True, sage=dict(assists=owner)), "test", session_factory=Session)
         driver.queue.put_nowait(dict(type="audio", samples=np.zeros(16000), received=0,
                                      frame=base64.b64encode(buffer.getvalue()).decode()))
         driver.queue.put_nowait(dict(type="frames_clear"))
@@ -288,42 +286,52 @@ async def gpu_cleanup_and_frames():
         assert await driver.run() == "stopped"
         assert dict(type="frames_cleared", dropped=1, tokens=0) in [c.args[0] for c in transport.send.await_args_list]
 
-    service = Service(Scenario([]))
-    service.on_gpu = AsyncMock(wraps=service.on_gpu)
-    driver = app.SessionDriver(service, AsyncMock(realtime=False), {}, "test")
+    calls = []
+
+    class RecordingService(Service):
+        async def on_gpu(self, fn, *args, **kwargs):
+            calls.append(fn)
+            return await super().on_gpu(fn, *args, **kwargs)
+
+    service = RecordingService(Scenario([]))
+    driver = app.SessionDriver(service, AsyncMock(realtime=False), {}, "test", session_factory=Session)
     driver.hosted = AsyncMock()
     driver.hosted.close.side_effect = RuntimeError("failed close")
     driver.queue.put_nowait(dict(type="stop"))
     assert await driver.run() == "stopped"
     driver.hosted.close.assert_awaited_once()
-    assert any(getattr(c.args[0], "__func__", None) is Session.close for c in service.on_gpu.await_args_list)
+    assert any(getattr(fn, "__func__", None) is Session.close for fn in calls)
 
 
 async def wake_settings():
     from sage_realtime.dialogue import Dialogue
     from sage_assist.assist import Turn
 
-    with patch.object(app, "Store"):
-        service = app.Service(dict(app.DEFAULTS, voice="fake", assist=None))
-    service.admission = lambda: (True, "")
-    service.runtime = Mock(details={})
-    service.load_figure = service.memory_figure = lambda: {}
-    service.cfg["assist"] = dict(names=["Robin"])
-    service.reference = Mock(stt=Mock(), config={})
+    class IdleService(app.Service):
+        def load_figure(self):
+            return {}
+
+        def memory_figure(self):
+            return {}
+
+    config = dict(names=["Robin"])
+    reference = Mock(stt=Mock(), config={})
+    service = IdleService(dict(app.DEFAULTS, voice="fake", assist=config), runtime=Mock(details={}), store_factory=Mock(),
+                          reference_factory=lambda cfg: reference)
     remote = AsyncMock(realtime=False)
     driver = app.SessionDriver(service, remote, {}, "test")
-    driver.dialogue = Dialogue(Mock(inbox=None))
+    driver.dialogue = Dialogue(Mock(generating=False, take_results=lambda: []))
     try:
         await driver.settings(dict(speak="never"))
         assist = driver.hosted.assist
         for stt, names in ((None, ["Robin"]), (assist.transcriber, []), (assist.transcriber, [" "])):
-            service.reference.stt = stt
-            service.cfg["assist"]["names"] = names
+            reference.stt = stt
+            config["names"] = names
             assert not (await service.health())["wake_names"]
             await driver.settings(dict(speak="when_addressed", names=names))
             assert remote.send.await_args.args[0]["code"] == "unsupported_sage_setting"
             assert driver.dialogue.permit == "never"
-        service.cfg["assist"]["names"] = ["Robin"]
+        config["names"] = ["Robin"]
         assert (await service.health())["wake_names"]
         assist.current = "utt"
         turn = Turn("utt", 1, text="Hey Robin, hello", held="hold")
@@ -340,12 +348,11 @@ async def wake_settings():
 async def profile_settings():
     from sage_realtime.dialogue import Dialogue
 
-    service = Service(Scenario([]))
-    service.reference = Mock(stt=Mock(), config={})
+    service = Service(Scenario([]), reference=Mock(stt=Mock(), config={}))
     remote = AsyncMock(realtime=False)
     driver = app.SessionDriver(service, remote, {}, "test")
-    session = Mock(inbox=None)
-    session.thinker.encode = str.split
+    session = Mock(generating=False, take_results=lambda: [])
+    session.count_tokens = lambda text: len(text.split())
     driver.dialogue = Dialogue(session)
     driver.dialogue.step = Mock(return_value=[])
 
@@ -415,22 +422,21 @@ async def main():
     cases = scenarios()
     cases["native"] = Scenario([VOICE, LISTEN, Second("delegate", query=QUESTION), RESULT], (QUESTION,), (None,), (ANSWER,))
     cases["quiet"] = Scenario([VOICE, LISTEN, LISTEN], (QUESTION,), ("quiet",))
-    with patch.object(engine, "Session", Session):
-        await profile_settings()
-        await wake_settings()
-        await routing()
-        await lifecycle()
-        await first_append()
-        await gpu_cleanup_and_frames()
-        for name in ("direct", "delegate", "native", "confirmed", "correction", "addressed", "quiet"):
-            results = []
-            for mode in ("demo", "hosted", "external"):
-                print(name, mode, flush=True)
-                async with asyncio.timeout(5):
-                    results.append(await run(cases[name], mode))
-            assert results[0] == results[1] == results[2], results
-        async with asyncio.timeout(5):
-            await run(cases["direct"], "switch")
+    await profile_settings()
+    await wake_settings()
+    await routing()
+    await lifecycle()
+    await first_append()
+    await gpu_cleanup_and_frames()
+    for name in ("direct", "delegate", "native", "confirmed", "correction", "addressed", "quiet"):
+        results = []
+        for mode in ("demo", "hosted", "external"):
+            print(name, mode, flush=True)
+            async with asyncio.timeout(5):
+                results.append(await run(cases[name], mode))
+        assert results[0] == results[1] == results[2], results
+    async with asyncio.timeout(5):
+        await run(cases["direct"], "switch")
 
 
 if __name__ == "__main__":
