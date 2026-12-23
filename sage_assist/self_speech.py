@@ -1,11 +1,8 @@
 """Match microphone transcription against overlapping, rendered reply units."""
-import logging
 import re
 from difflib import SequenceMatcher
 from functools import lru_cache
 from itertools import groupby
-
-from .playback import normalize_playback
 
 
 OPENERS = set("so okay well and but hey yes no wait sorry".split())
@@ -207,23 +204,11 @@ class SelfSpeechFilter:
         self.owners = {}
         self.onsets = {}
         self.echo_guard = False
-        self._playback_warnings = set()
-
-    def warn_playback(self, reason):
-        if reason not in self._playback_warnings:
-            self._playback_warnings.add(reason)
-            logging.getLogger(__name__).warning("Ignoring %s playback report", reason)
 
     def note_playback(self, report):
-        """Both clocks are monotonic for the lifetime of a reply ID."""
-        report = normalize_playback(report)
-        if report is None:
-            self.warn_playback("invalid")
-            return False
         rid = report["reply_id"]
         old = self.reports.get(rid)
         if old and any(report[k] < old[k] for k in ("at_sample", "played_ms")):
-            self.warn_playback("regressing")
             return False
         _put(self.reports, rid, report)
         return True

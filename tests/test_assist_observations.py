@@ -127,30 +127,30 @@ class Observations(unittest.IsolatedAsyncioTestCase):
             dict(type="sage.playback", reply_id="r", played_ms=4, at_sample=6, queued_ms=1)])
         self.assertTrue(assist.observe_playback(dict(reply_id="r", played_ms=np.float32(5),
                                                      at_sample=np.int64(7), queued_ms=None)))
-        self.assertNotIn("queued_ms", assist.self_speech.reports["r"])
-        with self.assertLogs("sage_assist.self_speech", "WARNING") as logs:
-            await assist.playback("r", float("nan"), 9)
-            await assist.playback("r", float("nan"), 10)
-        self.assertEqual(len(logs.records), 1)
-        self.assertEqual(len(link.sent), 4)
-        self.assertEqual(assist.self_speech.reports["r"]["played_ms"], 5)
+        stored = assist.self_speech.reports["r"]
+        self.assertIsNone(stored["queued_ms"])
+        self.assertIsInstance(stored["played_ms"], np.float32)
+        self.assertIsInstance(stored["at_sample"], np.int64)
 
     async def test_wire_values_and_local_filter(self):
         link = Link()
         assist = Assist(link)
-        invalid = [("r", 1, at) for at in (-1, float("nan"), True, 10**100)]
-        invalid.extend([("", 1, 2), ("r", 10**100, 2)])
-        with self.assertLogs("sage_assist.self_speech", "WARNING") as logs:
-            for args in invalid:
-                await assist.playback(*args)
-        self.assertEqual(len(logs.records), 1)
-        self.assertFalse(assist.self_speech.reports)
-        self.assertEqual(json.dumps([(r["reply_id"], r["played_ms"], r["at_sample"]) for r in link.sent]),
-                         json.dumps(invalid))
-        await assist.playback("r", 2, 5.75)
-        self.assertEqual(link.sent[-1]["at_sample"], 5.75)
-        self.assertFalse(assist.observe_playback(dict(reply_id="r", played_ms=3, at_sample=5.5)))
-        self.assertEqual(assist.self_speech.reports["r"]["at_sample"], 5.75)
+        for rid, played, at, queued in [
+            ("", -1, -2, -3), (None, None, None, None), (42, True, False, True),
+            ("nan", float("nan"), float("nan"), float("nan")),
+            ("large", 10**100, 10**100, 0), ("fraction", 2, 5.75, None),
+            ("device", np.float32(1), np.int32(2), np.int64(3)),
+        ]:
+            with self.subTest(reply_id=rid):
+                await assist.playback(rid, played, at, queued)
+                stored = assist.self_speech.reports[rid]
+                self.assertIs(stored["reply_id"], rid)
+                self.assertIs(stored["played_ms"], played)
+                self.assertIs(stored["at_sample"], at)
+                self.assertIs(stored.get("queued_ms"), queued)
+                self.assertEqual(link.sent[-1], stored)
+        self.assertFalse(assist.observe_playback(dict(reply_id="fraction", played_ms=3, at_sample=5.5)))
+        self.assertEqual(assist.self_speech.reports["fraction"]["at_sample"], 5.75)
 
     def test_playback_independent_of_append_cursor(self):
         assist = Assist(Link())
@@ -167,11 +167,25 @@ class Observations(unittest.IsolatedAsyncioTestCase):
         await assist.handle(dict(type="session.updated", session=dict(sage=dict(input={}))))
         self.assertEqual((assist.muted, assist.quiet, assist.raw), (False, False, False))
 
-    async def test_observations_wait_for_handler(self):
+    async def test_hook_can_await_nested_tasks(self):
+        seen = []
+
+        async def hook(event):
+            seen.append(event["seq"])
+            if event["seq"] == 1:
+                await asyncio.create_task(assist.handle(dict(type="session.updated", seq=2)))
+                await asyncio.create_task(assist.observe_settings(dict(mute=True)))
+
+        assist = Assist(Link(), on_event=hook)
+        async with asyncio.timeout(2):
+            await assist.handle(dict(type="session.updated", seq=1))
+        self.assertEqual(seen, [1, 2])
+        self.assertTrue(assist.muted)
+
+    async def test_observations_during_hook(self):
         entered, release = asyncio.Event(), asyncio.Event()
 
         async def hook(event):
-            await assist.observe_settings(dict(attention_s=3))
             entered.set()
             await release.wait()
 
@@ -179,19 +193,26 @@ class Observations(unittest.IsolatedAsyncioTestCase):
         async with asyncio.timeout(2):
             handler = asyncio.create_task(assist.handle(dict(type="session.updated")))
             await entered.wait()
-            assist.observe_audio(bytes(4))
-            assist.observe_context([("user", "hello")])
-            assist.observe_playback(dict(reply_id="r", played_ms=2, at_sample=1))
-            patch_task = asyncio.create_task(assist.observe_settings(dict(mute=True)))
-            await asyncio.sleep(0)
-            self.assertFalse(patch_task.done())
-            self.assertFalse(assist.lines or assist._samples or assist.self_speech.reports or assist.muted)
-            release.set()
-            await asyncio.gather(handler, patch_task)
-        self.assertEqual(assist._samples, 2)
-        self.assertTrue(assist.lines and assist.muted)
-        self.assertIn("r", assist.self_speech.reports)
-        self.assertEqual(assist.attention_s, 3)
+            try:
+                await assist.append(b"ab")
+                assist.observe_context([("user", "hello")])
+                await assist.playback("r", 2, 1)
+                self.assertEqual(assist.cutter.buffer, b"ab")
+                self.assertEqual(assist.lines[-1], (None, "You: hello"))
+                self.assertIn("r", assist.self_speech.reports)
+                with self.assertRaises(TypeError):
+                    assist.observe_transcript(Transcript("u", "hello"))
+            finally:
+                release.set()
+                await handler
+
+    def test_observe_audio_input_compatibility(self):
+        external = Assist(Link(), ExternalTranscripts())
+        for pcm in ("audio", [1, 2], None, np.arange(8)[::2]):
+            external.observe_audio(pcm)
+        assist = Assist(Link())
+        assist.observe_audio([0, 255])
+        self.assertEqual(assist.cutter.buffer, bytes([0, 255]))
 
     async def test_address_policy_and_transport_compatibility(self):
         link = Link()
@@ -235,24 +256,23 @@ class Observations(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(assist.muted)
             await assist.append(bytes(width * 5))
             assist.observe_audio(memoryview(np.zeros(2, np.float32 if width == 4 else np.int16)))
-            self.assertEqual(assist._samples, 7)
+            self.assertEqual(len(assist.cutter.buffer), width * 7)
             with self.assertRaises(ValueError):
                 await assist.append(bytes(1))
-            self.assertEqual(assist._samples, 7)
+            self.assertEqual(len(assist.cutter.buffer), width * 7)
 
     async def test_partial_audio(self):
         assist = Assist(Link(), float32=True)
         await assist.append(b"ab")
         self.assertEqual(len(assist.link.sent), 1)
-        self.assertEqual(assist._samples, 0)
+        self.assertEqual(assist.cutter.buffer, b"ab")
         assist.observe_audio(b"c")
         assist.observe_audio(b"d")
-        self.assertEqual(assist._samples, 1)
         self.assertEqual(assist.cutter.buffer, b"abcd")
         pcm = Assist(Link())
         pcm.observe_audio(b"x")
         pcm.observe_audio(b"y")
-        self.assertEqual(pcm._samples, 1)
+        self.assertEqual(pcm.cutter.buffer, b"xy")
 
     def test_replay_equal_midpoints_sort_by_text(self):
         path = Mock()

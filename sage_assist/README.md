@@ -375,20 +375,20 @@ audio is buffered. Without them the filter uses unit timing.
 Use `await assist.append(pcm)` and `await assist.playback(...)` when Assist
 owns sending. If another component already sent them, call
 `assist.observe_audio(pcm)` and `assist.observe_playback(report)` instead.
-The latter accepts a playback dictionary and returns whether it updated local
-timing, or `None` if queued behind an active handler. Report an empty queue
-explicitly with `queued_ms=0` on flush. `playback` forwards JSON-compatible
-values unchanged even when the local filter ignores them.
-The filter ignores older sample positions and played-time regressions for
-the same reply, regardless of age. Use a new reply ID for a restart.
-Invalid and regressing reports each produce one warning per filter.
+The latter returns whether the report is valid and current. The filter keeps
+the original values even for invalid reports, so a false return does not imply
+the report was discarded. It ignores older sample positions and played-time
+regressions for the same reply, regardless of age. Use a new reply ID for a
+restart. Report an empty queue explicitly with `queued_ms=0` on flush.
 The server checks reply ownership, generated duration and its own capture cursor.
 
-Call `observe_*` on the Assist event loop. `handle` and `observe_settings`
-share a lock. Hooks on the current task can observe immediately. Synchronous
-observations from other tasks queue until the handler finishes. Use two bytes
-per PCM16 sample or four with `float32=True`. The cutter carries incomplete
-samples across chunks.
+Assist runs on a single event loop. Synchronous `observe_*` calls apply their
+effects immediately in the caller's task, even while an event hook is awaiting
+other work. Await `observe_settings` to apply a settings patch. Hooks may await
+tasks that call `handle` or `observe_settings`.
+Use two bytes per PCM16 sample or four with `float32=True`. The cutter carries
+incomplete samples across chunks. With `ExternalTranscripts`, `observe_audio`
+ignores its input.
 
 With `ExternalTranscripts()`, call `assist.observe_transcript(Transcript(uid, text))`
 for each final or revision. The reader waits for the final unit when necessary.
