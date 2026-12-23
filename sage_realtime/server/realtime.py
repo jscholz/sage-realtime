@@ -80,11 +80,7 @@ async def function_output(driver, item):
     await driver.queue.put(dict(type="function_output", item=item))
 
 
-def apply_function_output(driver, item):
-    call = driver.dialogue.pending.get(item.get("call_id"))
-    if call is None:
-        return
-    task_id, query = item["call_id"], call
+def decode_output(item):
     status, content = "ok", ""
     try:
         value = json.loads(item.get("output") or "{}")
@@ -96,10 +92,7 @@ def apply_function_output(driver, item):
         status = "error"
         content = str((value or {}).get("error") or "The agent did not answer.") if isinstance(value, dict) else "The agent did not answer."
     content = " ".join(content.replace("*", "").replace("#", "").split())[:MAX_RESULT_CHARS]
-    driver.dialogue.offer(task_id, query, content, status)
-    if driver.hosted and driver.transport.realtime:
-        driver.hosted.assist.observe_agent_answer(content)
-    driver.trace.event("backend", dict(type="agent_answer", task_id=task_id, status=status, content=content))
+    return content, status
 
 
 class RealtimeEvents:
@@ -217,7 +210,7 @@ class RealtimeEvents:
 class RealtimeConversation(RealtimeEvents):
     realtime = True
 
-    def __init__(self, service, sock, session: dict, client: str, *, event_id=None):
+    def __init__(self, service, sock, session: dict, client: str, *, event_id=None, driver_factory=SessionDriver):
         audio = (session.get("audio") or {}).get("output") or {}
         voice = audio.get("voice") if audio.get("voice") in service.voices else None
         hello = dict(type="hello", camera=bool(service.cfg["vision"]), record=bool(service.cfg["record_default"]), page=dict(protocol="realtime"))
@@ -238,7 +231,7 @@ class RealtimeConversation(RealtimeEvents):
         hello["sage"] = _settings(session)
         hello["settings_id"] = event_id
         self.sock = sock
-        self.driver = SessionDriver(service, self, hello, client)
+        self.driver = driver_factory(service, self, hello, client)
         self.event_seq = 1
         self.lock = asyncio.Lock()
         self.first = None
@@ -354,14 +347,14 @@ class RealtimeConversation(RealtimeEvents):
         so when no second has arrived for a while, a second of silence is fed in."""
         while True:
             await asyncio.sleep(0.25)
-            if time.monotonic() - self.last_second > 1.3:
+            if self.driver.clock() - self.last_second > 1.3:
                 self.seq += 1
-                self.last_second = time.monotonic()
+                self.last_second = self.driver.clock()
                 await self._flush_seed()
                 await self.driver.queue.put(dict(type="audio", seq=self.seq, samples=np.zeros(MODEL_RATE, np.float32), received=self.last_second, filler=True))
 
     async def receive(self) -> None:
-        self.last_second = time.monotonic()
+        self.last_second = self.driver.clock()
         clock = asyncio.create_task(self.keep_time())
         self.driver.tasks.add(clock)
         try:
@@ -371,7 +364,7 @@ class RealtimeConversation(RealtimeEvents):
                     self.first = None
                 else:
                     m = json.loads(await self.sock.receive_text())
-                    received = time.monotonic()
+                    received = self.driver.clock()
                 kind = m.get("type")
                 if kind != "input_audio_buffer.append":
                     self.driver.touch()                            # idle = no speech and no client event other than audio
@@ -418,7 +411,7 @@ class RealtimeConversation(RealtimeEvents):
                                 levels = echo.levels(clean)
                         second = self.resample(clean)
                         self.seq += 1
-                        self.last_second = time.monotonic()
+                        self.last_second = self.driver.clock()
                         await self._flush_seed()
                         self.heard_any = True
                         message = dict(type="audio", seq=self.seq, samples=np.clip(second, -1, 1),
@@ -463,16 +456,16 @@ class RealtimeConversation(RealtimeEvents):
                     except Exception:
                         pass
                 elif part.get("type") == "input_text" and part.get("text"):
-                    self.last_second = time.monotonic()
-                    await self.driver.queue.put(dict(type="text", text=str(part["text"])[:3000], received=time.monotonic()))
+                    self.last_second = self.driver.clock()
+                    await self.driver.queue.put(dict(type="text", text=str(part["text"])[:3000], received=self.driver.clock()))
 
     async def _flush_seed(self) -> None:
         if self.seed_pending:
             items, self.seed_pending = self.seed_pending, []
-            await self.driver.queue.put(dict(type="seed", items=items, received=time.monotonic()))
+            await self.driver.queue.put(dict(type="seed", items=items, received=self.driver.clock()))
 
 
-async def serve_realtime(service, sock, client: str, allowed) -> None:
+async def serve_realtime(service, sock, client: str, allowed, *, clock=time.monotonic, driver_factory=SessionDriver) -> None:
     """Handle one /v1/realtime connection (accept, configure, run)."""
     if not allowed(access_token(sock)):
         return await _deny(sock, 401)
@@ -486,14 +479,14 @@ async def serve_realtime(service, sock, client: str, allowed) -> None:
         event_id = None
         try:
             first = json.loads(await asyncio.wait_for(sock.receive_text(), timeout=5))
-            received = time.monotonic()
+            received = clock()
             if first.get("type") == "session.update":
                 event_id = first.get("event_id")
                 session = first.get("session") or {}
                 first = None
         except asyncio.TimeoutError:
             pass
-        conversation = RealtimeConversation(service, sock, session, client, event_id=event_id)
+        conversation = RealtimeConversation(service, sock, session, client, event_id=event_id, driver_factory=driver_factory)
         service.served += 1
         if first is not None:
             conversation.first = (first, received)

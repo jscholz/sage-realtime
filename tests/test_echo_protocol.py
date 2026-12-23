@@ -299,17 +299,16 @@ def test_tail_clock():
     # Force reports to disagree with the wall clock in both directions.
     for played, delay, expected in [(100, .1, False), (50, 1, True)]:
         seen = []
-        original = Session.step_g
 
-        def step(session, samples, **kwargs):
-            seen.append(kwargs["playing"])
-            return (yield from original(session, samples, **kwargs))
+        class RecordingSession(Session):
+            def step_g(self, samples, **kwargs):
+                seen.append(kwargs["playing"])
+                return (yield from super().step_g(samples, **kwargs))
 
         report = dict(type="sage.playback", reply_id="item_1", played_ms=played, at_sample=48000)
         steps = [Second("speak", "Ending", end_of_turn=True, audio=(.1,)*2400, speech_done=False),
                  Second(user_speaking=True, delay=delay, controls=(report,))]
-        with patch.object(Session, "step_g", step):
-            events = replay(Scenario(steps, assists="client"), "/v1/realtime")
+        events = replay(Scenario(steps, assists="client"), "/v1/realtime", session_factory=RecordingSession)
         assert seen == [False, expected]
         done, = [e for e in events if e["type"] == "sage.reply.done"]
         assert (done.get("cause") == "talked_over_tail") == expected
@@ -347,8 +346,7 @@ def speech_gate():
 
 def test_double_talk():
     """Exercise AEC3 and the CPU barge gate on the first second of speech."""
-    session = SimpleNamespace(rt=SimpleNamespace(gate=speech_gate()), barge_in=True, use_gate=True,
-                              echo_rms=.015, thinker=SimpleNamespace(turn_ended=False))
+    session = engine.SessionOperations(SimpleNamespace(gate=speech_gate()), SimpleNamespace(turn_ended=False))
     for rate in (16000, 24000):
         ref = speech("charcoal", 8, rate)
         for delay, onset in ((.36, 5), (.03, 2), (.055, 2), (.08, 2)):
@@ -372,7 +370,7 @@ def test_double_talk():
                     if i != onset or db != -10:
                         assert evidence["near_end"] == (i == onset), evidence
                 audio = np.interp(np.arange(16000)*rate/16000, np.arange(rate), clean)
-                _, _, _, barged = engine.Session.gate_input(session, audio, True, evidence["near_end"])
+                _, _, _, barged = session.gate_input(audio, True, evidence["near_end"])
                 if db == -10:
                     print("best effort -10 dB", rate, delay, "barged", barged)
                 else:
@@ -380,8 +378,8 @@ def test_double_talk():
 
 
 def test_short_onset():
-    session = SimpleNamespace(use_gate=True, barge_in=True, echo_rms=.015, tail_open=False,
-                              thinker=SimpleNamespace(turn_ended=False), rt=SimpleNamespace())
+    thinker = SimpleNamespace(turn_ended=False)
+    session = engine.SessionOperations(SimpleNamespace(), thinker)
     for ms, probability, level, near, expected in [
         (72, .996, .030, True, True),
         (128, .912, .031, True, True),
@@ -396,10 +394,10 @@ def test_short_onset():
         session.rt.gate = lambda audio: SimpleNamespace(audio=audio, speech=True, probability=1.,
                                                        longest_ms=ms, plain_ms=ms, plain_probability=probability)
         samples = np.full(16000, level)
-        assert engine.Session.gate_input(session, samples, True, near)[-1] == expected
-        session.thinker.turn_ended = True
-        assert not engine.Session.gate_input(session, samples, True, near)[-1]
-        session.thinker.turn_ended = False
+        assert session.gate_input(samples, True, near)[-1] == expected
+        thinker.turn_ended = True
+        assert not session.gate_input(samples, True, near)[-1]
+        thinker.turn_ended = False
 
 
 def test_raw_tail():
@@ -421,12 +419,11 @@ def test_raw_tail():
 
 
 def test_final_audio_interrupt():
-    original = Session.step_g
-
-    def step(session, *args, **kwargs):
-        unit = yield from original(session, *args, **kwargs)
-        unit.gate["plain_probability"] = probability
-        return unit
+    class ScoredSession(Session):
+        def step_g(self, *args, **kwargs):
+            unit = yield from super().step_g(*args, **kwargs)
+            unit.gate["plain_probability"] = probability
+            return unit
 
     # The final 840 ms is generated on the same step as the first
     # 72 ms of voice. Also exercise audio still playing after reply.done.
@@ -449,12 +446,11 @@ def test_final_audio_interrupt():
                       mic=np.full(24000, clean), user_speaking=True, plain_ms=ms, controls=(report,))
         with (
             # Only 160 ms is already queued. The closing step would add 840 ms.
-            patch.dict(Service.cfg, tail_min_remaining_s=minimum),
-            patch.object(Session, "step_g", step),
             patch.object(EchoCanceller, "prepare_levels", return_value=lambda playing: levels if playing else {}),
             patch.object(EchoCanceller, "process", Playback.process),
         ):
-            events = replay(Scenario([first, last], assists="client"), "/v1/realtime")
+            events = replay(Scenario([first, last], assists="client"), "/v1/realtime", session_factory=ScoredSession,
+                            cfg=dict(Service.cfg, tail_min_remaining_s=minimum))
         created, = [e for e in events if e["type"] == "response.created"]
         done, = [e for e in events if e["type"] == "sage.reply.done"]
         cuts = [e for e in events if e["type"] == "output_audio_buffer.cleared"]
@@ -468,20 +464,18 @@ def test_final_audio_interrupt():
 
 def test_interrupts():
     gate = speech_gate()
-    original, detect = Session.step_g, engine.Session.gate_input
 
-    def step(session, samples, **kwargs):
-        session.rt.gate = gate
-        session.use_gate, session.echo_rms = True, .015
-        session.barge_in = True
-        _, evidence, speaking, barged = detect(session, samples, kwargs["playing"], kwargs.get("near_end"))
-        scripted = session.rt.steps[0]
-        scripted.user_speaking, scripted.plain_ms = speaking, evidence["plain_ms"]
-        unit = yield from original(session, samples, **kwargs)
-        unit.gate = evidence
-        if barged:
-            unit.interrupted, unit.forced = True, "barge-in"
-        return unit
+    class GatedSession(Session):
+        def step_g(self, samples, **kwargs):
+            self.rt.gate = gate
+            _, evidence, speaking, barged = self.gate_input(samples, kwargs["playing"], kwargs.get("near_end"))
+            scripted = self.rt.steps[0]
+            scripted.user_speaking, scripted.plain_ms = speaking, evidence["plain_ms"]
+            unit = yield from super().step_g(samples, **kwargs)
+            unit.gate = evidence
+            if barged:
+                unit.interrupted, unit.forced = True, "barge-in"
+            return unit
 
     for endpoint, rate in [("/v1/realtime", 24000), ("/ws", 16000)]:
         for mode, talk, leak in [("raw", False, False), ("cancelled", False, False), ("raw", True, False),
@@ -508,8 +502,8 @@ def test_interrupts():
                 report = dict(type="sage.playback", reply_id="item_1", played_ms=800+i*1000,
                               at_sample=(i+2)*rate, queued_ms=4200-i*1000)
                 steps.append(Second(mic=block, speech_done=i == 3, controls=(report,)))
-            with patch.object(Session, "step_g", step), patch.object(EchoCanceller, "process", partial):
-                events = replay(Scenario(steps, assists="client"), endpoint)
+            with patch.object(EchoCanceller, "process", partial):
+                events = replay(Scenario(steps, assists="client"), endpoint, session_factory=GatedSession)
             done, = [e for e in events if e["type"] == "sage.reply.done"]
             assert not any(e["type"] in ("error", "sage.command") for e in events)
             units = [e for e in events if e["type"] in ("unit", "sage.unit")]

@@ -116,8 +116,9 @@ class Assist:
                  voice_filter: bool = True, self_speech_filter: bool | None = None, camera: bool = False, promise_delay: float = 2,
                  supervisor_options: dict | None = None, check_options: dict | None = None,
                  rate: int = 24000, float32: bool = False, on_event=None, on_utterance=None,
-                 clock: Callable[[], float] = monotonic, log: Callable[[dict], None] = lambda event: None):
+                 clock: Callable[[], float] = monotonic, uuid_factory=uuid4, log: Callable[[dict], None] = lambda event: None):
         self.clock = clock
+        self.uuid_factory = uuid_factory
         self.link, self.transcriber, self.decider = link, transcriber, decider
         if audit not in ("separate", "merged", "shadow"):
             raise ValueError("Invalid audit mode")
@@ -199,7 +200,7 @@ class Assist:
         settings = dict(profile=asdict(profile))
         if self._profile_names and not self.names:
             settings["speak"] = "never"
-        key = uuid4().hex
+        key = self.uuid_factory().hex
         self._profiles[key] = profile
         try:
             await self.link.send(dict(type="session.update", event_id=key, session=dict(sage=settings)))
@@ -326,7 +327,7 @@ class Assist:
                 self._drop_say(turn, "session_ended")
 
     async def _send(self, kind, **fields):
-        event = dict(type=kind, event_id=uuid4().hex, **fields)
+        event = dict(type=kind, event_id=self.uuid_factory().hex, **fields)
         if kind == "response.create" and fields.get("sage", {}).get("held_id"):
             self._attention_command = event["event_id"]
         if kind == "sage.handover":

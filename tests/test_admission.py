@@ -7,18 +7,31 @@ import asyncio
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from sage_realtime.server import app, realtime  # noqa: E402
 from sage_realtime.server.app import Service  # noqa: E402
 
 
-def service(active: int, busy: float, wait: float = 0.0, cap: int = 6, memory=None, **cfg):
-    s = SimpleNamespace(active=set(range(active)), runtime=object(), cfg=dict(admit_busy_max=0.9, admit_wait_max=0.5, admit_memory_margin_gib=0.3, **cfg),
-                        capacity=lambda: cap, load_figure=lambda: dict(busy=busy, worst_wait_s=wait),
-                        memory_figure=lambda: memory or {})
-    return Service.admission(s)
+class MeasuredService(Service):
+    def __init__(self, *, active=0, busy=0., wait=0., cap=6, memory=None, ready=True, **cfg):
+        runtime = SimpleNamespace(vocoder=SimpleNamespace(fork=True), details={}) if ready else None
+        settings = dict(app.DEFAULTS, voice="fake", max_conversations=cap, **cfg)
+        super().__init__(settings, runtime=runtime, store_factory=Mock())
+        self.active.update(range(active))
+        self.figure = dict(busy=busy, worst_wait_s=wait)
+        self.memory = memory or {}
+
+    def load_figure(self):
+        return self.figure
+
+    def memory_figure(self):
+        return self.memory
+
+
+def service(**kw):
+    return MeasuredService(admit_busy_max=.9, admit_wait_max=.5, admit_memory_margin_gib=.3, **kw).admission()
 
 
 CASES = [
@@ -37,13 +50,8 @@ CASES = [
 
 
 async def concurrent_handshakes():
-    s = Service.__new__(Service)
-    s.active = set()
-    s.cfg = dict(token=None, max_conversations=1, precision_switch=True)
-    s.runtime = SimpleNamespace(vocoder=SimpleNamespace(fork=True), details={})
-    s.memory_figure = lambda: {}
-    with patch.object(app, "Service", return_value=s):
-        server = app.create_app(s.cfg)
+    s = MeasuredService(cap=1, precision_switch=True)
+    server = app.create_app(s.cfg, service_factory=lambda cfg: s)
     precision = next(route.endpoint for route in server.routes if route.path == "/api/precision")
     accepting = asyncio.Event()
 
@@ -72,18 +80,18 @@ def main():
     ok = True
     for text, kw, want in CASES:
         if want is None:   # the switched-off case: both thresholds None
-            s = SimpleNamespace(active=set(range(5)), runtime=object(), cfg=dict(admit_busy_max=None, admit_wait_max=None, admit_memory_margin_gib=None),
-                                capacity=lambda: 6, load_figure=lambda: dict(busy=0.95, worst_wait_s=2.0), memory_figure=lambda: dict(peak_gib=31, per_conversation_gib=3, total_gib=31.36))
-            got, want = Service.admission(s), (True, "")
+            s = MeasuredService(**kw, admit_busy_max=None, admit_wait_max=None, admit_memory_margin_gib=None,
+                                memory=dict(peak_gib=31, per_conversation_gib=3, total_gib=31.36))
+            got, want = s.admission(), (True, "")
         else:
             got = service(**kw)
         good = got == want
         ok &= good
         print(f"{'ok  ' if good else 'FAIL'} {text}: {got}")
-    s = SimpleNamespace(active=set(), runtime=None, cfg={}, capacity=lambda: 6, load_figure=lambda: {}, memory_figure=lambda: {})
-    good = Service.admission(s) == (False, "starting")
+    s = MeasuredService(ready=False)
+    good = s.admission() == (False, "starting")
     ok &= good
-    print(f"{'ok  ' if good else 'FAIL'} still loading: {Service.admission(s)}")
+    print(f"{'ok  ' if good else 'FAIL'} still loading: {s.admission()}")
     print("PASS" if ok else "FAIL")
     sys.exit(0 if ok else 1)
 

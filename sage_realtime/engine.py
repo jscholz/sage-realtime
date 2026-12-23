@@ -157,7 +157,91 @@ class Runtime:
         return rt
 
 
-class Session:
+class SessionOperations:
+    """Conversation state shared by sessions with different step implementations."""
+
+    def __init__(self, rt, thinker, *, inbox=None, use_gate=True, barge_in=True, echo_rms=.015):
+        self.use_gate, self.barge_in, self.echo_rms = use_gate, barge_in, echo_rms
+        self.rt, self.thinker = rt, thinker
+        self._inbox = inbox if inbox is not None else ResultInbox()
+        self._tail_open = False
+
+    @property
+    def turn_ended(self) -> bool:
+        return self.thinker.turn_ended
+
+    @property
+    def tail_open(self) -> bool:
+        return self._tail_open
+
+    @property
+    def generating(self) -> bool:
+        return not self.turn_ended or self.tail_open
+
+    def configure_interruption(self, *, allowed, barge_in):
+        self.allow_interruption, self.barge_in = allowed, barge_in
+
+    def count_tokens(self, text: str) -> int:
+        return len(self.thinker.encode(text))
+
+    def clear_frames(self) -> tuple[int, int]:
+        """Return dropped frames and tokens, retaining the current second."""
+        held = sum(map(len, self.thinker.segment_images))
+        return held, self.thinker.forget_frames(0)
+
+    def result_count(self) -> int:
+        return len(self._inbox.ready)
+
+    def take_results(self) -> list[ReadyResult]:
+        results = self._inbox.ready.copy()
+        self._inbox.ready.clear()
+        return results
+
+    def discard_result(self, key: str) -> None:
+        self._inbox.ready[:] = [r for r in self._inbox.ready if r.task_id != key]
+
+    def drive(self, steps):
+        from .thinker import drive
+
+        return drive(steps, self.rt.llm)
+
+    def release_results(self, results, speaking):
+        for r in results:
+            if r.ready_unit is None:
+                r.ready_unit = self.index
+            self._inbox.put(r)
+        return self._inbox.release(self.index, user_speaking=speaking,
+                                   reply_in_progress=self.generating)
+
+    def gate_input(self, waveform, playing, near_end=None):
+        evidence = {}
+        if self.use_gate:
+            gated = self.rt.gate(waveform)
+            chunk = gated.audio
+            evidence = dict(speech=gated.speech, probability=round(gated.probability, 3), longest_ms=round(gated.longest_ms),
+                            plain_probability=round(gated.plain_probability, 3), plain_ms=round(gated.plain_ms),
+                            rms=round(float(np.sqrt(np.mean(np.asarray(waveform, dtype=np.float32) ** 2))), 5))
+            if playing and gated.speech and near_end is not True and evidence["rms"] < self.echo_rms:
+                chunk = np.zeros_like(chunk)
+                evidence.update(speech=False, echo=True)
+        else:
+            chunk = np.asarray(waveform, dtype=np.float32)
+        speaking = float(np.sqrt(np.mean(chunk**2))) > 0.002
+        # A late onset may leave only a few unamplified VAD frames.
+        # Require confirmed double talk and substantial surviving audio
+        # before accepting less than the usual 200 ms.
+        min_plain_ms = 200
+        if playing and near_end is True and evidence.get("rms", 0) >= .025:
+            min_plain_ms = 64 if evidence["plain_probability"] >= .98 else 96
+        barged = (self.barge_in and bool(evidence.get("speech"))
+                  and (near_end is True or (near_end is None and evidence["rms"] >= 0.02))
+                  and evidence["plain_probability"] >= 0.9
+                  and evidence["plain_ms"] >= min_plain_ms
+                  and self.generating)
+        return chunk, evidence, speaking, barged
+
+
+class Session(SessionOperations):
     def __init__(self, rt: Runtime, system_prompt: str, *, admission: str = "after-reply", window: tuple[int, int] = (8000, 5000),
                  video_window: tuple[int, int] = (16000, 12000), speech_seed: int | None = None, seed: int | None = None,
                  tail: str = "spread", speech_end_floor: float = 0.15, assist_bias: float = 0.0, assist_units: int = 3, assist_after: int = 1, assist_min_speech_ms: int = 0, echo_rms: float = 0.015, barge_in: bool = True, frames_when: str = "always", route_spoken_requests: bool = True, use_gate: bool = True,
@@ -202,14 +286,12 @@ class Session:
              (normally 1.05) for punctuation closing a decimal price (e.g. 1.1).
              Both overrides are experimental. None or 0 disables each."""
         assert tail in ("oneshot", "spread")
-        self.rt = rt
         self.strong_boundary_eos = strong_boundary_eos
         self.word_end_floor = word_end_floor
         self.price_repetition_penalty = price_repetition_penalty
-        self.tail, self.use_gate, self.speech_end_floor = tail, use_gate, speech_end_floor
+        self.tail, self.speech_end_floor = tail, speech_end_floor
         self.assist_bias, self.assist_units, self.frames_when = assist_bias, assist_units, frames_when
         self.assist_after, self.assist_min_speech_ms, self.heard_ms = assist_after, assist_min_speech_ms, 0.0
-        self.echo_rms, self.barge_in = echo_rms, barge_in
         self.since_user, self.awaiting = 10**6, False       # silent seconds since the listener spoke; spoke and not answered yet
         self.final_max_tokens, self.allow_interruption = final_max_tokens, allow_interruption
         # A reply's speech can stop mid-sound: stopped by a cap (speech ceiling, final_max_tokens), or
@@ -230,8 +312,10 @@ class Session:
                 np.random.seed(seed)
                 torch.manual_seed(seed)
                 torch.cuda.manual_seed_all(seed)
-            self.thinker = Thinker(rt.llm, rt.tokenizer_file, exact=False, max_speak_tokens=max_speak_tokens, max_query_tokens=max_query_tokens,
-                                   add_timestamps=add_timestamps, window_high=window[0], window_low=window[1], seed=seed, **(decision or {}))
+            thinker = Thinker(rt.llm, rt.tokenizer_file, exact=False, max_speak_tokens=max_speak_tokens, max_query_tokens=max_query_tokens,
+                              add_timestamps=add_timestamps, window_high=window[0], window_low=window[1], seed=seed, **(decision or {}))
+            super().__init__(rt, thinker, inbox=ResultInbox(policy=admission), use_gate=use_gate,
+                             barge_in=barge_in, echo_rms=echo_rms)
             self.thinker.start(system_prompt)
             self.frame_memory = frame_memory
             self.thinker.keep_frames = frame_memory
@@ -250,12 +334,10 @@ class Session:
             self.renderer.new_turn()
             self.speech_cache = rt.speaker.new_cache()
             torch.cuda.synchronize()
-        self.inbox = ResultInbox(policy=admission)
         self.router = SpokenRequestRouter() if route_spoken_requests else None
         self.held: list[SpokenToken] = []         # words held back while they might be a spoken request
         self.speech_position = 0                  # 0 = the speech model is at the start of a reply
         self.speech_calls = 0
-        self.tail_open = False                    # text finished, speech still being generated (tail == "spread")
         self.tail_strong_eos = 0.0
         self.tail_tokens: list[int] = []          # the closing chunk's speech tokens so far
         self.reply_text = ""                      # words of the reply being spoken, and the speech tokens made for it:
@@ -267,44 +349,7 @@ class Session:
     # ---- one second ---------------------------------------------------------
     def step(self, *args, **kwargs) -> "Unit":
         """One second, run directly (see step_g)."""
-        from .thinker import drive
-
-        return drive(self.step_g(*args, **kwargs), self.rt.llm)
-
-    def _release_results(self, results, speaking):
-        for r in results:
-            if r.ready_unit is None:
-                r.ready_unit = self.index
-            self.inbox.put(r)
-        return self.inbox.release(self.index, user_speaking=speaking,
-                                  reply_in_progress=not self.thinker.turn_ended or self.tail_open)
-
-    def gate_input(self, waveform, playing, near_end=None):
-        evidence = {}
-        if self.use_gate:
-            gated = self.rt.gate(waveform)
-            chunk = gated.audio
-            evidence = dict(speech=gated.speech, probability=round(gated.probability, 3), longest_ms=round(gated.longest_ms),
-                            plain_probability=round(gated.plain_probability, 3), plain_ms=round(gated.plain_ms),
-                            rms=round(float(np.sqrt(np.mean(np.asarray(waveform, dtype=np.float32) ** 2))), 5))
-            if playing and gated.speech and near_end is not True and evidence["rms"] < self.echo_rms:
-                chunk = np.zeros_like(chunk)
-                evidence.update(speech=False, echo=True)
-        else:
-            chunk = np.asarray(waveform, dtype=np.float32)
-        speaking = float(np.sqrt(np.mean(chunk**2))) > 0.002
-        # A late onset may leave only a few unamplified VAD frames.
-        # Require confirmed double talk and substantial surviving audio
-        # before accepting less than the usual 200 ms.
-        min_plain_ms = 200
-        if playing and near_end is True and evidence.get("rms", 0) >= .025:
-            min_plain_ms = 64 if evidence["plain_probability"] >= .98 else 96
-        barged = (self.barge_in and bool(evidence.get("speech"))
-                  and (near_end is True or (near_end is None and evidence["rms"] >= 0.02))
-                  and evidence["plain_probability"] >= 0.9
-                  and evidence["plain_ms"] >= min_plain_ms
-                  and (not self.thinker.turn_ended or self.tail_open))
-        return chunk, evidence, speaking, barged
+        return self.drive(self.step_g(*args, **kwargs))
 
     def step_g(self, waveform: np.ndarray, *, frames=(), results=(), text: str | None = None, interrupt: bool = False, playing: bool = False, near_end: bool | None = None,
              hold: bool = False, ask: str | None = None, before_release=None, allow_result=False, reply_now: bool = False) -> Unit:
@@ -336,7 +381,7 @@ class Session:
                 self._reset_speech()
             if before_release:
                 before_release(speaking)
-            released = self._release_results(results, speaking)
+            released = self.release_results(results, speaking)
             if allow_result and released:
                 hold = False   # Dialogue has permission for this result
             for r in released:
@@ -380,7 +425,7 @@ class Session:
                 self.awaiting = False
             torch.cuda.synchronize()
             seconds["think"] = time.monotonic() - t
-            self.inbox.observe(self.index, user_speaking=speaking, reply_finished=(result.action == "speak" and result.end_of_turn))
+            self._inbox.observe(self.index, user_speaking=speaking, reply_finished=(result.action == "speak" and result.end_of_turn))
             unit = Unit(index=self.index, action=result.action, text="", end_of_turn=bool(result.end_of_turn), user_speaking=speaking,
                         frames=len(images), released=[r.task_id for r in released], scores=dict(result.action_scores),
                         interrupted=bool(result.speech_interrupted) or barged, gate=dict(evidence, assist=bias) if bias else evidence,
@@ -458,7 +503,7 @@ class Session:
         """An unfinished reply is abandoned: the speech model starts afresh and
         speech tokens not yet rendered are discarded."""
         self.speech_position = 0
-        self.tail_open, self.tail_tokens = False, []
+        self._tail_open, self.tail_tokens = False, []
         self.renderer.new_turn()
 
     def _render(self, tokens, **how):
@@ -519,7 +564,7 @@ class Session:
             self.speech_position = 0
             self.renderer.new_turn()
         elif end_of_turn:
-            self.tail_open, self.tail_tokens = True, list(chunk.tokens)
+            self._tail_open, self.tail_tokens = True, list(chunk.tokens)
             self.tail_strong_eos = strong
             self.tail_options = options
 
@@ -537,7 +582,7 @@ class Session:
         wave = self._render(chunk.tokens, last=finished, flush=False)
         self._emit(unit, self._fade(wave) if finished else wave)
         if finished:
-            self.speech_position, self.tail_open, self.tail_tokens = 0, False, []
+            self.speech_position, self._tail_open, self.tail_tokens = 0, False, []
             self.renderer.new_turn()
 
     def _log_stop(self, eos: bool, *, legacy: bool = False, final_max: bool = False) -> bool:

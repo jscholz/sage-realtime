@@ -3,6 +3,7 @@ import asyncio
 import json
 import logging
 import time
+from uuid import uuid4
 
 from sage_assist import Assist, OpenAICompatibleDecider, Transcript, WhisperTranscriber, reference_agent
 
@@ -10,10 +11,10 @@ from sage_assist import Assist, OpenAICompatibleDecider, Transcript, WhisperTran
 class Reference:
     """Share the models, never the conversation."""
 
-    def __init__(self, config):
+    def __init__(self, config, *, decider_factory=OpenAICompatibleDecider, transcriber_factory=WhisperTranscriber):
         self.config = config
-        self.llm = OpenAICompatibleDecider(**config["llm"])
-        self.stt = WhisperTranscriber(**config["whisper"]) if config.get("whisper") else None
+        self.llm = decider_factory(**config["llm"])
+        self.stt = transcriber_factory(**config["whisper"]) if config.get("whisper") else None
 
     def describe(self):
         return dict(model=self.config["llm"]["model"])
@@ -53,7 +54,9 @@ class LocalLink:
 
 
 class Hosted:
-    def __init__(self, reference, link, display, *, demo, camera, names, supervised, careful, fast_options):
+    def __init__(self, reference, link, display, *, demo, camera, names, supervised, careful, fast_options,
+                 clock=time.monotonic, uuid_factory=uuid4):
+        self.clock = clock
         self.link = link
         self.display = display
         self.demo = demo
@@ -62,7 +65,7 @@ class Hosted:
         self.started = {}
         self.messages = asyncio.Queue()
         cfg = reference.config
-        self.assist = Assist(link, reference.stt, reference.llm,
+        self.assist = Assist(link, reference.stt, reference.llm, clock=clock, uuid_factory=uuid_factory,
                              agent=reference_agent(reference.llm) if demo else None,
                              audit=cfg.get("audit", "separate"), auditor=cfg.get("auditor"),
                              rate=16000 if demo else 24000, float32=demo, camera=camera, names=names,
@@ -98,7 +101,7 @@ class Hosted:
             await self.assist.transcript(Transcript(event["utterance_id"], event["text"]))
         elif kind == "response.function_call_arguments.done" and self.demo:
             key = event["call_id"]
-            self.started[key] = time.monotonic()
+            self.started[key] = self.clock()
             by = "supervisor" if event["sage"]["origin"] == "handover" else "model"
             query = json.loads(event["arguments"])["request"]
             sage = {k: v for k, v in event["sage"].items() if k != "command_id"}
@@ -123,7 +126,7 @@ class Hosted:
             self.messages.put_nowait(dict(event, type="supervisor", quiet=quiet))
         elif kind == "assist.check_started":
             key = event["call_id"]
-            self.started[key] = time.monotonic()
+            self.started[key] = self.clock()
             self.messages.put_nowait(dict(type="request", task_id=key, query=event["query"], answer=event["answer"],
                                           by="supervisor", check=True))
         elif kind == "assist.check":
@@ -139,7 +142,7 @@ class Hosted:
 
     def answer(self, key, content, error=None, **fields):
         started = self.started.pop(key, None)
-        seconds = time.monotonic() - started if started is not None else 0
+        seconds = self.clock() - started if started is not None else 0
         ok = content or fields.get("confirmed")
         self.messages.put_nowait(dict(type="answer", task_id=key, seconds=seconds, status="ok" if ok else "error",
                                       content=content if ok else error or "No answer.", **fields))

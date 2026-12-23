@@ -11,11 +11,12 @@ from types import SimpleNamespace
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from sage_realtime.engine import SessionOperations
 from sage_realtime.dialogue import Dialogue  # noqa: E402
 from sage_realtime.thinker import drive  # noqa: E402
 
 
-class Model:
+class Model(SessionOperations):
     """Wants to reply in the seconds listed in `wants` (until it has replied);
     a reply lasts two seconds. Records what it was asked to do."""
 
@@ -23,9 +24,7 @@ class Model:
         self.wants, self.user = set(wants), set(user)
         self.t = 0
         self.replying = 0
-        self.thinker = SimpleNamespace(turn_ended=True)
-        self.tail_open = False
-        self.rt = SimpleNamespace(llm=None)
+        super().__init__(SimpleNamespace(llm=None), SimpleNamespace(turn_ended=True))
         self.log = []
 
     def expect_reply(self):

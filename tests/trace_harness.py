@@ -6,11 +6,10 @@ import selectors
 import sys
 from collections import deque
 from dataclasses import dataclass
-from functools import partial
 from itertools import count
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import numpy as np
 from fastapi import WebSocketDisconnect
@@ -67,22 +66,20 @@ class Clock(selectors.DefaultSelector):
         return int(self.now * 1e9)
 
 
-class Session:
-    _release_results = engine.Session._release_results
+class Session(engine.SessionOperations):
     frames_seen = 0
-    tail_open = False
 
     def __init__(self, runtime, prompt, **options):
-        self.rt = runtime
-        self.thinker = SimpleNamespace(turn_ended=True, segment_images=[], forget_frames=lambda keep: 0)
+        thinker = SimpleNamespace(turn_ended=True, segment_images=[], forget_frames=lambda keep: 0)
         self.n = 0
         self.inbox = engine.ResultInbox(policy="quiet")
+        super().__init__(runtime, thinker, inbox=self.inbox)
 
     def expect_reply(self):
         pass
 
     def cut_speech(self):
-        self.tail_open = False
+        self._tail_open = False
 
     def close(self):
         pass
@@ -101,7 +98,7 @@ class Session:
             self.inbox.last_speech_unit = self.index
         if options.get("before_release"):
             options["before_release"](step.user_speaking)
-        results = self._release_results(results, step.user_speaking)
+        results = self.release_results(results, step.user_speaking)
         if options.get("allow_result") and results:
             hold = False
         assert bool(results) == (action in ("result", "error_result", "listen_result")), f"unexpected result timing at second {self.n}"
@@ -114,7 +111,7 @@ class Session:
             action, text = ("listen", "") if action == "listen_result" else ("speak", results[0].content)
         speaking = action == "speak"
         self.thinker.turn_ended = not speaking or step.end_of_turn
-        self.tail_open = not step.speech_done
+        self._tail_open = not step.speech_done
         return engine.Unit(self.n, action, text=text, query=query, forced=forced, scores=scores,
                            end_of_turn=speaking and step.end_of_turn, speech_done=step.speech_done,
                            audio=np.array(step.audio, np.float32) if speaking else None,
@@ -133,7 +130,9 @@ class Service:
     batcher = None
     served = 0
 
-    def __init__(self, case):
+    def __init__(self, case, *, reference=None, cfg=None):
+        self.reference = reference
+        self.cfg = cfg or self.cfg
         self.answer_delay = case.answer_delay
         self.active = set()
         self.runtime = SimpleNamespace(steps=deque(case.steps), llm=None, details={}, vocoder=SimpleNamespace(voice="fake"))
@@ -260,27 +259,23 @@ class Socket:
         send(None if rt else dict(type="stop"))
 
 
-async def run(case, path, clock):
-    service = Service(case)
-    sock = Socket(service)
-    ids = count(1)
-    uuid = SimpleNamespace(uuid4=lambda: SimpleNamespace(hex=f"{next(ids):08x}" + "0" * 24))
+async def run(case, path, clock, session_factory=Session, cfg=None):
     from sage_realtime.server import hosted
 
+    ids = count(1)
     models = Models(case)
-    models.answers = service.answers
+    reference = None
     if case.assists == "server":
-        service.reference = hosted.Reference(dict(llm=dict(model="fake", base_url="unused")))
-        service.reference.stt = service.reference.llm = models
-    with (patch.object(app, "Service", return_value=service), patch.object(engine, "Session", Session),
-          patch.object(hosted, "Assist", partial(hosted.Assist, clock=clock.monotonic)),
-          patch.object(hosted, "time", clock), patch("sage_assist.assist.uuid4", uuid.uuid4), patch.object(app, "uuid", uuid), patch.object(dialogue, "uuid", uuid),
-          patch.object(app, "time", clock), patch.object(realtime, "time", clock),
-          patch.object(dialogue, "Dialogue", partial(dialogue.Dialogue, clock=clock.monotonic))):
-        server = app.create_app(service.cfg)
-        handler = next(route.endpoint for route in server.routes if route.path == path)
-        async with asyncio.timeout(90):
-            await asyncio.gather(handler(sock), sock.feed(case, path == "/v1/realtime"))
+        reference = hosted.Reference(dict(llm=dict(model="fake"), whisper=dict(model="fake")),
+                                     decider_factory=lambda **kw: models, transcriber_factory=lambda **kw: models)
+    service = Service(case, reference=reference, cfg=cfg)
+    models.answers = service.answers
+    sock = Socket(service)
+    server = app.create_app(service.cfg, service_factory=lambda cfg: service, session_factory=session_factory,
+                            clock=clock.monotonic, uuid_factory=lambda: SimpleNamespace(hex=f"{next(ids):08x}" + "0" * 24))
+    handler = next(route.endpoint for route in server.routes if route.path == path)
+    async with asyncio.timeout(90):
+        await asyncio.gather(handler(sock), sock.feed(case, path == "/v1/realtime"))
     trace = service.store.open.return_value
     trace.close.assert_called_once_with(reason="left" if path == "/v1/realtime" else "stopped", units=len(case.steps), frames_seen=0)
     for call in trace.event.call_args_list:
@@ -290,13 +285,13 @@ async def run(case, path, clock):
     return sock.events
 
 
-def replay(case, path):
+def replay(case, path, **options):
     clock = Clock()
     loop = asyncio.SelectorEventLoop(clock)
     loop.time = clock.monotonic
     errors = []
     loop.set_exception_handler(lambda loop, context: errors.append(context))
     with asyncio.Runner(loop_factory=lambda: loop) as runner:
-        events = runner.run(run(case, path, clock))
+        events = runner.run(run(case, path, clock, **options))
     assert not errors, errors
     return events
