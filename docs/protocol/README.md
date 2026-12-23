@@ -394,6 +394,11 @@ are never swallowed. Without `utterance_id` a hand-over is never covered.
               "playing_source": "report", "aec": true, "echo_guard": false}}
 ```
 
+`utterance_id` on a unit is the listener's current (or last) utterance; `reply_id` is whatever reply is playing in
+that second. They are NOT a pairing: during an interruption the unit carries the interrupting utterance next to the
+reply being interrupted. The utterance a reply answers is `sage.reply.done.utterance_id` (and `reply_start`'s,
+where present); a reply that started before an utterance began cannot be its answer.
+
 `voice_ms` is the speech detector's clear-voice time in that second
 (`gate.plain_ms`; 1000 when gating is off). `queued_audio_ms` is the server's
 estimate of reply audio sent but not yet played (it assumes real-time playback
