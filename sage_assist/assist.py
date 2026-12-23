@@ -14,7 +14,7 @@ from .audit import configure, evaluate
 from .agent import Agent, Request, answer
 from .decider import Decider
 from .link import RealtimeLink, SageLink
-from .playback import valid_playback
+from .playback import normalize_playback
 from .self_speech import SelfSpeechFilter
 from .profile import DEFAULT_USER_NAME, Profile
 from .supervisor import CHECK, HANDOFF, Decision, check_question, check_verdict, classify_reply, consult, personal_request
@@ -94,7 +94,7 @@ class Assist:
             settings["profile"] = asdict(profile)
         if options.get("attention_s") is not None:
             settings["attention_s"] = options["attention_s"]
-        if names or (names is None and profile) or settings.get("speak") == "when_addressed":
+        if names or (names is None and profile):
             settings["speak"] = "never"
         if token is not None:
             settings["token"] = token
@@ -268,8 +268,10 @@ class Assist:
     async def playback(self, reply_id: str, played_ms: float, at_sample: int, queued_ms=None):
         """Report actual speaker progress on the append sample clock."""
         report = wire.playback_event(reply_id, played_ms, at_sample, queued_ms)
-        if not valid_playback(report):
-            raise ValueError("Invalid playback report")
+        report = normalize_playback(report)
+        if report is None:
+            self.self_speech.warn_playback("invalid")
+            return
         await self.link.send(report)
         self.observe_playback(report)
 
@@ -288,20 +290,20 @@ class Assist:
 
     async def answer_call(self, call_id: str, text: str) -> None:
         await self._output(call_id, dict(reply=text))
-        self.observe_agent_answer(text)
 
     async def aclose(self) -> None:
         await self.link.aclose()
 
     async def append(self, pcm: bytes) -> None:
-        """Send client-rate mono signed little-endian PCM16 and keep it for STT."""
-        if len(pcm) % 2:
-            raise ValueError("PCM16 needs whole samples")
+        """Send mono little-endian samples in the configured PCM16 or float32 format."""
         self.observe_audio(pcm)
         await self.link.send(wire.append_event(pcm))
 
     def observe_audio(self, pcm: bytes):
         """Tee an append already sent by another client, in its original format."""
+        pcm = memoryview(pcm).cast("B")
+        if len(pcm) % self._sample_bytes:
+            raise ValueError("Audio append needs whole samples")
         if self.cutter:
             self.cutter.append(pcm)
         self._samples += len(pcm) // self._sample_bytes
@@ -402,10 +404,10 @@ class Assist:
             self.names = tuple(names)
         if wake_enabled is not None:
             self.wake_enabled = wake_enabled
-        if "input" in settings:
+        if "echo" in settings.get("input", {}):
             self.raw = settings["input"].get("echo") == "raw"
-        self.muted = settings.get("mute", False)
-        self.quiet = settings.get("quiet", False)
+        self.muted = settings.get("mute", self.muted)
+        self.quiet = settings.get("quiet", self.quiet)
         previous = self.speak
         self.speak = settings.get("speak", self.speak)
         if self.muted or (previous != self.speak and self.speak != "always"):

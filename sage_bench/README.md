@@ -48,9 +48,12 @@ Copy a JSON file to customize it. All times are seconds except `jitter_ms`.
   `reply` number, default 1. An unmet trigger leaves the line unscheduled.
 - `settings` includes `speak`, `names`, `attention_s`, `interrupt_response`
   and `input.echo`. The transport keeps one client Assist for every speak mode,
-  including `always`. It emulates `when_addressed` using `never` plus the
-  configured wake names. Native
-  `when_addressed` requires hosted STT. The bench matches known text to
+  including `always`. In `always` it observes playback and transcripts
+  without calling the decider, even with `--llm-url`. Use `--active-assist`
+  to enable supervision, promise handling and checks in this mode.
+  Scripted checks return `CONFIRMED`. The transport emulates `when_addressed`
+  using `never` plus the configured wake names. Native `when_addressed`
+  requires hosted STT. The bench matches known text to
   detected utterances by clip midpoint on the `client_samples` clock, just
   like WAV replay. It submits through Assist at audio end plus
   `transcript_delay` (default 0.25, override with `--stt-delay`), or when the

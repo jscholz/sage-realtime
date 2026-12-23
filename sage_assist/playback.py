@@ -3,11 +3,30 @@
 
 def playback_samples(reply_id, played, at_sample, queued, rate=24000):
     """Convert device counts to the arguments of Assist.playback."""
-    return reply_id, played * 1000 / rate, at_sample, queued * 1000 / rate
+    queue_ms = None if queued is None else float(queued) * 1000 / rate
+    return reply_id, float(played) * 1000 / rate, at_sample, queue_ms
+
+
+def normalize_playback(report):
+    """Copy a device report into JSON-native numbers, omitting unknown queue depth."""
+    try:
+        result = dict(report)
+        if not isinstance(result["reply_id"], str) or not result["reply_id"]:
+            return None
+        if isinstance(result["at_sample"], bool) or result["at_sample"] < 0:
+            return None
+        result["at_sample"] = int(result["at_sample"])
+        if result.get("queued_ms") is None:
+            result.pop("queued_ms", None)
+        else:
+            result["queued_ms"] = float(result["queued_ms"])
+        result["played_ms"] = float(result["played_ms"])
+        if not all(0 <= ms < 2**31 for ms in (result["played_ms"], result.get("queued_ms", 0))):
+            return None
+        return result
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
 
 
 def valid_playback(report):
-    return (isinstance(report.get("reply_id"), str) and bool(report["reply_id"])
-            and type(report.get("at_sample")) is int and report["at_sample"] >= 0
-            and all(type(x) in (int, float) and 0 <= x < 2**31
-                    for x in (report.get("played_ms"), report.get("queued_ms", 0))))
+    return normalize_playback(report) is not None

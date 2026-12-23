@@ -76,6 +76,10 @@ class Bench(unittest.TestCase):
 
         cls.echo, cls.barge, cls.meeting, cls.attention = asyncio.run(replay())
 
+    def test_passive_always_counts(self):
+        for metrics in (self.echo, self.barge):
+            self.assertEqual((len(metrics["decisions"]), metrics["handovers"], metrics["replies"]), (0, 0, 1))
+
     def test_echo(self):
         reply, = self.echo["reply_completeness"].values()
         self.assertEqual(reply["generated_seconds"], 4)

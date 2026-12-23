@@ -36,8 +36,10 @@ def normalize(event):
 
 
 class SageRealtimeTransport:
-    def __init__(self, url="ws://127.0.0.1:18080/v1/realtime", decider=None, *, log=None):
+    def __init__(self, url="ws://127.0.0.1:18080/v1/realtime", decider=None, *, log=None, active_assist=False):
         self.url, self.decider, self.log = url, decider, log
+        self.active_assist = active_assist
+        self.transcripts = ExternalTranscripts()
         self._default_decider = None
 
     def default_decider(self, decider):
@@ -45,9 +47,11 @@ class SageRealtimeTransport:
 
     async def connect(self, settings):
         options = settings.copy()
-        names = options.pop("names", [])
-        if options.get("speak") == "always":
-            names = ()
+        self.names = options.pop("names", [])
+        if options.get("speak") == "when_addressed":
+            options["speak"] = "never"
+        wake = options.get("speak") == "never"
+        active = wake or self.active_assist
         self.queue = asyncio.Queue()
 
         def log(event):
@@ -57,8 +61,12 @@ class SageRealtimeTransport:
                 self.queue.put_nowait(event)
 
         decider = self.decider if self.decider is not None else self._default_decider
-        self.assist = await Assist.connect(self.url, ExternalTranscripts(), decider, names=names,
-                                           settings=options, on_event=self.queue.put_nowait, log=log)
+        self.assist = await Assist.connect(
+            self.url, self.transcripts, decider if active else None,
+            names=self.names if wake else (), settings=options,
+            supervisor=active, promises=active, checks=active,
+            on_event=self.queue.put_nowait, log=log)
+        self.link = self.assist.link
 
     async def events(self):
         reader = asyncio.create_task(self.assist.run())

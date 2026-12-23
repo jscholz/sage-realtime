@@ -377,9 +377,16 @@ owns sending. If another component already sent them, call
 `assist.observe_audio(pcm)` and `assist.observe_playback(report)` instead.
 The latter accepts a playback dictionary and returns whether it updated local
 timing. Report an empty queue explicitly with `queued_ms=0` on flush.
-The filter ignores invalid values, older sample positions and played-time
-regressions while the previous report is fresh (up to 1.5 seconds). The server
-checks reply ownership, generated duration and its own capture cursor.
+The filter ignores older sample positions and played-time regressions for
+the same reply, regardless of age. Use a new reply ID for a restart.
+Invalid and regressing reports each produce one warning per filter.
+The server checks reply ownership, generated duration and its own capture cursor.
+
+Call `observe_*` on the Assist reader task or serialize calls with `handle`
+through the same queue or lock. Synchronous observations run without yielding
+on the owning event loop. Use the configured audio format for both append
+paths (two bytes per PCM16 sample or four with `float32=True`).
+Partial settings updates preserve omitted fields.
 
 With `ExternalTranscripts()`, call `assist.observe_transcript(Transcript(uid, text))`
 for each final or revision. The reader waits for the final unit when necessary.

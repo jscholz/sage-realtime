@@ -37,9 +37,10 @@ _KINDS = {wire.SAGE_REPLY_DONE: "done", wire.SAGE_REPLY_HELD: "held", wire.SAGE_
 
 class TranscriptMatcher:
     """Match line midpoints in seconds to half-open capture spans."""
-    def __init__(self, rate=24000):
+    def __init__(self, rate=24000, *, replay=False):
+        self.replay = replay
         self.rate = rate
-        self.consumed = None
+        self.consumed = 0 if replay else None
         self.start = 0
 
     def observe(self, event, lines):
@@ -55,7 +56,7 @@ class TranscriptMatcher:
             if span:
                 self.consumed = span[1]
             return []
-        if event.get("source") == "text":
+        if not self.replay and event.get("source") == "text":
             return []
         if boundary is None:
             # Legacy transports with no capture clock report one second per unit.

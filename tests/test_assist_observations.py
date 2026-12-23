@@ -1,5 +1,6 @@
 """CPU playback parity across client adapters, with an in-memory ordered link."""
 import asyncio
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -10,6 +11,8 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from sage_assist import Assist, ExternalTranscripts, Profile, RealtimeLink, Transcript
 from sage_assist.observations import TranscriptMatcher, project_events
+from sage_assist.replay import timed_transcripts
+from sage_bench.scenario import ScriptedDecider
 from sage_bench.metrics import summarize
 from sage_bench.runner import run
 from sage_bench.transport import SageRealtimeTransport
@@ -107,12 +110,91 @@ class Observations(unittest.IsolatedAsyncioTestCase):
         grant = [dict(held_id="offer")]
         for label, reports, expected, grants in [
             ("delayed", [(1000, 228000, 200)], QUESTION, grant),
-            ("corrected", [(1000, 168000, 500), (500, 228000, 200)], QUESTION, grant),
+            ("regression", [(1000, 168000, 500), (500, 228000, 200)], ECHO + " " + QUESTION, []),
             ("flushed", [(0, 228000, 200), (0, 228000, 0)], ECHO + " " + QUESTION, []),
         ]:
             for adapter in (remote, bench):
                 with self.subTest(case=label, adapter=adapter.__name__):
                     self.assertEqual(await replay(adapter, reports), ([expected], grants))
+
+    async def test_device_numbers(self):
+        link = Link()
+        assist = Assist(link)
+        await assist.playback("r", np.float32(3.5), 5.0, None)
+        await assist.playback("r", np.int64(4), np.int32(6), np.float32(1))
+        self.assertEqual(json.loads(json.dumps(link.sent)), [
+            dict(type="sage.playback", reply_id="r", played_ms=3.5, at_sample=5),
+            dict(type="sage.playback", reply_id="r", played_ms=4, at_sample=6, queued_ms=1)])
+        self.assertTrue(assist.observe_playback(dict(reply_id="r", played_ms=np.float32(5),
+                                                     at_sample=np.int64(7), queued_ms=None)))
+        self.assertNotIn("queued_ms", assist.self_speech.reports["r"])
+        with self.assertLogs("sage_assist.self_speech", "WARNING") as logs:
+            await assist.playback("r", float("nan"), 9)
+            await assist.playback("r", float("nan"), 10)
+        self.assertEqual(len(logs.records), 1)
+        self.assertEqual(len(link.sent), 2)
+
+    async def test_address_policy_and_transport_compatibility(self):
+        link = Link()
+        with patch.object(RealtimeLink, "connect", return_value=link) as connect:
+            await Assist.connect("url", settings=dict(speak="when_addressed"))
+            connect.assert_awaited_once_with("url", speak="when_addressed")
+            transport = SageRealtimeTransport("url", decider=Mock())
+            source = transport.transcripts
+            await transport.connect(dict(speak="when_addressed", names=["Guide"]))
+            connect.assert_awaited_with("url", speak="never")
+        self.assertIs(transport.link, link)
+        self.assertIs(transport.assist.transcriber, source)
+        self.assertIs(transport.assist.decider, transport.decider)
+        self.assertEqual(transport.names, ["Guide"])
+        await transport.answer_call("c", "yes")
+        self.assertEqual(link.sent[-1]["item"]["call_id"], "c")
+        self.assertFalse(transport.assist.lines)
+
+    async def test_always_opt_in(self):
+        for active in (False, True):
+            decider = Mock()
+            transport = SageRealtimeTransport(decider=decider, active_assist=active)
+            with patch.object(RealtimeLink, "connect", return_value=Link()):
+                await transport.connect(dict(speak="always", names=["Guide"]))
+            assist = transport.assist
+            self.assertEqual((assist.supervisor, assist.promises, assist.checks), (active,) * 3)
+            self.assertIs(assist.decider, decider if active else None)
+            self.assertFalse(assist.names)
+        check = dict(content=json.dumps(dict(task_id="check_r", query="Verify this")))
+        result = await ScriptedDecider([]).complete([check])
+        self.assertEqual(json.loads(result.text)["content"], "CONFIRMED")
+
+    async def test_partial_settings_and_sample_width(self):
+        for width in (2, 4):
+            assist = Assist(Link(), float32=width == 4)
+            await assist.observe_settings(dict(mute=True, quiet=True))
+            await assist.observe_settings(dict(attention_s=3))
+            self.assertTrue(assist.muted and assist.quiet)
+            await assist.observe_settings(dict(mute=False))
+            self.assertTrue(assist.quiet)
+            self.assertFalse(assist.muted)
+            await assist.append(bytes(width * 5))
+            assist.observe_audio(memoryview(np.zeros(2, np.float32 if width == 4 else np.int16)))
+            self.assertEqual(assist._samples, 7)
+            with self.assertRaises(ValueError):
+                await assist.append(bytes(width // 2))
+            self.assertEqual(assist._samples, 7)
+
+    def test_replay_capture_clock(self):
+        path = Mock()
+        path.read_text.return_value = json.dumps(dict(start=0, end=1, text="hello"))
+        submitted = []
+        feed = timed_transcripts(path, submitted.append)
+        edge = dict(type="sage.utterance", started_seq=1, utterance_id="u")
+        feed(edge)
+        feed(dict(edge, ended_seq=2))
+        self.assertEqual(submitted, [])
+        feed(dict(edge, source="text", client_samples=[0, RATE]))
+        feed(dict(edge, source="text", ended_seq=2))
+        self.assertEqual(submitted, [Transcript("u", "hello")])
+        rows = [dict(start=0, end=1)]
+        self.assertEqual(TranscriptMatcher().observe(dict(edge, ended_seq=2), rows), rows)
 
     async def test_always(self):
         self.assertEqual(await replay(bench, [(1000, 228000, 200)], "always"), ([QUESTION], []))
@@ -147,7 +229,7 @@ class Observations(unittest.IsolatedAsyncioTestCase):
         correction = dict(report, played_ms=400, at_sample=RATE+1)
         self.assertFalse(assist.observe_playback(correction))
         assist.observe_audio(bytes(RATE*6))
-        self.assertTrue(assist.observe_playback(correction))
+        self.assertFalse(assist.observe_playback(correction))
         await assist.observe_settings(dict(mute=True), profile=Profile(agent=dict(name="Guide")),
                                       wake_enabled=False)
         self.assertTrue(assist.muted)

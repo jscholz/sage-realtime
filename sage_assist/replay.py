@@ -13,8 +13,8 @@ from .demo import read_wav, stream_wav
 def timed_transcripts(path, source):
     """Match transcript midpoints in WAV seconds to the server's sample clock."""
     rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
-    matcher = TranscriptMatcher()
-    submit = source.submit if isinstance(source, ExternalTranscripts) else source
+    matcher = TranscriptMatcher(replay=True)
+    submit = getattr(source, "submit", source)
 
     def observe(event):
         matched = matcher.observe(event, rows)

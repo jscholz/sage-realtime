@@ -1,10 +1,11 @@
 """Match microphone transcription against overlapping, rendered reply units."""
+import logging
 import re
 from difflib import SequenceMatcher
 from functools import lru_cache
 from itertools import groupby
 
-from .playback import valid_playback
+from .playback import normalize_playback
 
 
 OPENERS = set("so okay well and but hey yes no wait sorry".split())
@@ -206,21 +207,25 @@ class SelfSpeechFilter:
         self.owners = {}
         self.onsets = {}
         self.echo_guard = False
+        self._playback_warnings = set()
+
+    def warn_playback(self, reason):
+        if reason not in self._playback_warnings:
+            self._playback_warnings.add(reason)
+            logging.getLogger(__name__).warning("Ignoring %s playback report", reason)
 
     def note_playback(self, report, *, cursor=0):
-        """Ignore reordered reports and regressions while the prior report is fresh."""
-        if not valid_playback(report):
+        """Both clocks are monotonic for the lifetime of a reply ID."""
+        report = normalize_playback(report)
+        if report is None:
+            self.warn_playback("invalid")
             return False
         rid = report["reply_id"]
         old = self.reports.get(rid)
-        if old:
-            at = report["at_sample"]
-            if at < old["at_sample"]:
-                return False
-            now = max(cursor, at, round(self.clock * self.rate))
-            if report["played_ms"] < old["played_ms"] and now - old["at_sample"] <= 1.5 * self.rate:
-                return False
-        _put(self.reports, rid, report.copy())
+        if old and any(report[k] < old[k] for k in ("at_sample", "played_ms")):
+            self.warn_playback("regressing")
+            return False
+        _put(self.reports, rid, report)
         return True
 
     def observe(self, event):

@@ -22,6 +22,9 @@ class ScriptedDecider:
         self.script = {line["text"]: line.get("decision", "leave") for line in lines}
 
     async def complete(self, messages, **kwargs):
-        text = json.loads(messages[-1]["content"])["latest"]
+        request = json.loads(messages[-1]["content"])
+        if request.get("task_id", "").startswith("check_"):
+            return Completion(json.dumps(dict(content="CONFIRMED")))
+        text = request["latest"]
         decision = self.script.get(text, "leave")
         return Completion(json.dumps(dict(decision=decision, query=text if decision == "delegate" else "")))
