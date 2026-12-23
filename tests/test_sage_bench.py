@@ -1,6 +1,10 @@
 """Real-time localhost sessions with scripted CPU generation."""
 import asyncio
+import base64
 import io
+import json
+import subprocess
+import sys
 import os
 import unittest
 from tempfile import TemporaryDirectory
@@ -48,6 +52,14 @@ async def exercise(name):
             steps[i] = Second(user_speaking=True, plain_ms=700)
             steps[i+1] = Second("speak", "Held", end_of_turn=True)
             steps[i+2] = Second("speak", "Answer", end_of_turn=True, audio=np.full(4800, .1))
+
+    async def client(url):
+        return await run(case, SageRealtimeTransport(url), tts=TestTone())
+
+    return await session(steps, client)
+
+
+async def session(steps, client, socket_type=Socket):
     fake = Service(Scenario(steps))
     with patch.object(app, "Store", return_value=fake.store):
         server = app.create_app({**app.DEFAULTS, **fake.cfg, "voice": "fake"})
@@ -56,13 +68,88 @@ async def exercise(name):
     handler = next(r.endpoint for r in server.routes if r.path == "/v1/realtime")
 
     async def serve(socket):
-        await handler(Socket(socket))
+        await handler(socket_type(socket))
 
     async with websockets.serve(serve, "127.0.0.1", 0) as listener:
         url = f"ws://127.0.0.1:{listener.sockets[0].getsockname()[1]}/v1/realtime"
-        m = await run(case, SageRealtimeTransport(url), tts=TestTone())
+        m = await client(url)
     assert not fake.runtime.steps
     return m
+
+
+class CaptureTest(unittest.TestCase):
+    def test_save_capture(self):
+        sent = bytearray()
+        playback = []
+
+        class RecordingSocket(Socket):
+            def __init__(self, socket):
+                super().__init__(socket)
+
+                async def receive():
+                    text = await socket.recv()
+                    event = json.loads(text)
+                    if event["type"] == "input_audio_buffer.append":
+                        sent.extend(base64.b64decode(event["audio"]))
+                    elif event["type"] == "sage.playback":
+                        event.pop("event_id", None)
+                        playback.append(dict(event, sent_sample=len(sent) // 2))
+                    return text
+
+                self.receive_text = receive
+
+        async def client(url):
+            output = io.StringIO()
+            with patch("sys.argv", ["sage_bench", "--url", url, "--seconds", "3", "--echo", "raw",
+                                    "--save-capture", str(directory)]), redirect_stdout(output):
+                await asyncio.to_thread(main)
+            return json.loads(output.getvalue())
+
+        with TemporaryDirectory(dir=".") as tmp:
+            directory = Path(tmp) / "capture"
+            steps = [Second("speak", "Answer", end_of_turn=True, audio=np.full(13200, .1)),
+                     Second(), Second()]
+            with patch.object(engine, "Session", Model):
+                result = asyncio.run(session(steps, client, RecordingSocket))
+            self.assertEqual({p.name for p in directory.iterdir()},
+                             {"mic-as-sent.wav", "reference.wav", "replies.jsonl",
+                              "playout.jsonl", "events.jsonl", "result.json"})
+            for path in directory.iterdir():
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(json.loads((directory / "result.json").read_text()), result)
+            mic, rate = sf.read(directory / "mic-as-sent.wav", dtype="int16")
+            ref, ref_rate = sf.read(directory / "reference.wav", dtype="int16")
+            self.assertEqual((rate, ref_rate, mic.shape, ref.shape), (24000, 24000, (72000,), (72000,)))
+            self.assertEqual(mic.astype("<i2").tobytes(), sent)
+
+            def rows(name):
+                return [json.loads(line) for line in (directory / name).read_text().splitlines()]
+
+            chunk, = rows("replies.jsonl")
+            start = chunk["start_sample"]
+            self.assertGreaterEqual(start, chunk["at_sample"])
+            expected = np.zeros_like(ref)
+            expected[start:start+13200] = 3276
+            np.testing.assert_array_equal(ref, expected)
+            events = rows("events.jsonl")
+            self.assertEqual(events[0]["type"], "session.created")
+            delta, = [e for e in events if e["type"] == "response.output_audio.delta"]
+            self.assertNotIn("delta", delta)
+            self.assertEqual(delta["audio_bytes"], 26400)
+            self.assertEqual(delta["received_at"], chunk["received_at"])
+            reports = rows("playout.jsonl")
+            self.assertEqual(reports, playback)
+            self.assertEqual(reports[-1]["played_ms"], 550)
+            self.assertEqual(reports[-1]["reply_id"], chunk["reply_id"])
+            script = Path(__file__).resolve().parents[1] / "bench/replay_cut.py"
+            output = subprocess.check_output([sys.executable, script, directory], text=True)
+            evidence = json.loads(output.split("s ", 1)[1])
+            for field in ("near_end", "plain_ms", "clean_rms", "margin_db", "echo_delay_ms"):
+                self.assertIn(field, evidence)
+            self.assertIsInstance(evidence["near_end"], bool)
+            self.assertGreater(evidence["render_rms"], 0)
+            unit = next(e for e in events if e["type"] == "sage.unit" and e["client_samples"] == [24000, 48000])
+            self.assertEqual(evidence["plain_ms"], unit["evidence"]["plain_ms"])
 
 
 class Bench(unittest.TestCase):

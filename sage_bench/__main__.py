@@ -18,6 +18,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scenario", default="echo_only", help="built-in name or JSON file")
     parser.add_argument("--url", default="ws://127.0.0.1:18080/v1/realtime")
+    parser.add_argument("--save-capture", metavar="DIR", help="save private audio and event logs for offline replay")
     parser.add_argument("--transport", help="module:factory accepting url")
     parser.add_argument("--tts-command")
     parser.add_argument("--tts-voice")
@@ -56,8 +57,9 @@ def main():
             decider = OpenAICompatibleDecider(args.llm_url, args.model, api_key_env=args.llm_key_env)
         transport = SageRealtimeTransport(args.url, decider, active_assist=args.active_assist)
     try:
-        result = asyncio.run(run(case, transport, tts=PiperCommand(args.tts_command), voice=args.tts_voice))
-    except (ValueError, FileNotFoundError) as exc:
+        result = asyncio.run(run(case, transport, tts=PiperCommand(args.tts_command), voice=args.tts_voice,
+                                 save_capture=args.save_capture))
+    except (ValueError, FileNotFoundError, FileExistsError) as exc:
         parser.error(str(exc))
     print(json.dumps(result, indent=2))
     print(table(result), file=sys.stderr)

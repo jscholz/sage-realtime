@@ -36,9 +36,11 @@ class RealtimeLink:
         self.closed = False
         self.last_seq = 0
         self.reader = None
+        self.on_receive = None
 
     @classmethod
-    async def connect(cls, url: str, *, token=None, consume_events=True, **settings):
+    async def connect(cls, url: str, *, token=None, consume_events=True, on_receive=None, **settings):
+        """on_receive observes each wire event synchronously, including the handshake."""
         import websockets
 
         parts = urlsplit(url)
@@ -47,6 +49,7 @@ class RealtimeLink:
         headers = {"Authorization": f"Bearer {token}"} if token else None
         socket = await websockets.connect(url, additional_headers=headers, max_size=2**23)
         link = cls(socket, consume_events=consume_events)
+        link.on_receive = on_receive
         try:
             async with asyncio.timeout(30):
                 created = await link._receive()
@@ -74,6 +77,8 @@ class RealtimeLink:
         if event["seq"] <= self.last_seq:
             raise ValueError("Out of order server event")
         self.last_seq = event["seq"]
+        if self.on_receive:
+            self.on_receive(event)
         if self.queue is not None:
             self.queue.put_nowait(event)
         return event

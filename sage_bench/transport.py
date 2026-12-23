@@ -39,6 +39,7 @@ class SageRealtimeTransport:
     def __init__(self, url="ws://127.0.0.1:18080/v1/realtime", decider=None, *, log=None, active_assist=False):
         self.url, self.decider, self.log = url, decider, log
         self.active_assist = active_assist
+        self.capture = None
         self.transcripts = ExternalTranscripts()
 
     def default_decider(self, decider):
@@ -64,6 +65,7 @@ class SageRealtimeTransport:
             self.url, self.transcripts, self.decider if active else None,
             names=self.names if wake else (), settings=options,
             supervisor=active, promises=active, checks=active,
+            on_receive=self.capture.receive if self.capture else None,
             on_event=self.queue.put_nowait, log=log)
         self.link = self.assist.link
 

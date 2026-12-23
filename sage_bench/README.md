@@ -20,6 +20,46 @@ the mic block. A clear drops queued audio. Reflections from already played
 samples continue. Playback reports use cumulative played time per reply and
 a jittered, nondecreasing microphone sample index.
 
+## Capture and replay
+
+Use a fresh private directory for each run. Captures include voices, transcripts
+and other session data. Never commit them.
+
+```sh
+python -m sage_bench --url "$SAGE_URL" --scenario echo_only --echo raw --save-capture runs/case
+python bench/replay_cut.py runs/case
+```
+
+Capture buffers the session in memory and writes mode 0600 files before checking
+scenario expectations. The mono PCM16 WAVs start at client sample zero.
+`mic-as-sent.wav` contains the bytes sent after mixing. `reference.wav` contains
+speaker samples before room simulation, including silence during gaps.
+`result.json` matches stdout.
+
+* `events.jsonl` records wire events with Unix seconds in `received_at`, the number
+  of microphone samples sent in `at_sample`, and decoded `audio_bytes` instead of
+  audio payloads. Custom transports expose only their normalized events.
+* `replies.jsonl` uses the same receipt clock. Each chunk has a string `reply_id`,
+  `samples`, `played_samples`, and a playback offset in `start_sample` and
+  `start_ms` (both null if never played).
+* `playout.jsonl` preserves each playback report, including its jittered
+  `at_sample`. The extra `sent_sample` locates it relative to microphone appends.
+
+Replay requires the `aec` extra and runs the raw conditioner with default policy,
+even for a `cancelled` run. It scores complete seconds overlapping speaker audio
+or reported as playing by the server. A star marks a near-end decision.
+`plain_ms` comes from the matching server unit and is null if unavailable.
+Replay uses receipt as a proxy for server send time and only has the rendered
+portion of interrupted replies. Network timing and server-side float samples
+before PCM conversion can affect scores. It does not regenerate VAD or model
+decisions. A near-end mark alone does not imply a cut.
+
+The WAV pair works with the bench `SAGE_ECHO_CASE` impulse-response test.
+`tests/test_echo_real.py` expects four specific replies, one start per reply,
+numeric playout indices and recording-specific verdicts. Bench logs retain
+individual chunks and wire IDs. `bench/linear_echo.py` can read both WAVs,
+but its comparison also requires a separate `stt-input.wav` and word labels.
+
 ## Scenarios
 
 Pass a [built-in](scenarios/) name or a JSON path to `--scenario`.

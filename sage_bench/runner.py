@@ -10,16 +10,17 @@ from sage_assist.observations import TranscriptMatcher
 from sage_assist.playback import playback_samples
 
 from .acoustics import Microphone
+from .capture import Capture
 from .metrics import summarize
 from .scenario import ScriptedDecider
 from .speech import RATE, read
 from .tts import PiperCommand, TTS
-from .transport import DeciderSink, TranscriptSink, Transport
+from .transport import DeciderSink, SageRealtimeTransport, TranscriptSink, Transport
 
 BLOCK = RATE // 10
 
 
-async def run(case, transport: Transport, *, tts: TTS | None = None, voice=None):
+async def run(case, transport: Transport, *, tts: TTS | None = None, voice=None, save_capture=None):
     cfg = case["acoustics"]
     mic = Microphone(**{k: v for k, v in cfg.items() if k != "jitter_ms"})
     jitter = random.Random(42)
@@ -34,6 +35,10 @@ async def run(case, transport: Transport, *, tts: TTS | None = None, voice=None)
             voiced = pcm[np.abs(pcm) > 1e-3]
             pcm = pcm * (line["level"] / max(1e-8, float(np.sqrt(np.mean(voiced ** 2))) if len(voiced) else 1.0))
         pending.append((line, pcm))
+    capture = Capture(save_capture) if save_capture is not None else None
+    wire = isinstance(transport, SageRealtimeTransport)
+    if wire:
+        transport.capture = capture
     queue = deque()
     played, queued = Counter(), Counter()
     events, lines, finished = [], [], {}
@@ -52,7 +57,10 @@ async def run(case, transport: Transport, *, tts: TTS | None = None, voice=None)
     async def report(rid, pos):
         at = max(last_report[rid], pos + jitter.randint(-width, width))
         last_report[rid] = at
-        await transport.send_playback(*playback_samples(rid, played[rid], at, queued[rid], RATE))
+        args = playback_samples(rid, played[rid], at, queued[rid], RATE)
+        await transport.send_playback(*args)
+        if capture:
+            capture.report(args)
 
     async def answer(cid):
         agent = case["agent"]
@@ -71,9 +79,11 @@ async def run(case, transport: Transport, *, tts: TTS | None = None, voice=None)
     async def receive():
         async for e in transport.events():
             kind = e["type"]
+            if capture and not wire:
+                capture.receive(e)
             if kind == "audio":
                 rid, pcm = e["reply_id"], e["pcm"]
-                queue.append((rid, pcm))
+                queue.append((rid, pcm, capture.pending.popleft() if capture else None))
                 queued[rid] += len(pcm)
                 e = dict(type=kind, reply_id=rid, samples=len(pcm))
             events.append((elapsed(), e))
@@ -137,7 +147,7 @@ async def run(case, transport: Transport, *, tts: TTS | None = None, voice=None)
                 rendered = np.zeros(end-i, np.float32)
                 j, active = i, set()
                 while queue and j < end:
-                    rid, pcm = queue.popleft()
+                    rid, pcm, chunk = queue.popleft()
                     if rid not in begun:
                         starts.append(j)
                         events.append((j/RATE, dict(type="played", reply_id=rid)))
@@ -147,19 +157,27 @@ async def run(case, transport: Transport, *, tts: TTS | None = None, voice=None)
                     queued[rid] -= n
                     played[rid] += n
                     active.add(rid)
+                    if capture:
+                        capture.played(chunk, j, n)
                     j += n
                     if n < len(pcm):
-                        queue.appendleft((rid, pcm[n:]))
+                        queue.appendleft((rid, pcm[n:], chunk))
                 schedule(i, end, j)
                 block = mic.mix(rendered, near[i:end])
                 await asyncio.sleep(max(0, end/RATE-elapsed()))
                 position = end
                 for rid in active:
                     await report(rid, end)
-                await transport.send_audio((block.clip(-1, 1)*32767).astype("<i2"), RATE)
+                pcm = (block.clip(-1, 1)*32767).astype("<i2")
+                await transport.send_audio(pcm, RATE)
+                if capture:
+                    capture.append(pcm, rendered)
             await asyncio.sleep(.1)
             for worker in workers:
                 worker.cancel()
     finally:
         await transport.close()
-    return summarize(events, lines, played)
+    result = summarize(events, lines, played)
+    if capture:
+        capture.save(result)
+    return result
