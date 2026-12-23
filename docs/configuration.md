@@ -32,6 +32,19 @@ client already cancelled echo (`cancelled`, the default) or the server should
 do so (`raw`). Set it [before the first audio](protocol/README.md). Either
 capture mode works with either guard setting.
 
+Each session uses one [input conditioner](../sage_realtime/conditioning.py)
+once capture starts. Both routes track playback reports. Only raw capture
+creates the canceller and double-talk detector. The optional Realtime
+cleaned stream uses the capture clock, including explicit gaps. Selecting
+the linear stream leaves the model and hosted audio on the native path.
+
+The engine and Dialogue share an [interruption policy](../sage_realtime/interruption.py).
+It resolves deferred microphone evidence against playback before detection,
+applies the echo guard and barge thresholds to detector output, then checks
+queued audio after generation. A completed reply can still have a playing
+tail. Its offset evidence follows the playback clock until a flush or a
+new reply replaces it.
+
 ## Policy defaults and former locations
 
 All rows are process settings unless a session override is listed. RMS values

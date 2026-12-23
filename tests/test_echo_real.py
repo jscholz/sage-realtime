@@ -10,6 +10,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from sage_realtime.echo import EchoCanceller
+from sage_realtime.conditioning import ServerEchoConditioner
 
 CASE = Path(os.environ["SAGE_ECHO_CASE"]).expanduser() if os.getenv("SAGE_ECHO_CASE") else None
 
@@ -32,8 +33,8 @@ def rms(x):
 @unittest.skipUnless(CASE and all((CASE / name).is_file() for name in
                          ("mic-as-sent.wav", "reference.wav", "replies.jsonl", "playout.jsonl")),
                      "Set SAGE_ECHO_CASE to the private iPhone capture")
-class PhoneReplay(unittest.TestCase):
-    def test_echo(self):
+class PhoneReplay(unittest.IsolatedAsyncioTestCase):
+    async def test_echo(self):
         mic, rate = audio("mic-as-sent.wav")
         ref, ref_rate = audio("reference.wav")
         self.assertEqual(rate, ref_rate)
@@ -46,6 +47,7 @@ class PhoneReplay(unittest.TestCase):
         step = rate // 10
         for use_reports in (False, True):
             aec = EchoCanceller(rate)
+            conditioned = ServerEchoConditioner(rate)
             output = []
             accepted = 0
             scores = {}
@@ -56,13 +58,21 @@ class PhoneReplay(unittest.TestCase):
                     a, b = max(i, start), min(end, stop, start + 4*rate)
                     if a < b:
                         aec.feed_reference(reply["reply_id"], ref[a:b], rate)
+                        await conditioned.feed_reply(reply["reply_id"], ref[a:b], rate)
                 if use_reports:
                     for report in reports:
                         if i <= report["at_sample"] < end:
-                            accepted += aec.note_playback(report)
+                            ok = aec.note_playback(report)
+                            self.assertEqual(await conditioned.note_playback(report), ok)
+                            accepted += ok
                 output.append(aec.process(mic[i:end], (i, end)))
+                observed, events = await conditioned.append(mic[i:end])
+                np.testing.assert_array_equal(observed, output[-1])
+                self.assertFalse(events)
+                seconds = [resolve(True) async for _, resolve in conditioned.seconds()]
                 if end % rate == 0:
                     scores[end] = aec.levels(np.concatenate(output[-10:]), mic[end-rate:end])
+                    self.assertEqual(seconds, [scores[end]])
             if use_reports:
                 self.assertGreater(accepted, 0)
             clean = np.concatenate(output)

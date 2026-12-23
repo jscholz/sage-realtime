@@ -73,7 +73,7 @@ class Session(engine.SessionOperations):
         thinker = SimpleNamespace(turn_ended=True, segment_images=[], forget_frames=lambda keep: 0)
         self.n = 0
         self.inbox = engine.ResultInbox(policy="quiet")
-        super().__init__(runtime, thinker, inbox=self.inbox)
+        super().__init__(runtime, thinker, inbox=self.inbox, interruption=options.get("interruption"))
 
     def expect_reply(self):
         pass

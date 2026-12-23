@@ -23,6 +23,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from .config import Policy
+from .interruption import InterruptionPolicy, PlaybackState
 from .results import ReadyResult
 
 OPENERS = "'\"([{‘“-/"
@@ -44,21 +45,18 @@ class Wanted:
 
 class Dialogue:
     def __init__(self, session, *, camera: bool = False, tail_interrupt: bool = True, policy: Policy = Policy(),
-                 tail_interrupt_rms=None, result_playback_slack=None, max_pending_requests=None,
+                 interruption: InterruptionPolicy | None = None, tail_interrupt_rms=None, result_playback_slack=None, max_pending_requests=None,
                  immediate_holds=False, tail_min_remaining=None, clock=time.monotonic, new_id=None, uuid_factory=uuid.uuid4):
         self.policy = policy
         self.tail_interrupt = tail_interrupt       # off with the page's "Voice interrupts it": then only the model ends its replies
         self.session, self.camera, self.clock = session, camera, clock
-        self.tail_interrupt_rms = policy.tail_interrupt_rms if tail_interrupt_rms is None else tail_interrupt_rms
+        self.interruption = interruption or InterruptionPolicy(
+            policy, tail_interrupt_rms=tail_interrupt_rms, tail_min_remaining=tail_min_remaining)
         self.result_playback_slack = policy.result_playback_slack if result_playback_slack is None else result_playback_slack
         self.max_pending = policy.max_pending_requests if max_pending_requests is None else max_pending_requests
         self.new_id = new_id or (lambda: "task_" + uuid_factory().hex[:10])
         self.epoch = 0
-        self.reported_playing = None
-        self.reported_remaining = None             # seconds of the reply the client has yet to play (reports)
-        self.tail_min_clean = policy.tail_min_clean                 # raw (AEC) sessions: cleaned level a tail cut needs
-        self.tail_min_remaining = policy.tail_min_remaining_s if tail_min_remaining is None else tail_min_remaining
-        self.playout_evidence = {}
+        self.playback = PlaybackState()
         self.play_until = 0.0                  # when everything sent so far will have been played
         self.ready: list[ReadyResult] = []     # backend answers not yet handed to the model
         self.pending: dict[str, str] = {}      # task id -> query, still with the backend
@@ -110,10 +108,8 @@ class Dialogue:
         if len(history) > self.policy.history_limit:
             del history[next(iter(history))]
 
-    def update_playback(self, playing, remaining, offset_evidence):
-        self.reported_playing = playing
-        self.reported_remaining = remaining
-        self.playout_evidence = offset_evidence(self.reply["reply_id"]) if self.reply else {}
+    def update_playback(self, playback: PlaybackState):
+        self.playback = playback
 
     def close_reply(self):
         return [self.finish("cancelled", "session_closed")] if self.reply else []
@@ -594,10 +590,7 @@ class Dialogue:
             return []
         self.input_seq += 1
         now = self.clock()
-        playing = self.reported_playing
-        tail_playing = playing
-        if playing is None:
-            playing = self.play_until > 0 and now < self.play_until + self.policy.playback_grace_s
+        playing = self.interruption.playing(self.playback, now, self.play_until)
         out = self.expire()
         if self.granted and now - self.granted_at > self.grant_ttl and not self.session.generating:
             self.granted = False
@@ -643,71 +636,31 @@ class Dialogue:
             options["before_release"] = before_release
         if self.granted and not self.session.generating and not silent and not asked:
             options["reply_now"] = True              # a grant: the model answers at its next free second
-        # Reject echo before the engine can interrupt generation or mark
-        # a new speaker. Preserve the original mic levels in cut evidence.
-        if callable(levels):
-            levels = levels(playing)
-        if playing and levels is not None and "near_end" in levels:
-            options["near_end"] = levels["near_end"]
-        residual = options.get("near_end") is False
-        if residual:
-            samples = np.zeros_like(samples)
+        samples, levels, near_end = self.interruption.prepare(samples, levels, playing)
+        if near_end is not None:
+            options["near_end"] = near_end
         unit = yield from session.step_g(samples, frames=frames, results=results, text=text, playing=playing,
                                          hold=silent, ask=asked.query if asked else None, interrupt=cancel, **options)
         self._speech(unit, out, text is not None)
         admitted = self._admitted(unit, allowed, now, out)
         out.extend(self.expire_results(self.clock()))
         self._hold(unit, blocked, out)
-        barged = unit.forced == "barge-in"
         self.units += 1
-        rms = float(np.sqrt(np.mean(np.asarray(samples, dtype=np.float32) ** 2)))
-        loud = rms > self.tail_interrupt_rms
-        gate = unit.gate or {}
-        if levels is None:
-            levels = dict(raw_rms=round(rms, 6), clean_rms=round(rms, 6), aec=False)
-        evidence = dict(**levels, **self.playout_evidence, speech_probability=gate.get("probability", 0),
-                        plain_probability=gate.get("plain_probability", 0), plain_ms=gate.get("plain_ms", 0),
-                        playing=bool(playing), playing_source="report" if self.reported_playing is not None else "estimate",
-                        echo_guard=bool(residual or gate.get("echo")))
-        if tail_playing is None:
-            tail_playing = self.queued() > self.policy.tail_queued_s
-        remaining = self.reported_remaining if self.reported_remaining is not None else self.queued()
-        # A voice can start in the final generation step, too late to meet
-        # the engine's duration threshold. Count the unsent final audio
-        # before deciding how much playback a cut would save.
-        closing = (self.reply is not None and unit.action == "speak" and unit.end_of_turn
-                   and unit.speech_done and options.get("near_end") is True
-                   and evidence["plain_probability"] >= self.policy.tail_closing_probability)
-        if closing and unit.audio is not None:
-            remaining += unit.audio.size / 24000
-        clear = not levels.get("aec") or float(levels.get("clean_rms") or 0) >= self.tail_min_clean
-        # A sustained interruption may already have overlapped most of
-        # the tail by the time this second is evaluated. Count that overlap
-        # only for strong double talk with confirmed playback still pending.
-        if (self.reported_remaining and unit.action == "listen" and options.get("near_end") is True
-                and evidence["plain_probability"] >= self.policy.tail_overlap_probability
-                and evidence["plain_ms"] >= self.policy.tail_overlap_ms
-                and (levels.get("clean_rms") or 0) >= self.policy.tail_overlap_rms):
-            remaining += evidence["plain_ms"] / 1000
-        over_tail = (self.tail_interrupt and not residual and (unit.action == "listen" or closing) and clear
-                     and tail_playing and unit.user_speaking and loud and remaining > self.tail_min_remaining)
-        if unit.interrupted or over_tail or cancel:
-            # The listener talked over the reply: drop what is queued and what is still to come.
-            if over_tail:
+        decision = self.interruption.decide(
+            unit, samples, levels, near_end=near_end, playing=playing, playback=self.playback,
+            queued=self.queued(), replying=self.reply is not None, tail_enabled=self.tail_interrupt, cancel=cancel)
+        evidence = decision.evidence
+        if decision.cause:
+            if decision.cut_tail:
                 session.cut_speech()
                 unit.audio = None
-                if closing:
+                if decision.closing:
                     # Do not open a new reply for the discarded final chunk.
                     unit.action, unit.text = "listen", ""
             if not self.interrupt_sent:
-                reason = "model gave way" if unit.interrupted else "talked over the end of a reply"
-                if barged:
-                    reason = "you started talking"
-                out.append(self.interrupt("cancelled by the client" if cancel else reason))
+                out.append(self.interrupt(decision.reason))
             if self.reply:
-                cause = ("response_cancel" if cancel else "barge_in" if barged else
-                         "model_gave_way" if unit.interrupted else "talked_over_tail")
-                done = self.finish("cancelled" if cancel else "interrupted", cause)
+                done = self.finish("cancelled" if cancel else "interrupted", decision.cause)
                 if not cancel:
                     done["evidence"] = evidence
                 out.append(done)
