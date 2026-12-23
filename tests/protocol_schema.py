@@ -36,7 +36,7 @@ def schemas():
     settings = dict(assists=choices("server", "client"), speak=choices("always", "never", "when_addressed"),
                     units=BOOL, mute=BOOL, input={"oneOf": [
                         obj(("cleaned_audio",), echo={"const": "cancelled"}, cleaned_audio={"const": False}),
-                        obj(("cleaned_audio",), echo={"const": "raw"}, cleaned_audio=BOOL)]})
+                        obj(("cleaned_audio",), echo={"const": "raw"}, cleaned_audio={"enum": [False, True, "linear", "aec3"]})]})
     protocol = {"const": "sage.2"}
     metadata = obj(("reply_id", "command_id"), origin=choices("model", "handover"), utterance_id=NULLABLE,
                    reply_id=ID, command_id=ID)

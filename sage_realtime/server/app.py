@@ -565,7 +565,8 @@ class SessionDriver:
         audio = options.get("input")
         if ("input" in options and (self.audio_started or not isinstance(audio, dict)
                 or audio.keys() - {"echo", "cleaned_audio"} or audio.get("echo") not in ("cancelled", "raw")
-                or not isinstance(audio.get("cleaned_audio", False), bool)
+                or (not isinstance(audio.get("cleaned_audio", False), bool)
+                    and audio["cleaned_audio"] not in ("linear", "aec3"))
                 or (audio.get("cleaned_audio") and (audio["echo"] != "raw" or not self.transport.realtime))
                 or (audio["echo"] == "raw" and not echo.available()))):
             await self.send(dict(type="error", **receipt, code="unsupported_sage_setting",

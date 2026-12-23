@@ -12,7 +12,7 @@ from acoustics import speech, microphone, rms
 from trace_harness import Scenario, Second, Service, Session, Socket, replay, engine
 from sage_assist import Assist
 from sage_realtime.gate import InputGate
-from sage_realtime.echo import EchoCanceller, Playback
+from sage_realtime.echo import EchoCanceller, LinearEcho, Playback
 
 
 def update(mode, **extra):
@@ -56,17 +56,13 @@ def test_cleaned_audio():
     mic = np.arange(sum(sizes), dtype="<i2")
     parts = np.split(mic, np.cumsum(sizes)[:-1])
     case = Scenario(steps, assists="client", trailing=tuple(map(append, parts)))
-    process = EchoCanceller.process
     expected = []
 
-    def cancel(aec, samples, span):
-        assert aec.rate == 24000
-        start = span[0] - len(aec.pending)
-        clean = process(aec, samples, span)
-        # Make every frame identifiable, including during mute.
-        result = (np.arange(start, start + len(clean)) % 32000 + 1).astype("<i2")
-        if result.size:
-            expected.append(result)
+    def cancel(stage, samples, reference):
+        # Mark the wire branch independently of native model processing.
+        start = sum(map(len, expected))
+        result = (np.arange(start, start + len(samples)) % 32000 + 1).astype("<i2")
+        expected.append(result)
         return result.astype(np.float32) / 32768
 
     receive = Socket.receive_text
@@ -77,14 +73,14 @@ def test_cleaned_audio():
         nonlocal received
         # Check the wire before allowing the next message into the handler.
         last = next((e for e in reversed(sock.events) if e["type"] == "input_audio_buffer.cleaned"), None)
-        checkpoints.append((received // 240 * 240, last["client_samples"][1] if last else 0))
+        checkpoints.append((received, last["client_samples"][1] if last else 0))
         message = await receive(sock)
         event = json.loads(message)
         if event["type"] == "input_audio_buffer.append":
             received += len(base64.b64decode(event["audio"])) // 2
         return message
 
-    with patch.object(EchoCanceller, "process", cancel), patch.object(Socket, "receive_text", read):
+    with patch.object(LinearEcho, "process", cancel), patch.object(Socket, "receive_text", read):
         events = replay(case, "/v1/realtime")
     assert all(done == sent for done, sent in checkpoints)
     assert [e["error"]["code"] for e in events if e["type"] == "error"] == ["unsupported_sage_setting"] * 3
@@ -108,24 +104,65 @@ def test_cleaned_failure():
     samples = np.arange(721, dtype="<i2")
     parts = np.split(samples, [11, 241, 480])
     case = Scenario([], assists="client", trailing=(cleaned_setting(), *map(append, parts)))
+
+    def cancel(stage, pcm, ref):
+        if pcm[0] == 0:
+            raise RuntimeError("processing failed")
+        if pcm[0] == 11/32768:
+            return pcm[:0]
+        return pcm
+
+    with patch.object(LinearEcho, "process", cancel):
+        events = replay(case, "/v1/realtime")
+    first, gap, recovered, tail = [e for e in events if e["type"] == "input_audio_buffer.cleaned"]
+    assert first["client_samples"] == [0, 11] and first["aec"] is False
+    assert base64.b64decode(first["audio"]) == samples[:11].tobytes()
+    assert gap["client_samples"] == [11, 241] and gap["gap"] and "audio" not in gap
+    assert recovered["client_samples"] == [241, 480] and "aec" not in recovered
+    assert tail["client_samples"] == [480, 721] and len(base64.b64decode(tail["audio"])) == 482
+
+
+def test_aec3_failure():
+    samples = np.arange(721, dtype="<i2")
+    parts = np.split(samples, [11, 241, 480])
+    case = Scenario([], assists="client", trailing=(cleaned_setting(enabled="aec3"), *map(append, parts)))
     process = EchoCanceller.process
 
     def cancel(aec, pcm, span):
         result = process(aec, pcm, span)
         if span[1] == 241:
             raise RuntimeError("processing failed")
-        if span[1] == 480:
-            return result[:0]  # explicit loss after consuming the frame
-        return result
+        return result[:0] if span[1] == 480 else result
 
     with patch.object(EchoCanceller, "process", cancel):
         events = replay(case, "/v1/realtime")
     first, gap, recovered, tail = [e for e in events if e["type"] == "input_audio_buffer.cleaned"]
-    assert first["client_samples"] == [0, 240] and first["aec"] is False
-    assert base64.b64decode(first["audio"]) == samples[:240].tobytes()
-    assert gap["client_samples"] == [240, 480] and gap["gap"] and "audio" not in gap
-    assert recovered["client_samples"] == [480, 720] and "aec" not in recovered
-    assert tail["client_samples"] == [720, 721] and len(base64.b64decode(tail["audio"])) == 2
+    assert first["client_samples"] == [0, 241] and first["aec"] is False
+    assert base64.b64decode(first["audio"]) == samples[:241].tobytes()
+    assert gap["client_samples"] == [241, 256] and gap["gap"] and "audio" not in gap
+    assert recovered["client_samples"] == [256, 496] and "aec" not in recovered
+    assert tail["client_samples"] == [496, 721] and len(base64.b64decode(tail["audio"])) == 450
+
+
+def test_cleaned_alignment():
+    from scipy.signal import correlate
+
+    mic = np.random.default_rng(42).integers(-4000, 4000, 12000+224, dtype="<i2")
+    parts = np.split(mic, [1, 239, 242, 571, 11111, 12000])
+    for mode in (True, "linear", "aec3"):
+        case = Scenario([], assists="client", trailing=(cleaned_setting(enabled=mode), *map(append, parts)))
+        events = replay(case, "/v1/realtime")
+        pcm = bytearray()
+        for event in events:
+            if event["type"] == "input_audio_buffer.cleaned":
+                start = len(pcm)//2
+                pcm.extend(base64.b64decode(event["audio"]))
+                assert event["client_samples"] == [start, len(pcm)//2]
+        result = np.frombuffer(pcm, "<i2")
+        assert len(result) == len(mic)
+        if mode != "aec3":
+            np.testing.assert_array_equal(result, mic)
+        assert correlate(result.astype(float), mic).argmax() == len(mic)-1
 
 
 def test_reports():
@@ -414,6 +451,8 @@ if __name__ == "__main__":
     test_settings()
     test_cleaned_audio()
     test_cleaned_failure()
+    test_aec3_failure()
+    test_cleaned_alignment()
     test_native_failure()
     test_reports()
     test_tail_clock()

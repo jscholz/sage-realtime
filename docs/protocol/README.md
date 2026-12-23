@@ -44,16 +44,22 @@ nonempty append.
 {"type":"session.update","session":{"sage":{"input":{"echo":"raw","cleaned_audio":true}}}}
 ```
 
-Check for `session.updated.session.sage.input.cleaned_audio: true`. The
-stream defaults to off. Enabling it without raw input, using a non-boolean,
-or changing input after capture starts returns `unsupported_sage_setting`.
+Check that `session.updated.session.sage.input.cleaned_audio` echoes the
+requested value. The stream defaults to off (`false`). It requires raw input.
+Unknown modes or changes after capture starts return `unsupported_sage_setting`.
 
-Each append emits `input_audio_buffer.cleaned` as soon as complete 10 ms
-frames are processed, with under about 15 ms of buffering plus processing
-during continuous capture. A partial frame waits for the next append. An
-append can produce no event or differ from its output by up to 10 ms. At
-session end the server completes the last frame and sends only the captured
-samples before closing. Keep the connection open to receive the tail.
+* `true` selects `"linear"`, recommended for transcription based on the
+  [word-level replay](../../bench/linear_echo.md). It subtracts the echo
+  predicted from the render reference without a nonlinear suppressor.
+  Each nonempty append emits its own `input_audio_buffer.cleaned` range,
+  including any partial frame. Echo can remain while the filter learns
+  the path and during double-talk.
+* `"aec3"` returns WebRTC cancellation with its nonlinear suppressor. It
+  processes complete 10 ms frames and compensates for 224 samples of native
+  buffering at 24 kHz. Up to 463 samples can be pending. Keep the connection
+  open through orderly session end to receive the final range.
+
+The model, detector and hosted transcription still use AEC3 in both modes.
 
 Use the half-open `client_samples` ranges to assemble the stream. The
 `audio` field contains base64 little-endian mono PCM16 at the declared
@@ -70,7 +76,7 @@ Every appended sample is accounted for once, in order, across replies,
 `sage.mute`, `sage.quiet` and `sage.frames.clear`. If samples must be skipped,
 `gap: true` marks their exact range without audio or synthetic silence.
 If cancellation fails, the server sends the original mic PCM with
-`aec: false`. See the [normal append and flush trace](traces/cleaned_audio.realtime.jsonl).
+`aec: false`. See the [normal append trace](traces/cleaned_audio.realtime.jsonl).
 A reconnect starts a new session with both capture and cleaned sample
 clocks at zero.
 

@@ -258,13 +258,13 @@ class _RenderQueue:
         self.chunks = deque((pos, x[:cutoff-pos].copy()) for pos, x in self.chunks if pos < cutoff)
         self.buffered = sum(len(x) for _, x in self.chunks)
 
-    def read(self, start, end):
+    def read(self, start, end, *, consume=True):
         far = np.zeros(end - start, np.float32)
         for pos, pcm in self.chunks:
             a, b = max(start, pos), min(end, pos + len(pcm))
             if a < b:
                 far[a-start:b-start] = pcm[a-pos:b-pos]
-        while self.chunks and self.chunks[0][0] + len(self.chunks[0][1]) <= end:
+        while consume and self.chunks and self.chunks[0][0] + len(self.chunks[0][1]) <= end:
             self.buffered -= len(self.chunks.popleft()[1])
         return far
 
@@ -442,3 +442,127 @@ class EchoCanceller(Playback):
 
     def levels(self, clean, raw, remaining=0):
         return self.prepare_levels(clean, raw, remaining)(True)
+
+
+class LinearEcho:
+    """Streaming MDF for the transcription tap. All clocks are capture samples.
+
+    Four 80 ms FIR partitions use overlap-save with a 20 ms valid suffix.
+    The render history follows the send clock, like EchoCanceller.reference.
+    Use the same GCC-PHAT search on shorter windows so the wire branch can
+    acquire a path before the first one-second detector decision.
+    """
+
+    def __init__(self, rate=24000):
+        self.n = n = rate // 50
+        self.render = np.zeros(2*rate)
+        self.capture = np.zeros(12*n)
+        self.search_in = 6*n
+        self.lag = None
+        self.h = np.zeros((4, 5*n//2 + 1), complex)
+        self.weights = np.exp(-np.arange(4)[:, None] / 1.3)
+        self.error_ratio = 1.
+
+    def _search(self):
+        n = self.n
+        y = self.capture
+        wide = self.render[-(75*n + len(y)):]  # 1.5 s search plus capture
+        # Pairwise sums before decimation retain odd-sample paths. Verify
+        # the candidate at full rate, allowing for nearby room reflections.
+        peaks = _gcc(y[::2] + y[1::2], wide[::2] + wide[1::2])
+        lag = int(peaks.argmax())*2
+        if peaks[lag//2] < .035:
+            return
+        start = 75*n - lag
+        x = wide[start:start + len(y)]
+        scale = np.linalg.norm(x)*np.linalg.norm(y)
+        if not scale:
+            return
+        corr = np.correlate(np.pad(x, 100), y)
+        peak = int(abs(corr).argmax())
+        confidence = abs(corr[peak])/scale
+        if confidence < .18:
+            return
+
+        # Preserve learned taps across small changes in the measured peak.
+        if self.lag is not None and abs(lag - self.lag - n//2) <= 2*n:
+            return
+        self.lag = max(0, lag - n//2)
+        self.h.fill(0)
+        self.error_ratio = 1.
+        delay = lag + 100 - peak - self.lag
+        if confidence > .7 and 0 <= delay < 4*n:
+            # Seed a strong direct path with its least-squares gain.
+            taps = np.zeros(5*n)
+            taps[delay] = corr[peak]/(x @ x)
+            self.h[0] = np.fft.rfft(taps)
+            self.error_ratio = .3
+
+    def _cancel(self, fraction):
+        n = self.n
+        end = len(self.render) - self.lag
+        history = self.render[end-17*n:end]
+        if not np.any(history):
+            return self.capture[-n:]
+        windows = np.lib.stride_tricks.sliding_window_view(history, 5*n)
+        x = np.fft.rfft(windows[::-4*n])
+        predicted = np.fft.irfft((x*self.h).sum(axis=0))[-n:]
+        y = self.capture[-n:]
+        error = y - predicted
+        raw_energy = y @ y
+        residual = error @ error
+        echo = predicted @ predicted
+        power = (abs(x)**2*self.weights).sum(axis=0)
+
+        # Track the residual floor quickly down and slowly up. Once locked,
+        # a rise above that floor is evidence of independent speech. During
+        # acquisition also bound adaptation by the available render energy.
+        ratio = residual/max(raw_energy, 1e-6)
+        if raw_energy > 1e-6:
+            speed = .07 if ratio < self.error_ratio else .0002
+            self.error_ratio += fraction*speed*(min(1., ratio) - self.error_ratio)
+        locked = self.error_ratio < .16
+        if locked and ratio > max(.07, 2*self.error_ratio):
+            return error if residual < raw_energy else y
+        if echo > 20*raw_energy:
+            self.h *= .9
+            return y
+        if residual > 2*echo + .09*power.mean():
+            return error if residual < raw_energy else y
+
+        # Iterated normalized block LMS. Project each gradient onto the
+        # causal FIR support before finding the least-squares step along it.
+        # Use the updated prediction for this block but retain only a small
+        # fraction of each correction in the long-lived room estimate.
+        step = x.conj()*self.weights / (power + .0001*power.max() + 1e-6)
+        padded = np.zeros(5*n)
+        for _ in range(2 if locked else 7):
+            padded[-n:] = error
+            gradient = np.fft.irfft(step*np.fft.rfft(padded))
+            gradient[:, -n:] = 0
+            delta = np.fft.rfft(gradient)
+            change = np.fft.irfft((x*delta).sum(axis=0))[-n:]
+            alpha = (error @ change)/(change @ change + 1e-18)
+            self.h += fraction*.02*alpha*delta
+            error -= alpha*change
+        return error if error @ error < raw_energy else y
+
+    def process(self, mic, ref):
+        """Return exactly this append, using only current and past samples."""
+        out = mic.copy()
+        for i in range(0, len(mic), self.n):
+            block = slice(i, i + self.n)
+            m = len(mic[block])
+            self.render[:-m] = self.render[m:]
+            self.render[-m:] = ref[block]
+            self.capture[:-m] = self.capture[m:]
+            self.capture[-m:] = mic[block]
+            self.search_in -= m
+            if self.search_in <= 0:
+                self.search_in += 6*self.n
+                if self.capture @ self.capture > .01 and np.any(self.render):
+                    self._search()
+            if self.lag is not None:
+                # Short appends reuse left context, never pad or delay the mic.
+                out[block] = self._cancel(m/self.n)[-m:]
+        return out.clip(-1, 32767/32768)

@@ -958,7 +958,12 @@
                           "const": "raw"
                         },
                         "cleaned_audio": {
-                          "type": "boolean"
+                          "enum": [
+                            false,
+                            true,
+                            "linear",
+                            "aec3"
+                          ]
                         }
                       },
                       "required": [
