@@ -39,7 +39,7 @@ async def run(case, transport: Transport, *, tts: TTS | None = None, voice=None)
     events, lines, finished = [], [], {}
     starts, ends = [], []
     inject = case.get("inject")
-    matcher = TranscriptMatcher(RATE) if isinstance(transport, TranscriptSink) else None
+    matcher = TranscriptMatcher(RATE, overlap=True) if isinstance(transport, TranscriptSink) else None
     if isinstance(transport, DeciderSink):
         transport.default_decider(ScriptedDecider(case["lines"]))
 

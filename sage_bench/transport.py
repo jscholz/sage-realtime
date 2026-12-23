@@ -40,10 +40,10 @@ class SageRealtimeTransport:
         self.url, self.decider, self.log = url, decider, log
         self.active_assist = active_assist
         self.transcripts = ExternalTranscripts()
-        self._default_decider = None
 
     def default_decider(self, decider):
-        self._default_decider = decider
+        if self.decider is None:
+            self.decider = decider
 
     async def connect(self, settings):
         options = settings.copy()
@@ -60,9 +60,8 @@ class SageRealtimeTransport:
             if event["type"] in ("assist.decision", "assist.error"):
                 self.queue.put_nowait(event)
 
-        decider = self.decider if self.decider is not None else self._default_decider
         self.assist = await Assist.connect(
-            self.url, self.transcripts, decider if active else None,
+            self.url, self.transcripts, self.decider if active else None,
             names=self.names if wake else (), settings=options,
             supervisor=active, promises=active, checks=active,
             on_event=self.queue.put_nowait, log=log)

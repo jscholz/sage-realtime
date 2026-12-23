@@ -19,7 +19,7 @@ from sage_bench.runner import run
 from sage_bench.tts import PiperCommand, TestTone
 from sage_bench.__main__ import main
 from sage_bench.metrics import failures, summarize
-from sage_bench.scenario import load
+from sage_bench.scenario import ScriptedDecider, load
 from sage_bench.transport import SageRealtimeTransport
 
 
@@ -106,6 +106,7 @@ class Bench(unittest.TestCase):
         self.assertGreaterEqual(self.meeting["held"], 3)
         self.assertGreaterEqual(self.meeting["replaced"], 1)
         self.assertEqual(len(self.meeting["decision_latency"]), 4)
+        self.assertGreater(min(self.meeting["decision_latency"]), .2)
         delegate, = (d for d in self.meeting["decisions"] if d["decision"] == "delegate")
         self.assertIn(delegate["reason"], ("supervisor", "personal-request"))
         self.assertEqual(delegate["utterance"], load("meeting_handover")["lines"][0]["text"])
@@ -144,6 +145,7 @@ class BenchInputs(unittest.TestCase):
             case.update(seconds=.6, lines=case["lines"][:1], transcript_delay=.1)
             start = clock()
             metrics = await run(case, transport, tts=tts, voice="model")
+            self.assertIsInstance(transport.decider, ScriptedDecider)
             line, = metrics["lines"]
             self.assertEqual(line["end"], .3)
             tts.synthesize.assert_called_once_with(line["text"], "model")

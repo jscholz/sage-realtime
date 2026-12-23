@@ -36,8 +36,9 @@ _KINDS = {wire.SAGE_REPLY_DONE: "done", wire.SAGE_REPLY_HELD: "held", wire.SAGE_
 
 
 class TranscriptMatcher:
-    """Match line midpoints in seconds to half-open capture spans."""
-    def __init__(self, rate=24000, *, replay=False):
+    """Match line midpoints at utterance end, or overlaps at both boundaries."""
+    def __init__(self, rate=24000, *, replay=False, overlap=False):
+        self.overlap = overlap
         self.replay = replay
         self.rate = rate
         self.consumed = 0 if replay else None
@@ -55,13 +56,22 @@ class TranscriptMatcher:
             self.start = boundary or 0
             if span:
                 self.consumed = span[1]
-            return []
+            if not self.overlap:
+                return []
+            boundary = None
         if not self.replay and event.get("source") == "text":
             return []
+        if self.overlap and span:
+            # Include the full reporting unit at either utterance boundary.
+            boundary = span[1]
         if boundary is None:
             # Legacy transports with no capture clock report one second per unit.
             self.start = (event["started_seq"] - 1) * self.rate
-            boundary = event["ended_seq"] * self.rate
+            boundary = event.get("ended_seq", event["started_seq"]) * self.rate
+
+        if self.overlap:
+            return [line for line in lines
+                    if line["start"] * self.rate < boundary and line["end"] * self.rate > self.start]
 
         def midpoint(line):
             return (line["start"] + line["end"]) * self.rate / 2

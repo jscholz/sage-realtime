@@ -261,6 +261,16 @@ class Observations(unittest.IsolatedAsyncioTestCase):
                 await assist.append(bytes(1))
             self.assertEqual(len(assist.cutter.buffer), width * 7)
 
+    async def test_append_sequences(self):
+        for sequence in (list, tuple):
+            assist = Assist(Link())
+            with self.assertRaises(ValueError):
+                await assist.append(sequence([1]))
+            with self.assertRaises(TypeError):
+                await assist.append(sequence([2, 3]))
+            self.assertEqual(assist.cutter.buffer, bytes([2, 3]))
+            self.assertEqual(assist.link.sent, [])
+
     async def test_partial_audio(self):
         assist = Assist(Link(), float32=True)
         await assist.append(b"ab")
@@ -337,6 +347,14 @@ class Observations(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(assist.wake_enabled)
         self.assertEqual(assist.names, ("Guide",))
         self.assertEqual(link.sent, [])
+
+    def test_overlap_at_both_boundaries(self):
+        matcher = TranscriptMatcher(RATE, overlap=True)
+        lines = [dict(start=0, end=1), dict(start=.5, end=1.1), dict(start=2, end=3)]
+        start = dict(type="utterance_start", client_samples=[RATE, 2*RATE])
+        end = dict(type="utterance_end", client_samples=[2*RATE, 3*RATE])
+        self.assertEqual(matcher.observe(start, lines), lines[1:2])
+        self.assertEqual(matcher.observe(end, lines[2:]), lines[2:])
 
     def test_capture_clock(self):
         lines = [dict(start=i, end=i+1, text=str(i)) for i in range(3)]

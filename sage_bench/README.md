@@ -53,11 +53,11 @@ Copy a JSON file to customize it. All times are seconds except `jitter_ms`.
   to enable supervision, promise handling and checks in this mode.
   Scripted checks return `CONFIRMED`. The transport emulates `when_addressed`
   using `never` plus the configured wake names. Native `when_addressed`
-  requires hosted STT. The bench matches known text to
-  detected utterances by clip midpoint on the `client_samples` clock, just
-  like WAV replay. It submits through Assist at audio end plus
-  `transcript_delay` (default 0.25, override with `--stt-delay`), or when the
-  utterance ends if later. No STT is needed.
+  requires hosted STT. At utterance start and end, the bench matches
+  overlapping clips on the `client_samples` clock. It schedules each match
+  for the last matched clip’s end plus `transcript_delay` (default 0.25 s,
+  override with `--stt-delay`). If that time has passed, it submits
+  immediately. No STT is needed.
 - Each line's scripted `decision` defaults to `leave`. Use `answer` for
   attention or `delegate` for handover. With `--llm-url`, Assist sends
   transcript context to that OpenAI-compatible base URL using `--model`

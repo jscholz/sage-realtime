@@ -290,7 +290,8 @@ class Assist:
 
     async def append(self, pcm: bytes) -> None:
         """Send mono little-endian samples in the configured PCM16 or float32 format."""
-        if memoryview(pcm).nbytes % 2:
+        size = len(pcm) if isinstance(pcm, (list, tuple)) else memoryview(pcm).nbytes
+        if size % 2:
             raise ValueError("PCM16 needs whole samples")
         self.observe_audio(pcm)
         await self.link.send(wire.append_event(pcm))
