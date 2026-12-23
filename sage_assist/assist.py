@@ -138,7 +138,8 @@ class Assist:
     """Consume one link. Slow calls run alongside the event reader."""
 
     @classmethod
-    async def connect(cls, url, transcriber=None, decider=None, *, names=None, profile=None, settings=None, token=None, **options):
+    async def connect(cls, url, transcriber=None, decider=None, *, names=None, profile=None, settings=None,
+                      token=None, on_receive=None, **options):
         settings = dict(settings or {})
         if profile:
             settings["profile"] = asdict(profile)
@@ -148,6 +149,8 @@ class Assist:
             settings["speak"] = "never"
         if token is not None:
             settings["token"] = token
+        if on_receive is not None:
+            settings["on_receive"] = on_receive
         link = await RealtimeLink.connect(url, **settings)
         try:
             assist = cls(link, transcriber, decider, names=names, profile=profile, **options)
