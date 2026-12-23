@@ -6,12 +6,15 @@ from collections import Counter, deque
 
 import numpy as np
 
+from sage_assist.observations import TranscriptMatcher
+from sage_assist.playback import playback_samples
+
 from .acoustics import Microphone
 from .metrics import summarize
 from .scenario import ScriptedDecider
 from .speech import RATE, read
 from .tts import PiperCommand, TTS
-from .transport import SageRealtimeTransport, Transport
+from .transport import DeciderSink, TranscriptSink, Transport
 
 BLOCK = RATE // 10
 
@@ -36,20 +39,20 @@ async def run(case, transport: Transport, *, tts: TTS | None = None, voice=None)
     events, lines, finished = [], [], {}
     starts, ends = [], []
     inject = case.get("inject")
-    sage = isinstance(transport, SageRealtimeTransport)
-    if sage and transport.decider is None:
-        transport.decider = ScriptedDecider(case["lines"])
+    matcher = TranscriptMatcher(RATE) if isinstance(transport, TranscriptSink) else None
+    if isinstance(transport, DeciderSink):
+        transport.default_decider(ScriptedDecider(case["lines"]))
 
     def elapsed():
         return loop.time() - start
 
-    submitted = set()
+    scheduled = []
     last_report = Counter()
 
     async def report(rid, pos):
         at = max(last_report[rid], pos + jitter.randint(-width, width))
         last_report[rid] = at
-        await transport.send_playback(rid, played[rid]*1000/RATE, at, queued[rid]*1000/RATE)
+        await transport.send_playback(*playback_samples(rid, played[rid], at, queued[rid], RATE))
 
     async def answer(cid):
         agent = case["agent"]
@@ -78,13 +81,10 @@ async def run(case, transport: Transport, *, tts: TTS | None = None, voice=None)
                 raise RuntimeError(e)
             if kind == "call":
                 workers.append(group.create_task(answer(e["call_id"])))
-            elif kind in ("utterance_start", "utterance_end") and sage and case["settings"]["speak"] != "always":
-                until = e.get("ended_seq", e["started_seq"])
-                matched = [l for l in lines if l["start"] < until and l["end"] > e["started_seq"]-1
-                           and l["end"] <= len(near)/RATE and l["start"] not in submitted]
-                if matched:
-                    submitted.update(l["start"] for l in matched)
-                    workers.append(group.create_task(submit(e, matched)))
+            elif matcher and (matched := matcher.observe(e, scheduled)):
+                for line in matched:
+                    scheduled.remove(line)
+                workers.append(group.create_task(submit(e, matched)))
             elif kind == "cleared":
                 queue.clear()
                 active = [r for r in queued if queued[r]]
@@ -112,6 +112,8 @@ async def run(case, transport: Transport, *, tts: TTS | None = None, voice=None)
             near[at:stop] += pcm[:stop-at]
             lines.append(dict(start=at/RATE, end=(at+len(pcm))/RATE, text=line["text"],
                               barge=at < playing_until))
+            if at + len(pcm) <= len(near):
+                scheduled.append(lines[-1])
             pending.remove((line, pcm))
 
     await transport.connect(case["settings"])

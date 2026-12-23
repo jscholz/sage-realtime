@@ -4,6 +4,8 @@ from difflib import SequenceMatcher
 from functools import lru_cache
 from itertools import groupby
 
+from .playback import valid_playback
+
 
 OPENERS = set("so okay well and but hey yes no wait sorry".split())
 STOPWORDS = set("""
@@ -205,12 +207,21 @@ class SelfSpeechFilter:
         self.onsets = {}
         self.echo_guard = False
 
-    def note_playback(self, report):
+    def note_playback(self, report, *, cursor=0):
+        """Ignore reordered reports and regressions while the prior report is fresh."""
+        if not valid_playback(report):
+            return False
         rid = report["reply_id"]
         old = self.reports.get(rid)
-        if old and any(report[k] < old[k] for k in ("at_sample", "played_ms")):
-            return
-        _put(self.reports, rid, report)
+        if old:
+            at = report["at_sample"]
+            if at < old["at_sample"]:
+                return False
+            now = max(cursor, at, round(self.clock * self.rate))
+            if report["played_ms"] < old["played_ms"] and now - old["at_sample"] <= 1.5 * self.rate:
+                return False
+        _put(self.reports, rid, report.copy())
+        return True
 
     def observe(self, event):
         rid = event.get("reply_id")

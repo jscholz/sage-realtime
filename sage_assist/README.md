@@ -370,6 +370,25 @@ The filter defaults on for raw sessions. Pass `self_speech_filter=True` or
 `False` to force either behavior. Playback reports improve alignment when
 audio is buffered. Without them the filter uses unit timing.
 
+## Observing an existing client
+
+Use `await assist.append(pcm)` and `await assist.playback(...)` when Assist
+owns sending. If another component already sent them, call
+`assist.observe_audio(pcm)` and `assist.observe_playback(report)` instead.
+The latter accepts a playback dictionary and returns whether it updated local
+timing. Report an empty queue explicitly with `queued_ms=0` on flush.
+The filter ignores invalid values, older sample positions and played-time
+regressions while the previous report is fresh (up to 1.5 seconds). The server
+checks reply ownership, generated duration and its own capture cursor.
+
+With `ExternalTranscripts()`, call `assist.observe_transcript(Transcript(uid, text))`
+for each final or revision. The reader waits for the final unit when necessary.
+`session.updated` already calls `await assist.observe_settings(sage)` with
+effective settings. Use this operation directly only if you handle settings
+outside the event stream. It accepts optional `profile`, `names` and
+`wake_enabled` overrides. `observe_profile(profile)` applies a confirmed
+replacement locally. Use `await assist.update_profile(profile)` to request one.
+
 ## Voice audit modes
 
 Set `audit` on `Assist` or `Assist.connect`, or set `assist.audit` in the

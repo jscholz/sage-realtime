@@ -14,6 +14,7 @@ from .audit import configure, evaluate
 from .agent import Agent, Request, answer
 from .decider import Decider
 from .link import RealtimeLink, SageLink
+from .playback import valid_playback
 from .self_speech import SelfSpeechFilter
 from .profile import DEFAULT_USER_NAME, Profile
 from .supervisor import CHECK, HANDOFF, Decision, check_question, check_verdict, classify_reply, consult, personal_request
@@ -93,7 +94,7 @@ class Assist:
             settings["profile"] = asdict(profile)
         if options.get("attention_s") is not None:
             settings["attention_s"] = options["attention_s"]
-        if names or (names is None and profile):
+        if names or (names is None and profile) or settings.get("speak") == "when_addressed":
             settings["speak"] = "never"
         if token is not None:
             settings["token"] = token
@@ -131,6 +132,8 @@ class Assist:
         self.judged_address = judged_address
         self.plain_grant_delay = 1.0
         self.self_speech = SelfSpeechFilter(rate)
+        self._samples = 0
+        self._sample_bytes = 4 if float32 else 2
         self.self_speech_filter = self_speech_filter
         self.raw = (getattr(link, "settings", {}) or {}).get("input", {}).get("echo") == "raw"
         self.profile = profile
@@ -223,13 +226,17 @@ class Assist:
         if profile is None:
             return
         if event["type"] == "session.updated" and event["session"]["sage"].get("profile_set"):
-            self.profile = profile
-            if self._follow_attention_settings:
-                self._set_attention(profile.attention_s)
-            if self._profile_names:
-                self.names = profile.names
+            self.observe_profile(profile)
         else:
             self.log(dict(type="assist.warning", error="Profile update rejected", event_id=key))
+
+    def observe_profile(self, profile: Profile):
+        """Apply a confirmed profile while respecting explicit local overrides."""
+        self.profile = profile
+        if self._follow_attention_settings:
+            self._set_attention(profile.attention_s)
+        if self._profile_names:
+            self.names = profile.names
 
     async def reseed(self, items, *, profile: Profile | None = None) -> None:
         """Replay (role, text) pairs on a fresh link before sending any audio."""
@@ -261,8 +268,30 @@ class Assist:
     async def playback(self, reply_id: str, played_ms: float, at_sample: int, queued_ms=None):
         """Report actual speaker progress on the append sample clock."""
         report = wire.playback_event(reply_id, played_ms, at_sample, queued_ms)
+        if not valid_playback(report):
+            raise ValueError("Invalid playback report")
         await self.link.send(report)
-        self.self_speech.note_playback(report)
+        self.observe_playback(report)
+
+    def observe_playback(self, report: dict) -> bool:
+        """Record an already sent playback report without sending it again."""
+        return self.self_speech.note_playback(report, cursor=self._samples)
+
+    def observe_transcript(self, transcript: Transcript) -> None:
+        """Queue an external final or revision, including before the final unit."""
+        if not isinstance(self.transcriber, ExternalTranscripts):
+            raise TypeError("ExternalTranscripts required")
+        self.transcriber.submit(transcript)
+
+    async def send_control(self, event: dict) -> None:
+        await self.link.send(event)
+
+    async def answer_call(self, call_id: str, text: str) -> None:
+        await self._output(call_id, dict(reply=text))
+        self.observe_agent_answer(text)
+
+    async def aclose(self) -> None:
+        await self.link.aclose()
 
     async def append(self, pcm: bytes) -> None:
         """Send client-rate mono signed little-endian PCM16 and keep it for STT."""
@@ -275,6 +304,7 @@ class Assist:
         """Tee an append already sent by another client, in its original format."""
         if self.cutter:
             self.cutter.append(pcm)
+        self._samples += len(pcm) // self._sample_bytes
 
     async def frame(self, jpeg: bytes) -> None:
         """Send a camera frame. Enable camera to share it with the agent."""
@@ -364,6 +394,41 @@ class Assist:
         except Exception as error:
             self.log(dict(type="assist.error", error=str(error)))
 
+    async def observe_settings(self, settings: dict, *, profile=None, names=None, wake_enabled=None):
+        """Apply effective session.sage settings once, normally via session.updated."""
+        if profile is not None:
+            self.observe_profile(profile)
+        if names is not None:
+            self.names = tuple(names)
+        if wake_enabled is not None:
+            self.wake_enabled = wake_enabled
+        if "input" in settings:
+            self.raw = settings["input"].get("echo") == "raw"
+        self.muted = settings.get("mute", False)
+        self.quiet = settings.get("quiet", False)
+        previous = self.speak
+        self.speak = settings.get("speak", self.speak)
+        if self.muted or (previous != self.speak and self.speak != "always"):
+            self._attention_turn = None
+            for pending in self.turns.values():
+                pending.revision += 1
+                self._drop_say(pending, "session_changed")
+                pending.pending_call = None
+                pending.granted = False
+                pending.granted_at = None
+        if self.muted or self.quiet:
+            self._attention_turn = None
+        if self._follow_attention_settings and "attention_s" in settings:
+            self._set_attention(settings["attention_s"])
+        if self.speak == "always":
+            self._attention_turn = None
+            if previous != "always":
+                for pending in self.turns.values():
+                    if pending.uid != self.current or self.muted:
+                        pending.waiting_handover = None
+                if current := self.turns.get(self.current):
+                    await self._release_handover(current)
+
     async def _handle(self, event, kind):
         if kind in ("sage.reply.done", "sage.reply_held", "error"):
             self.log(event)
@@ -381,32 +446,7 @@ class Assist:
             self._profile_response(event)
         if kind == "session.updated":
             settings = event.get("session", {}).get("sage", {})
-            if "input" in settings:
-                self.raw = settings["input"].get("echo") == "raw"
-            self.muted = settings.get("mute", False)
-            self.quiet = settings.get("quiet", False)
-            previous = self.speak
-            self.speak = settings.get("speak", self.speak)
-            if self.muted or (previous != self.speak and self.speak != "always"):
-                self._attention_turn = None
-                for pending in self.turns.values():
-                    pending.revision += 1
-                    self._drop_say(pending, "session_changed")
-                    pending.pending_call = None
-                    pending.granted = False
-                    pending.granted_at = None
-            if self.muted or self.quiet:
-                self._attention_turn = None
-            if self._follow_attention_settings and "attention_s" in settings:
-                self._set_attention(settings["attention_s"])
-            if self.speak == "always":
-                self._attention_turn = None
-                if previous != "always":
-                    for pending in self.turns.values():
-                        if pending.uid != self.current or self.muted:
-                            pending.waiting_handover = None
-                    if current := self.turns.get(self.current):
-                        await self._release_handover(current)
+            await self.observe_settings(settings)
         elif kind == "sage.utterance":
             if not turn:
                 self.current = uid
