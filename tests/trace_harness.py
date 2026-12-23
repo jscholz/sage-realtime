@@ -16,6 +16,7 @@ from fastapi import WebSocketDisconnect
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from sage_realtime import dialogue, engine  # noqa: E402
+from sage_realtime.engine import Session as ModelSession  # noqa: E402
 from sage_realtime.server import app, realtime  # noqa: E402
 
 
@@ -47,8 +48,7 @@ class Scenario:
     names: tuple = ()
     assists: str = "server"
     answer_delay: float = 0
-    prime: bool = False
-    seed_profile: bool = False
+    seeds: tuple = ()  # expected text fragments in held context steps before first input
     trailing: tuple = ()  # extra messages without a model step
 
 
@@ -89,14 +89,21 @@ class Session(engine.SessionOperations):
     def close(self):
         pass
 
+    def warm_up_g(self):
+        self.listener = Mock()
+        self.thinker.hear_g = Mock(return_value=iter(()))
+        self.thinker.act_g = Mock(return_value=iter(()))
+        yield from ModelSession.warm_up_g(self)
+        samples, = self.listener.hear.call_args.args
+        assert samples.shape == (16000,) and samples.dtype == np.float32 and not samples.any()
+        self.thinker.hear_g.assert_called_once_with(self.listener.hear.return_value)
+        self.thinker.act_g.assert_called_once_with(force="listen")
+        self.rt.warm_ups.append(self.n)
+
     def step_g(self, samples, *, results, hold, ask, **options):
         yield from ()
-        if options.get("priming"):
-            assert not hold and not ask and not results and not options.get("text")
-            assert samples.shape == (16000,) and not samples.any()
-            step = Second("speak")  # even a high speak score must not create an offer
-        elif hold and options.get("text") and self.n == 0 and getattr(self.rt, "seed_profile", False):
-            assert "Guide" in options["text"]
+        if self.n < len(getattr(self.rt, "seeds", ())):
+            assert hold and self.rt.seeds[self.n] in options["text"]
             step = Second()
         else:
             step = self.rt.steps.popleft()
@@ -115,7 +122,7 @@ class Session(engine.SessionOperations):
         if options.get("allow_result") and results:
             hold = False
         assert bool(results) == (action in ("result", "error_result", "listen_result")), f"unexpected result timing at second {self.n}"
-        if hold or options.get("priming"):
+        if hold:
             action, text, query, forced = "listen", "", None, "listen"
         elif ask:
             action, text, query, forced = "delegate", "", ask, "delegate"
@@ -133,7 +140,7 @@ class Session(engine.SessionOperations):
 
 
 class Service:
-    cfg = dict(prime_silence_units=0, token=None, tail="spread", vision=False, assist_bias=0, assist_units=0, assist_after=0,
+    cfg = dict(token=None, tail="spread", vision=False, assist_bias=0, assist_units=0, assist_after=0,
                assist_min_speech_ms=0, barge_in=True, record_default=False,
                max_session_seconds=600, idle_seconds=120, frame_memory=0,
                context_window=(0, 0), tail_interrupt_rms=0.01, result_playback_slack=0.5, max_pending_requests=4)
@@ -146,12 +153,10 @@ class Service:
     def __init__(self, case, *, reference=None, cfg=None):
         self.reference = reference
         self.cfg = cfg or self.cfg
-        if case.prime:
-            self.cfg = self.cfg.copy()
-            del self.cfg["prime_silence_units"]  # exercise the process default
         self.answer_delay = case.answer_delay
         self.active = set()
-        self.runtime = SimpleNamespace(seed_profile=case.seed_profile, steps=deque(case.steps), llm=None, details={}, vocoder=SimpleNamespace(voice="fake"))
+        self.runtime = SimpleNamespace(warm_ups=[], seeds=case.seeds, steps=deque(case.steps), llm=None,
+                                       details={}, vocoder=SimpleNamespace(voice="fake"))
         self.store = Mock()
         self.answers = deque(case.answers)
 
@@ -228,7 +233,7 @@ class Socket:
 
     async def feed(self, case, rt):
         options = dict(speak=case.speak, names=case.names)
-        if case.seed_profile:
+        if case.seeds:
             options["profile"] = dict(agent=dict(name="Guide"), tell_model="seed")
         send = self.inbox.put_nowait
         if case.assists == "client":
@@ -245,7 +250,9 @@ class Socket:
                 if kind == "grant" and command.get("held_id") == "first":
                     held = next(e for e in self.events if e["type"] in ("sage.reply_held", "held"))
                     command["held_id"] = held.get("held_id", held.get("id"))
-                if kind in ("response.cancel", "session.update", "sage.playback"):
+                if kind == "input_audio_buffer.append" and not rt:
+                    continue
+                if kind in ("response.cancel", "session.update", "sage.playback", "conversation.item.create", "input_audio_buffer.append"):
                     send(command)
                 elif kind == "units":
                     if rt:
@@ -261,8 +268,6 @@ class Socket:
                 continue
             if step.typed:
                 item = dict(type="message", role="user", content=[dict(type="input_text", text=step.typed)])
-                if seq == 1:
-                    del item["role"]  # explicit roles before capture are reconnect history
                 send(dict(type="conversation.item.create", item=item) if rt else dict(type="text", text=step.typed))
                 continue
             level = 0.1 if step.user_speaking else 0
@@ -306,7 +311,9 @@ async def run(case, path, clock, session_factory=Session, cfg=None, batched=Fals
     async with asyncio.timeout(90):
         await asyncio.gather(handler(sock), sock.feed(case, path == "/v1/realtime"))
     trace = service.store.open.return_value
-    total = len(case.steps) + (2 if case.prime else 0) + int(case.seed_profile)
+    expected = service.cfg.get("prime_silence_units", 2) if case.steps else 0
+    assert service.runtime.warm_ups == [len(case.seeds)] * expected
+    total = len(case.steps) + len(case.seeds)
     trace.close.assert_called_once_with(reason="left" if path == "/v1/realtime" else "stopped", units=total, frames_seen=0)
     for call in trace.event.call_args_list:
         assert call.args[1].get("type") != "assist.error", call

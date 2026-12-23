@@ -332,14 +332,9 @@ class RealtimeConversation(RealtimeEvents):
         elif item.get("type") == "message":
             role = item.get("role") or "user"
             texts = [str(p.get("text") or "") for p in item.get("content") or [] if p.get("type") in ("input_text", "text", "output_text") and p.get("text")]
-            # Reconnect history carries explicit roles. A role-less input_text
-            # can start a live turn even when the microphone has never opened.
-            typed = "role" not in item and any(p.get("type") == "input_text" for p in item.get("content") or [])
-            if texts and (role == "assistant" or (not self.heard_any and not typed)):
+            if texts and (role == "assistant" or not self.heard_any):
                 self.seed_pending.append(("assistant" if role == "assistant" else "user", " ".join(texts)[:4000]))     # context, not a message to answer
                 return
-            if typed:
-                await self._flush_seed()
             for part in item.get("content") or []:
                 if part.get("type") == "input_image" and str(part.get("image_url", "")).startswith("data:"):
                     try:

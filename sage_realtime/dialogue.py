@@ -577,7 +577,7 @@ class Dialogue:
                 self.granted = False
             out.append(dict(type="request", task_id=task_id, query=unit.query, by="supervisor" if w else "model", sage=meta))
 
-    def step_g(self, samples: np.ndarray, *, frames=(), text: str | None = None, seq=None, levels=None, waited: float = 0.0, hold: bool = False, priming: bool = False):
+    def step_g(self, samples: np.ndarray, *, frames=(), text: str | None = None, seq=None, levels=None, waited: float = 0.0, hold: bool = False):
         """One second in -> messages out, in sending order. An "audio" message
         carries its samples under "samples" (float32, 24 kHz); a "request"
         message asks the caller to query the backend."""
@@ -639,16 +639,12 @@ class Dialogue:
         samples, levels, near_end = self.interruption.prepare(samples, levels, playing)
         if near_end is not None:
             options["near_end"] = near_end
-        if priming:
-            silent = False
-            options["priming"] = True
         unit = yield from session.step_g(samples, frames=frames, results=results, text=text, playing=playing,
                                          hold=silent, ask=asked.query if asked else None, interrupt=cancel, **options)
         self._speech(unit, out, text is not None)
         admitted = self._admitted(unit, allowed, now, out)
         out.extend(self.expire_results(self.clock()))
-        if not priming:
-            self._hold(unit, blocked, out)
+        self._hold(unit, blocked, out)
         self.units += 1
         decision = self.interruption.decide(
             unit, samples, levels, near_end=near_end, playing=playing, playback=self.playback,

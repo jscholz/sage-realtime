@@ -201,9 +201,9 @@ The hosted assist uses it for subsequent prompts.
 Names, aliases and roles allow 64 characters each, with up to eight aliases.
 Each of `abilities`, `about` and `notes` allows 1,000 characters. An invalid
 profile returns `unsupported_sage_setting` and leaves settings unchanged.
-`tell_model` defaults to `"none"`. If the initial profile uses `"seed"`, the server
-reads a short description into context before startup silence. If the profile
-has not been seeded yet, the server checks the latest profile at first audio. Later profile updates never re-seed the voice model.
+`tell_model` defaults to `"none"`. At first audio, if the latest accepted profile
+uses `"seed"`, the server reads a short description into context once while
+held to listening. Later profile updates never re-seed the voice model.
 Client-owned assists take the same object
 as a [Profile](../../sage_assist/README.md#profiles-and-hooks).
 
@@ -250,20 +250,9 @@ Use the result’s own `held_id` to grant a result from an earlier turn.
   them from 1 (audio resampled to 16 kHz; a second of silence it feeds when the
   client stops streaming has `source: "filler"`, a typed message
   `source: "text"`). Utterance boundaries, units and command application are
-  all expressed in `input_seq`.
-- After initial settings and context, the server primes the model with
-  `prime_silence_units` seconds of silence (default 2, disabled at 0).
-  With units enabled, each emits a `sage.unit` with `source: "filler"`,
-  `client_samples: null` and `voice_measured: false`. These steps cannot
-  start an utterance, reply or held reply. The first audio or typed unit
-  immediately following priming has `input_seq = prime_silence_units + 1`
-  (default 3). Speech starting then has `started_seq: 3` by default.
-  The first captured second still starts at sample 0. Use `client_samples`
-  for capture alignment because speech event times count filler too.
-- To type the first live question before sending audio, send
-  `conversation.item.create` with a message containing `input_text` and
-  omit `role`. Pre-audio text items with explicit user or assistant roles
-  are reconnect history and are seeded before the next input unit.
+  all expressed in `input_seq`. Model priming is internal. It emits no events
+  and consumes no input seconds. Speech starting at sample 0 of the first
+  input has `input_seq: 1`, `started_seq: 1` and `audio_start_ms: 0`.
 - **`utterance_id`**: assigned when the model's speech detector starts a new
   stretch of the listener's speech (`sage.utterance {utterance_id,
   started_seq}`; `ended_seq` follows). The same id appears on

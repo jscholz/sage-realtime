@@ -26,11 +26,11 @@ keys directly under `assist` produce a warning and are ignored.
 ## Startup silence
 
 `prime_silence_units` is a nonnegative integer process setting. It defaults to
-2. Set it to 0 to disable priming. After initial settings and context, both
-routes run this many one-second units of digital silence to help the model
-answer speech that starts immediately. The model listens without replying.
-These steps run as fast as inference allows while incoming audio or text
-queues. They bypass capture processing and leave the client sample clock at 0.
+2. Set it to 0 to disable priming. Immediately before the first audio or live
+text unit, both routes warm up the model with this many one-second blocks of
+silence. The model is forced to listen. These internal steps run as fast as
+inference allows and can add a one-time delay to the first input. They emit
+no events and advance neither the input sequence nor the client sample clock.
 
 ## Echo guard and capture mode
 

@@ -275,7 +275,6 @@ class SessionDriver:
         self._conditioner = None
         self.samples = 0
         self.audio_started = False
-        self.profile_seeded = False
         self.initial = hello.get("sage", {})
         self.settings_id = hello.get("settings_id")
         self.id = uuid_factory().hex[:12]
@@ -525,13 +524,8 @@ class SessionDriver:
         if self.audio_started:
             return
         self.audio_started = True
-        await self.seed_profile(session)
-
-    async def seed_profile(self, session):
-        profile = self.session_config.profile
-        if profile and profile.tell_model == "seed" and not self.profile_seeded:
-            await self.seed_context(session, profile=profile)
-            self.profile_seeded = True
+        if self.session_config.profile and self.session_config.profile.tell_model == "seed":
+            await self.seed_context(session, profile=self.session_config.profile)
 
     async def note_playback(self, report):
         accepted = await self.conditioner.note_playback(report)
@@ -719,9 +713,7 @@ class SessionDriver:
                 await self.settings({})
             await self.seed_context(session)
             self.seed = []
-            primes_left = opts.policy.prime_silence_units
-            if primes_left:
-                await self.seed_profile(session)
+            warm_up_units = opts.policy.prime_silence_units
             receiver = asyncio.create_task(self.transport.receive())
             started = self.clock()
             while True:
@@ -739,14 +731,8 @@ class SessionDriver:
                     await self.send(dict(type="idle_warning", seconds_left=round(cfg.idle_seconds - idle)))
                 elif idle <= warn_at:
                     self.idle_warned = False
-                # Leave the receive queue available while the model listens.
-                priming = primes_left > 0
                 try:
-                    if priming:
-                        primes_left -= 1
-                        message = dict(type="audio", samples=np.zeros(16000, np.float32), filler=True, received=self.clock())
-                    else:
-                        message = await asyncio.wait_for(self.queue.get(), timeout=min(left, 5.0))
+                    message = await asyncio.wait_for(self.queue.get(), timeout=min(left, 5.0))
                 except asyncio.TimeoutError:
                     for event in self.dialogue.expire():
                         await self.send(event)
@@ -786,8 +772,7 @@ class SessionDriver:
                     start = self.samples
                     self.samples += self.capture_rate
                     span = [start, self.samples]
-                if not priming:
-                    self.dialogue.update_playback(await self.conditioner.snapshot())
+                self.dialogue.update_playback(await self.conditioner.snapshot())
                 self.trace.heard(samples)
                 self.trace.event("in", dict(type=message["type"], seq=message.get("seq"), queued=message.get("queued"),
                                             has_frame=bool(message.get("frame")), text=message.get("text")))
@@ -800,15 +785,25 @@ class SessionDriver:
                     if self.hosted:
                         self.hosted.assist.observe_frame(jpeg)
                     frames = [Image.open(io.BytesIO(jpeg)).convert("RGB")]
-                options = dict(frames=frames, text=text, seq=message.get("seq"), levels=message.get("levels"))
-                if priming:
-                    options["priming"] = True
+                # Context and first-audio profile seeds must precede warm-up.
+                if warm_up_units and source != "filler":
+                    for _ in range(warm_up_units):
+                        if s.batcher is not None:
+                            await s.run_step(session.warm_up_g)
+                        else:
+                            await s.on_gpu(lambda: session.drive(session.warm_up_g()))
+                    warm_up_units = 0
 
-                def timed_step():
-                    return self.dialogue.step(samples, waited=self._waited(received), **options)
+                def timed_step(samples=samples, frames=frames, text=text, seq=message.get("seq")):
+                    # waited = from receiving the second to the GPU starting on it (includes
+                    # queueing behind other conversations, which happens on the GPU thread)
+                    waited = self.clock() - received
+                    s.note_wait(waited)
+                    return self.dialogue.step(samples, frames=frames, text=text, seq=seq, levels=message.get("levels"), waited=waited)
 
                 if s.batcher is not None:
-                    outs = await s.run_step(lambda: self.dialogue.step_g(samples, waited=self._waited(received), **options))
+                    outs = await s.run_step(lambda samples=samples, frames=frames, text=text, seq=message.get("seq"): self.dialogue.step_g(
+                        samples, frames=frames, text=text, seq=seq, levels=message.get("levels"), waited=self._waited(received)))
                 else:
                     outs = await s.on_gpu(timed_step)
                 latency = round(self.clock() - received, 3)
