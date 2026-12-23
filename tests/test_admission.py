@@ -3,11 +3,14 @@
 
   python tests/test_admission.py
 """
+import asyncio
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from sage_realtime.server import app, realtime  # noqa: E402
 from sage_realtime.server.app import Service  # noqa: E402
 
 
@@ -33,7 +36,39 @@ CASES = [
 ]
 
 
+async def concurrent_handshakes():
+    s = Service.__new__(Service)
+    s.active = set()
+    s.cfg = dict(token=None, max_conversations=1, precision_switch=True)
+    s.runtime = SimpleNamespace(vocoder=SimpleNamespace(fork=True), details={})
+    s.memory_figure = lambda: {}
+    with patch.object(app, "Service", return_value=s):
+        server = app.create_app(s.cfg)
+    precision = next(route.endpoint for route in server.routes if route.path == "/api/precision")
+    accepting = asyncio.Event()
+
+    async def pause():
+        accepting.set()
+        await asyncio.Event().wait()
+
+    first = SimpleNamespace(headers={}, query_params={}, accept=pause)
+    second = SimpleNamespace(headers={}, query_params={}, accept=AsyncMock(), send_denial_response=AsyncMock())
+    task = asyncio.create_task(realtime.serve_realtime(s, first, "", lambda _: True))
+    try:
+        await asyncio.wait_for(accepting.wait(), 1)
+        await realtime.serve_realtime(s, second, "", lambda _: True)
+        second.accept.assert_not_awaited()
+        assert second.send_denial_response.await_args.args[0].status_code == 503
+        request = SimpleNamespace(headers={}, query_params={}, json=AsyncMock(return_value=dict(bits=8)))
+        assert (await precision(request)).status_code == 409
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    assert not s.active and s.admission()[0]
+
+
 def main():
+    asyncio.run(concurrent_handshakes())
     ok = True
     for text, kw, want in CASES:
         if want is None:   # the switched-off case: both thresholds None

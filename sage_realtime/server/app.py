@@ -41,6 +41,7 @@ import os
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -110,7 +111,7 @@ class Service:
 
             self.batcher = Batcher(on_busy=lambda s, e: self._busy_add(s, e))   # replaces the executor for all GPU work
         self.runtime = None
-        self.active: set[str] = set()             # conversations in progress (ids; "starting-…" while a hello is awaited)
+        self.active: set[str] = set()  # includes handshakes
         self.started = time.time()
         self.served = 0
         self.busy: list[tuple[float, float]] = []    # (start, end) of recent GPU calls, for the load figure
@@ -288,6 +289,20 @@ class Service:
                     served=self.served, up_seconds=round(time.time() - self.started), token_required=bool(self.cfg["token"]))
 
 
+@contextmanager
+def reservation(service, slot):
+    """Check and reserve without yielding the event loop to another caller or reload."""
+    admit, why = service.admission()
+    if not admit:
+        yield admit, why
+        return
+    service.active.add(slot)
+    try:
+        yield admit, why
+    finally:
+        service.active.discard(slot)
+
+
 def _gone(error: BaseException) -> bool:
     """True when the error only means the page went away (closed, reloaded, lost its connection)."""
     if type(error).__name__ in ("WebSocketDisconnect", "ClientDisconnected", "ConnectionClosed", "ConnectionClosedOK", "ConnectionClosedError"):
@@ -391,6 +406,7 @@ class SessionDriver:
         self.owner = "server"
         self.units_on = False
         self.cleaned_audio = None
+        self.playback_lock = asyncio.Lock()
         self.playback = echo.Playback(24000 if transport.realtime else 16000)
         self.samples = 0
         self.audio_started = False
@@ -476,10 +492,12 @@ class SessionDriver:
                 # Keep outstanding commands addressable until they finish.
                 oldest = next(k for k, v in self.outcomes.items() if v["status"] != "queued")
                 del self.outcomes[oldest]
-        if message["type"] == "audio":
-            self.playback.feed_reference(message["reply_id"], message["samples"])
-        elif message["type"] == "interrupt":
-            self.playback.flush()
+        if message["type"] in ("audio", "interrupt"):
+            async with self.playback_lock:
+                if message["type"] == "audio":
+                    self.playback.feed_reference(message["reply_id"], message["samples"])
+                else:
+                    self.playback.flush()
         self.trace.event("out", message)
         if message["type"] == "sage.command" and self.reference:
             local = message["id"].startswith("local:")
@@ -583,10 +601,11 @@ class SessionDriver:
             return
         if audio:
             try:
-                rate = self.playback.rate
-                self.playback = (echo.EchoCanceller(rate, self.cfg.get("aec_delay_ms", DEFAULTS["aec_delay_ms"]))
-                                 if audio["echo"] == "raw" else echo.Playback(rate))
-                self.cleaned_audio = audio.get("cleaned_audio")
+                async with self.playback_lock:
+                    rate = self.playback.rate
+                    self.playback = (echo.EchoCanceller(rate, self.cfg.get("aec_delay_ms", DEFAULTS["aec_delay_ms"]))
+                                     if audio["echo"] == "raw" else echo.Playback(rate))
+                    self.cleaned_audio = audio.get("cleaned_audio")
             except Exception:
                 await self.send(dict(type="error", **receipt, code="unsupported_sage_setting",
                                      message="Could not initialize audio processing."), local=local)
@@ -634,8 +653,10 @@ class SessionDriver:
         if self.profile and self.profile.tell_model == "seed":
             await self.seed_context(session, profile=self.profile)
 
-    def note_playback(self, report):
-        if self.playback.note_playback(report):
+    async def note_playback(self, report):
+        async with self.playback_lock:
+            accepted = self.playback.note_playback(report)
+        if accepted:
             self.trace.event("client", report)
             if self.hosted:
                 self.hosted.assist.self_speech.note_playback(report)
@@ -646,7 +667,7 @@ class SessionDriver:
         d, kind = self.dialogue, message["type"]
         local = message.get("_local", False)
         if kind == "playback":
-            self.note_playback(message)
+            await self.note_playback(message)
             return
         if kind == "settings":
             await self.settings(message["options"], local=local, event_id=message.get("event_id"))
@@ -659,6 +680,11 @@ class SessionDriver:
         if kind == "observe_audio":
             if self.hosted:
                 self.hosted.assist.observe_audio(message["raw"])
+            return
+        if kind == "function_output":
+            from .realtime import apply_function_output
+
+            apply_function_output(self, message["item"])
             return
         if kind == "result":
             task_id = message["args"][0]
@@ -885,10 +911,11 @@ class SessionDriver:
                     start = self.samples
                     self.samples += 24000 if self.transport.realtime else 16000
                     span = [start, self.samples]
-                self.dialogue.reported_playing = self.playback.playing
-                self.dialogue.reported_remaining = self.playback.remaining_s
-                reply = self.dialogue.reply
-                self.dialogue.playout_evidence = self.playback.offset_evidence(reply["reply_id"]) if reply else {}
+                async with self.playback_lock:
+                    self.dialogue.reported_playing = self.playback.playing
+                    self.dialogue.reported_remaining = self.playback.remaining_s
+                    reply = self.dialogue.reply
+                    self.dialogue.playout_evidence = self.playback.offset_evidence(reply["reply_id"]) if reply else {}
                 self.trace.heard(samples)
                 self.trace.event("in", dict(type=message["type"], seq=message.get("seq"), queued=message.get("queued"),
                                             has_frame=bool(message.get("frame")), text=message.get("text")))
@@ -1080,22 +1107,14 @@ def create_app(cfg: dict):
             if service.runtime is None:
                 await sock.send_text(json.dumps(dict(type="error", seq=1, message="The service is still starting.")))
                 return await sock.close(code=1013)
-            admit, why = service.admission()
-            if not admit:
-                await sock.send_text(json.dumps(dict(type="busy", seq=1, reason=why)))
-                return await sock.close(code=1013)
-            slot = "starting-" + uuid.uuid4().hex[:6]
-            service.active.add(slot)
-            try:
+            with reservation(service, uuid.uuid4().hex) as (admit, why):
+                if not admit:
+                    await sock.send_text(json.dumps(dict(type="busy", seq=1, reason=why)))
+                    return await sock.close(code=1013)
                 hello = json.loads(await asyncio.wait_for(sock.receive_text(), timeout=10))
                 conversation = SessionDriver(service, DemoAdapter(sock), hello if hello.get("type") == "hello" else {}, client)
-                service.active.discard(slot)
-                slot = conversation.id
-                service.active.add(slot)
                 service.served += 1
                 await conversation.run()
-            finally:
-                service.active.discard(slot)
         except Exception:
             import traceback
 

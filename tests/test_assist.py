@@ -140,19 +140,21 @@ async def scripted():
 
     # Older servers may still hold the answer after a granted hand-over.
     link = Link()
-    assist = Assist(link, STT(), LLM(["delegate"]))
+    now = 100.0
+    assist = Assist(link, STT(), LLM(["delegate"]), clock=lambda: now)
     for event in [dict(type="session.updated", session=dict(sage=dict(speak="never"))),
                   *speech(), held, dict(type="sage.reply_dropped", held_id="h", reason="granted")]:
         await assist.handle(event)
         await settle()
     hand, = link.of("sage.handover")
+    now += 20  # The call deadline will fall after the original grant expires.
     await assist.handle(dict(type="sage.command", id=hand["event_id"], status="applied", call_id="call"))
     await assist.handle(speech("v", n=3)[0])
     await assist.handle(dict(held, held_id="model", kind="model"))
     await assist.handle(dict(held, held_id="other", kind="result", call_id="other"))
-    with patch("sage_assist.assist.monotonic", return_value=assist.turns["u"].granted_at + 132):
-        await assist.handle(dict(held, held_id="late", kind="result", call_id="call"))
     await assist.handle(dict(held, held_id="answer", kind="result", call_id="call"))
+    now = assist.turns["u"].granted_at + 132
+    await assist.handle(dict(held, held_id="late", kind="result", call_id="call"))
     await assist.handle(dict(type="sage.reply_dropped", held_id="model", reason="replaced"))
     assert set(assist.turns["u"].offers) == {"other", "answer", "late"}
     await assist.handle(dict(type="sage.reply.done", utterance_id="u", reply_id="reply", text="Done",
@@ -585,7 +587,25 @@ async def pending_cleanup():
         assert not link.sent
 
 
+async def call_deadline():
+    now = 50.0
+    link = Link()
+    assist = Assist(link, clock=lambda: now)
+    await assist.handle(speech()[0])
+    turn = assist.turns["u"]
+    turn.granted = True
+    assist.pending["hand"] = turn
+    await assist.handle(dict(type="sage.command", id="hand", status="applied", call_id="call"))
+    offer = dict(type="sage.reply_held", kind="result", call_id="call", utterance_id="u")
+    now += 119
+    await assist.handle(dict(offer, held_id="early"))
+    now += 1
+    await assist.handle(dict(offer, held_id="late"))
+    assert [event["sage"]["held_id"] for event in link.sent] == ["early"]
+
+
 async def main():
+    await call_deadline()
     await pending_cleanup()
     await failures()
     await streaming()

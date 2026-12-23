@@ -222,8 +222,12 @@ async def routing():
 
     driver.hosted = Mock()
     driver.hosted.assist = Assist(hosted.LocalLink(None))
-    driver.dialogue.pending = {"call": "question"}
+    driver.dialogue.pending = {}
     await realtime.function_output(driver, dict(call_id="call", output='{"reply":"**Paris**"}'))
+    # The in-flight step publishes the call after receipt but before dispatch.
+    driver.dialogue.pending["call"] = "question"
+    await driver.control(driver.queue.get_nowait(), None)
+    driver.dialogue.offer.assert_called_once_with("call", "question", "Paris", "ok")
     assert driver.hosted.assist.lines[-1] == (None, "[backend answered: Paris]")
 
 
@@ -395,7 +399,13 @@ async def first_append():
     sock = Mock(query_params={})
     sock.receive_text = AsyncMock(side_effect=['{"type":"input_audio_buffer.append","audio":"AAA="}', EOFError()])
     conversation = realtime.RealtimeConversation(Service(Scenario([])), sock, {}, "test")
-    await asyncio.wait_for(conversation.receive(), 1)  # No driver consuming the queue.
+    driver = conversation.driver
+    async with driver.playback_lock:
+        receiver = asyncio.create_task(conversation.receive())
+        await asyncio.sleep(0)  # Receive runs until it needs the playback clock.
+        assert not driver.queue.empty() and driver.playback.cursor == 0
+    await asyncio.wait_for(receiver, 1)  # No driver consuming the queue.
+    assert driver.playback.cursor == 1
     assert conversation.driver.queue.get_nowait() == dict(type="audio_started", ready=None)
     for task in conversation.driver.tasks:
         task.cancel()

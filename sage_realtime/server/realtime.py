@@ -5,11 +5,12 @@ import asyncio
 import base64
 import json
 import time
+from uuid import uuid4
 
 import numpy as np
 
 from .. import echo
-from .app import SessionDriver, command
+from .app import SessionDriver, command, reservation
 from .auth import accept_socket, access_token
 
 IN_RATE = 24000          # Realtime audio, both directions
@@ -77,6 +78,10 @@ def _settings(session: dict) -> dict:
 
 
 async def function_output(driver, item):
+    await driver.queue.put(dict(type="function_output", item=item))
+
+
+def apply_function_output(driver, item):
     call = driver.dialogue.pending.get(item.get("call_id"))
     if call is None:
         return
@@ -92,7 +97,7 @@ async def function_output(driver, item):
         status = "error"
         content = str((value or {}).get("error") or "The agent did not answer.") if isinstance(value, dict) else "The agent did not answer."
     content = " ".join(content.replace("*", "").replace("#", "").split())[:MAX_RESULT_CHARS]
-    await driver.queue.put(dict(type="result", args=(task_id, query, content, status)))
+    driver.dialogue.offer(task_id, query, content, status)
     if driver.hosted and driver.transport.realtime:
         driver.hosted.assist.observe_agent_answer(content)
     driver.trace.event("backend", dict(type="agent_answer", task_id=task_id, status=status, content=content))
@@ -255,13 +260,14 @@ class RealtimeConversation(RealtimeEvents):
 
     async def send(self, message):
         if message["type"] == "bye" and self.driver.cleaned_audio:
-            playback = self.driver.playback
-            if self.driver.cleaned_audio == "aec3" and self.aec_tail.size:
-                # Drain both the incomplete input frame and native output latency.
-                size = IN_RATE // 100
-                pad = 2*size - playback.pending.size
-                await self._cancel(np.zeros(pad, np.float32), pad)
-            await self._gap_until(playback.cursor)
+            async with self.driver.playback_lock:
+                playback = self.driver.playback
+                if self.driver.cleaned_audio == "aec3" and self.aec_tail.size:
+                    # Drain both the incomplete input frame and native output latency.
+                    size = IN_RATE // 100
+                    pad = 2*size - playback.pending.size
+                    await self._cancel(np.zeros(pad, np.float32), pad)
+                await self._gap_until(playback.cursor)
         if message["type"] == "audio" and self.response is not None:
             self.driver.trace.played(message["samples"])
         if message["type"] == "request":
@@ -387,14 +393,20 @@ class RealtimeConversation(RealtimeEvents):
                             await ready.wait()
                     if not pcm.size:
                         continue
-                    playback = self.driver.playback
-                    if isinstance(playback, echo.EchoCanceller):
-                        self.raw_mic = np.concatenate((self.raw_mic, pcm))
-                        pcm, raw = await self._cancel(pcm)
-                        if not pcm.size:
-                            continue
-                    else:
-                        playback.cursor += len(pcm)
+                    async with self.driver.playback_lock:
+                        playback = self.driver.playback
+                        if isinstance(playback, echo.EchoCanceller):
+                            self.raw_mic = np.concatenate((self.raw_mic, pcm))
+                            pcm, raw = await self._cancel(pcm)
+                            # Drop missing samples at the end of the processed group,
+                            # keeping the incomplete frame for the next append.
+                            matched = self.clean_mic.size + pcm.size
+                            if self.raw_mic.size > matched + playback.pending.size:
+                                self.raw_mic = np.concatenate((self.raw_mic[:matched], playback.pending))
+                            if not pcm.size:
+                                continue
+                        else:
+                            playback.cursor += len(pcm)
                     if self.pending_owner and self.driver.audio_started and self.driver.queue.empty():
                         self.pending_owner = False
                     if self.pending_owner:
@@ -406,7 +418,8 @@ class RealtimeConversation(RealtimeEvents):
                         clean, self.clean_mic = self.clean_mic[:IN_RATE], self.clean_mic[IN_RATE:]
                         if isinstance(playback, echo.EchoCanceller):
                             original, self.raw_mic = self.raw_mic[:IN_RATE], self.raw_mic[IN_RATE:]
-                            levels = playback.prepare_levels(clean, original, self.clean_mic.size)
+                            async with self.driver.playback_lock:
+                                levels = playback.prepare_levels(clean, original, self.clean_mic.size)
                         else:
                             levels = echo.levels(clean)
                         second = self.resample(clean)
@@ -420,7 +433,7 @@ class RealtimeConversation(RealtimeEvents):
                             message["frame"], self.frame = base64.b64encode(self.frame).decode(), None
                         await self.driver.queue.put(message)
                 elif kind == "sage.playback":
-                    self.driver.note_playback(m)
+                    await self.driver.note_playback(m)
                 elif kind == "conversation.item.create":
                     await self._item(m.get("item") or {})
                 elif kind == "session.update":
@@ -469,12 +482,10 @@ async def serve_realtime(service, sock, client: str, allowed) -> None:
     """Handle one /v1/realtime connection (accept, configure, run)."""
     if not allowed(access_token(sock)):
         return await _deny(sock, 401)
-    if not service.admission()[0]:
-        return await _deny(sock, 503)
-    await accept_socket(sock)
-    slot = "starting-rt-" + str(time.monotonic_ns())[-6:]
-    service.active.add(slot)
-    try:
+    with reservation(service, uuid4().hex) as (admit, _):
+        if not admit:
+            return await _deny(sock, 503)
+        await accept_socket(sock)
         await sock.send_text(_event("session.created", seq=1, session=_created(service)))
         first = None
         session = {}
@@ -487,15 +498,10 @@ async def serve_realtime(service, sock, client: str, allowed) -> None:
         except asyncio.TimeoutError:
             pass
         conversation = RealtimeConversation(service, sock, session, client)
-        service.active.discard(slot)
-        slot = conversation.driver.id
-        service.active.add(slot)
         service.served += 1
         if first is not None:
             conversation.first = (first, received)
         await conversation.driver.run()
-    finally:
-        service.active.discard(slot)
 
 
 async def _deny(sock, status: int) -> None:

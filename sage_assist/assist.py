@@ -115,7 +115,8 @@ class Assist:
                  voice_filter: bool = True, self_speech_filter: bool | None = None, camera: bool = False, promise_delay: float = 2,
                  supervisor_options: dict | None = None, check_options: dict | None = None,
                  rate: int = 24000, float32: bool = False, on_event=None, on_utterance=None,
-                 log: Callable[[dict], None] = lambda event: None):
+                 clock: Callable[[], float] = monotonic, log: Callable[[dict], None] = lambda event: None):
+        self.clock = clock
         self.link, self.transcriber, self.decider = link, transcriber, decider
         if audit not in ("separate", "merged", "shadow"):
             raise ValueError("Invalid audit mode")
@@ -456,7 +457,7 @@ class Assist:
                     return
                 turn.offers[held] = call
                 # A fallback must not renew a grant that the server let expire.
-                now = monotonic()
+                now = self.clock()
                 if (turn.granted and turn.pending_call == call and held not in self.grants
                         and (turn.call_deadline is None or now < turn.call_deadline)
                         and (turn.granted_at is None or now < turn.granted_at + turn.handover_ttl + 120)
@@ -479,7 +480,7 @@ class Assist:
                 # Granted (by us or by the client): a hand-over held back for this turn may go now.
                 if event.get("reason") == "granted":
                     held_turn.granted = True
-                    held_turn.granted_at = monotonic()
+                    held_turn.granted_at = self.clock()
                 if held_turn.granted:
                     await self._release_handover(held_turn)
         elif kind == "sage.frames.cleared":
@@ -502,7 +503,7 @@ class Assist:
                     self._drop_say(turn, "model_reply")
                     remember(turn.replies, rid, event)
                     if self.speak != "always" and not turn.granted:
-                        turn.granted_at = monotonic()
+                        turn.granted_at = self.clock()
                         turn.granted = True
                     self._review(turn, event)
                     if turn.waiting_handover is not None:
@@ -535,7 +536,7 @@ class Assist:
             if status == "queued" or not (owner := self.pending.pop(key, None)):
                 return
             if status == "applied":
-                owner.call_deadline = monotonic() + 120
+                owner.call_deadline = self.clock() + 120
                 owner.handover_id = key
                 owner.pending_call = event.get("call_id")
             elif status == "covered" and event.get("reason") == "model_replied":
@@ -638,7 +639,7 @@ class Assist:
         self._drop_say(turn, "revision")
         turn.audit_context = turn.audited_reply = None
         turn.shadow_logged.clear()
-        turn.shadow_start = monotonic()
+        turn.shadow_start = self.clock()
         turn.separate_ms = None
         turn.separate_outcome = "tool" if turn.asked else "leave"
         turn.text = text
@@ -754,7 +755,7 @@ class Assist:
                 and (kind not in ("leave", "answer") or turn.separate_ms is None)):
             turn.separate_outcome = {"delegate": "tool", "inject": "say", "confirmed": "leave",
                                      "answer": "leave"}.get(kind, kind)
-            turn.separate_ms = (monotonic() - turn.shadow_start) * 1000
+            turn.separate_ms = (self.clock() - turn.shadow_start) * 1000
         self._notify(event)
 
     def _notify(self, event):
@@ -1021,14 +1022,14 @@ class Assist:
                 and (self.audit == "shadow" or turn.audited_reply == rid == next(reversed(turn.replies), None)))
 
     async def _merged(self, turn, context, revision, rid):
-        started = monotonic()
+        started = self.clock()
         error = None
         try:
             decision = await evaluate(self.auditor, context, self.audit_options)
         except Exception as exc:
             error = type(exc).__name__
             decision = Decision("leave")
-        elapsed = (monotonic() - started) * 1000
+        elapsed = (self.clock() - started) * 1000
         self.log(dict(type="assist.audit", utterance_id=turn.uid, reply_id=rid,
                       outcome=decision.decision, latency_ms=elapsed, error=error))
         if not self._valid(turn, revision, rid):

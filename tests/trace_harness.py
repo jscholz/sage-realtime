@@ -273,6 +273,7 @@ async def run(case, path, clock):
         service.reference = hosted.Reference(dict(llm=dict(model="fake", base_url="unused")))
         service.reference.stt = service.reference.llm = models
     with (patch.object(app, "Service", return_value=service), patch.object(engine, "Session", Session),
+          patch.object(hosted, "Assist", partial(hosted.Assist, clock=clock.monotonic)),
           patch.object(hosted, "time", clock), patch("sage_assist.assist.uuid4", uuid.uuid4), patch.object(app, "uuid", uuid), patch.object(dialogue, "uuid", uuid),
           patch.object(app, "time", clock), patch.object(realtime, "time", clock),
           patch.object(dialogue, "Dialogue", partial(dialogue.Dialogue, clock=clock.monotonic))):

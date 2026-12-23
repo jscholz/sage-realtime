@@ -144,6 +144,31 @@ def test_aec3_failure():
     assert tail["client_samples"] == [496, 721] and len(base64.b64decode(tail["audio"])) == 450
 
 
+def test_short_aec3_alignment():
+    # A short first return leaves 11 unprocessed samples for the next append.
+    mic = np.arange(24240, dtype="<i2")
+    case = Scenario([Second(controls=(cleaned_setting(enabled="aec3"),), mic=np.zeros(491))],
+                    assists="client", trailing=(append(mic[491:]),))
+    process = EchoCanceller.process
+    pairs = []
+
+    def cancel(aec, pcm, span):
+        capture = np.concatenate((aec.pending, pcm))
+        result = process(aec, pcm, span)
+        return capture[:240 if span[0] == 0 else result.size]
+
+    def prepare(aec, clean, raw, remaining):
+        pairs.append((clean, raw))
+        return {}
+
+    with patch.object(EchoCanceller, "process", cancel), patch.object(EchoCanceller, "prepare_levels", prepare):
+        events = replay(case, "/v1/realtime")
+    assert any(e.get("gap") for e in events)
+    (clean, raw), = pairs
+    np.testing.assert_array_equal(raw, clean)
+    assert raw[251] == 491 / 32768
+
+
 def test_cleaned_alignment():
     from scipy.signal import correlate
 
@@ -452,6 +477,7 @@ if __name__ == "__main__":
     test_cleaned_audio()
     test_cleaned_failure()
     test_aec3_failure()
+    test_short_aec3_alignment()
     test_cleaned_alignment()
     test_native_failure()
     test_reports()
