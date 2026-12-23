@@ -10,11 +10,11 @@
   "lines": [
     {
       "at": 1,
-      "text": "What are the steps for making bread?"
+      "text": "What is the capital of France?"
     },
     {
       "after_reply": 1,
-      "text": "How long should I knead it?",
+      "text": "And what is the capital of Italy?",
       "decision": "answer"
     }
   ],
