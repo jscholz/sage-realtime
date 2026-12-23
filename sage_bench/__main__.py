@@ -25,6 +25,8 @@ def main():
     parser.add_argument("--seconds", type=float)
     parser.add_argument("--echo", choices=["raw", "cancelled"])
     parser.add_argument("--ir", help="use a measured .npy including device delay")
+    parser.add_argument("--active-assist", action="store_true",
+                        help="enable supervision, promises and checks in always mode")
     parser.add_argument("--llm-url")
     parser.add_argument("--llm-key-env", metavar="NAME", help="read the LLM API key from NAME (default: no key)")
     parser.add_argument("--model", default="default")
@@ -52,7 +54,7 @@ def main():
         decider = None
         if args.llm_url:
             decider = OpenAICompatibleDecider(args.llm_url, args.model, api_key_env=args.llm_key_env)
-        transport = SageRealtimeTransport(args.url, decider)
+        transport = SageRealtimeTransport(args.url, decider, active_assist=args.active_assist)
     try:
         result = asyncio.run(run(case, transport, tts=PiperCommand(args.tts_command), voice=args.tts_voice))
     except (ValueError, FileNotFoundError) as exc:

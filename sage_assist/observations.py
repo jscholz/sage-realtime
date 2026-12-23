@@ -1,0 +1,82 @@
+"""Client event projection and timed transcript alignment."""
+import base64
+
+import numpy as np
+
+from ._contract import events as wire
+
+
+def project_events(event):
+    """Yield every client record, including all results admitted in one unit."""
+    kind = event["type"]
+    if kind == wire.RESPONSE_OUTPUT_AUDIO_DELTA:
+        yield dict(type="audio", reply_id=event["item_id"],
+                   pcm=np.frombuffer(base64.b64decode(event["delta"]), "<i2"))
+    elif kind == wire.RESPONSE_OUTPUT_AUDIO_TRANSCRIPT_DELTA:
+        yield dict(type="transcript", reply_id=event["item_id"], delta=event["delta"])
+    elif kind == wire.RESPONSE_FUNCTION_CALL_ARGUMENTS_DONE:
+        yield dict(type="call", call_id=event["call_id"], query=wire.call_request(event))
+    elif kind == wire.SAGE_UNIT:
+        if event.get("reply_id"):
+            for source in event.get("admitted", []):
+                if source["kind"] == "result":
+                    yield dict(type="result", reply_id=event["reply_id"], call_id=source["id"])
+        if event.get("client_samples"):
+            yield dict(type="unit", client_samples=event["client_samples"])
+    elif kind == wire.SAGE_UTTERANCE:
+        yield dict(event, type="utterance_end" if "ended_seq" in event else "utterance_start")
+    elif kind == wire.ERROR:
+        raise RuntimeError(event)
+    elif kind in _KINDS:
+        yield dict(event, type=_KINDS[kind])
+
+
+_KINDS = {wire.SAGE_REPLY_DONE: "done", wire.SAGE_REPLY_HELD: "held", wire.SAGE_REPLY_DROPPED: "dropped",
+          wire.OUTPUT_AUDIO_BUFFER_CLEARED: "cleared", "assist.decision": "decision", "assist.error": "error"}
+
+
+class TranscriptMatcher:
+    """Match line midpoints at utterance end, or overlaps at both boundaries."""
+    def __init__(self, rate=24000, *, replay=False, overlap=False):
+        self.overlap = overlap
+        self.replay = replay
+        self.rate = rate
+        self.consumed = 0 if replay else None
+        self.start = 0
+
+    def observe(self, event, lines):
+        kind = event["type"]
+        span = event.get("client_samples")
+        if kind in (wire.SAGE_UNIT, "unit") and span:
+            self.consumed = span[1]
+        if kind not in (wire.SAGE_UTTERANCE, "utterance_start", "utterance_end"):
+            return []
+        boundary = span[0] if span else self.consumed
+        if "ended_seq" not in event and kind != "utterance_end":
+            self.start = boundary or 0
+            if span:
+                self.consumed = span[1]
+            if not self.overlap:
+                return []
+            boundary = None
+        if not self.replay and event.get("source") == "text":
+            return []
+        if self.overlap and span:
+            # Include the full reporting unit at either utterance boundary.
+            boundary = span[1]
+        if boundary is None:
+            # Legacy transports with no capture clock report one second per unit.
+            self.start = (event["started_seq"] - 1) * self.rate
+            boundary = event.get("ended_seq", event["started_seq"]) * self.rate
+
+        if self.overlap:
+            return [line for line in lines
+                    if line["start"] * self.rate < boundary and line["end"] * self.rate > self.start]
+
+        def midpoint(line):
+            return (line["start"] + line["end"]) * self.rate / 2
+
+        matched = (line for line in lines if self.start <= midpoint(line) < boundary)
+        if self.replay:
+            return sorted(matched, key=lambda line: (midpoint(line), line["text"]))
+        return sorted(matched, key=midpoint)

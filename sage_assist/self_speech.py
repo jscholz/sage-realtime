@@ -209,8 +209,9 @@ class SelfSpeechFilter:
         rid = report["reply_id"]
         old = self.reports.get(rid)
         if old and any(report[k] < old[k] for k in ("at_sample", "played_ms")):
-            return
+            return False
         _put(self.reports, rid, report)
+        return True
 
     def observe(self, event):
         rid = event.get("reply_id")

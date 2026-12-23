@@ -370,6 +370,35 @@ The filter defaults on for raw sessions. Pass `self_speech_filter=True` or
 `False` to force either behavior. Playback reports improve alignment when
 audio is buffered. Without them the filter uses unit timing.
 
+## Observing an existing client
+
+Use `await assist.append(pcm)` and `await assist.playback(...)` when Assist
+owns sending. If another component already sent them, call
+`assist.observe_audio(pcm)` and `assist.observe_playback(report)` instead.
+The latter returns whether the report is valid and current. The filter keeps
+the original values even for invalid reports, so a false return does not imply
+the report was discarded. It ignores older sample positions and played-time
+regressions for the same reply, regardless of age. Use a new reply ID for a
+restart. Report an empty queue explicitly with `queued_ms=0` on flush.
+The server checks reply ownership, generated duration and its own capture cursor.
+
+Assist runs on a single event loop. Synchronous `observe_*` calls apply their
+effects immediately in the caller's task, even while an event hook is awaiting
+other work. Await `observe_settings` to apply a settings patch. Hooks may await
+tasks that call `handle` or `observe_settings`.
+Use two bytes per PCM16 sample or four with `float32=True`. The cutter carries
+incomplete samples across chunks. With `ExternalTranscripts`, `observe_audio`
+ignores its input.
+
+With `ExternalTranscripts()`, call `assist.observe_transcript(Transcript(uid, text))`
+for each final or revision. The reader waits for the final unit when necessary.
+A `session.updated` event resets omitted mute and quiet flags to false and
+clears raw mode if the supplied input settings omit echo. For client patches,
+`await assist.observe_settings(sage)` preserves omitted fields and accepts
+optional `profile`, `names` and
+`wake_enabled` overrides. `observe_profile(profile)` applies a confirmed
+replacement locally. Use `await assist.update_profile(profile)` to request one.
+
 ## Voice audit modes
 
 Set `audit` on `Assist` or `Assist.connect`, or set `assist.audit` in the

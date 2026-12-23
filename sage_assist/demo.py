@@ -36,8 +36,6 @@ async def main(args):
 
 
 async def stream_wav(assist, pcm, wait, frames=()):
-    link = assist.link
-
     async def stream():
         # Send a complete last second and a listen unit. Sage supplies filler after that.
         data = pcm + bytes((-len(pcm)) % 48000 + 48000)
@@ -62,7 +60,7 @@ async def stream_wav(assist, pcm, wait, frames=()):
         for task in (reader, sender):
             task.cancel()
         await asyncio.gather(reader, sender, return_exceptions=True)
-        await link.aclose()
+        await assist.aclose()
 
 
 if __name__ == "__main__":

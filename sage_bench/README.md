@@ -47,12 +47,17 @@ Copy a JSON file to customize it. All times are seconds except `jitter_ms`.
   (from completion and queue drain). Relative triggers use the one-based
   `reply` number, default 1. An unmet trigger leaves the line unscheduled.
 - `settings` includes `speak`, `names`, `attention_s`, `interrupt_response`
-  and `input.echo`. Sage runs client Assist for `never` and emulates
-  `when_addressed` using `never` plus the configured wake names. Native
-  `when_addressed` requires hosted STT. The bench matches known text to
-  detected utterances by time and submits it through ExternalTranscripts
-  at audio end plus `transcript_delay` (default 0.25, override with
-  `--stt-delay`), or when the utterance ID arrives if later. No STT is needed.
+  and `input.echo`. The transport keeps one client Assist for every speak mode,
+  including `always`. In `always` it observes playback and transcripts
+  without calling the decider, even with `--llm-url`. Use `--active-assist`
+  to enable supervision, promise handling and checks in this mode.
+  Scripted checks return `CONFIRMED`. The transport emulates `when_addressed`
+  using `never` plus the configured wake names. Native `when_addressed`
+  requires hosted STT. At utterance start and end, the bench matches
+  overlapping clips on the `client_samples` clock. It schedules each match
+  for the last matched clip’s end plus `transcript_delay` (default 0.25 s,
+  override with `--stt-delay`). If that time has passed, it submits
+  immediately. No STT is needed.
 - Each line's scripted `decision` defaults to `leave`. Use `answer` for
   attention or `delegate` for handover. With `--llm-url`, Assist sends
   transcript context to that OpenAI-compatible base URL using `--model`
@@ -83,6 +88,14 @@ sets measured mode with gain 1 and no extra delay. In JSON use
 Implement [Transport](transport.py) and run
 `python -m sage_bench --transport bridge:Bridge --url ws://localhost:9000 --scenario call_always`.
 Or await `sage_bench.runner.run(sage_bench.scenario.load("call_always"), Bridge(url))`.
+
+The seven transport operations are sufficient for audio-only runs. An optional
+`submit(uid, text)` method opts into scripted transcripts. Supply `client_samples`
+on utterance edges and unit records so filler does not advance the audio clock.
+Only transports without sample timing fall back to one second per unit.
+The built-in transport accepts a decider at construction. The runner supplies
+a scripted fallback through the optional `default_decider(decider)` method.
+
 This example bridge uses binary mono PCM16LE at 24 kHz for input and JSON
 with base64 audio for output. Translate the controls and event keys to suit
 your protocol. For WebRTC, resample at this boundary.
@@ -130,7 +143,8 @@ Yield ordered dictionaries with a `type` and the following fields.
 | transcript | reply_id, delta |
 | done | reply_id, reason (completed/interrupted/cancelled), optional text, cause, evidence and source.call_id |
 | result | reply_id, call_id for early result attribution |
-| utterance_start / utterance_end | utterance_id, started_seq (one-based second), ended_seq on end |
+| unit | client_samples (optional capture span) |
+| utterance_start / utterance_end | utterance_id, started_seq, ended_seq on end, optional client_samples |
 | call | call_id, query |
 | held / dropped | held_id, reason on drop (granted or replaced) |
 | cleared | optional reason, flush the speaker queue |

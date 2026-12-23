@@ -6,37 +6,21 @@ from contextlib import nullcontext
 from pathlib import Path
 
 from . import Assist, ExternalTranscripts, OpenAICompatibleDecider, Profile, Transcript, WhisperTranscriber, reference_agent
+from .observations import TranscriptMatcher
 from .demo import read_wav, stream_wav
 
 
 def timed_transcripts(path, source):
     """Match transcript midpoints in WAV seconds to the server's sample clock."""
-    rows = []
-    for line in path.read_text().splitlines():
-        if line.strip():
-            row = json.loads(line)
-            midpoint = (row["start"] + row["end"]) / 2
-            rows.append((midpoint * 24000, row["text"]))
-    rows.sort()
-    start = 0
-    consumed = 0
+    rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+    matcher = TranscriptMatcher(replay=True)
+    submit = getattr(source, "submit", source)
 
     def observe(event):
-        nonlocal start, consumed
-        span = event.get("client_samples")
-        if event["type"] == "sage.unit" and span:
-            consumed = span[1]
-        if event["type"] != "sage.utterance":
-            return
-        boundary = span[0] if span else consumed
-        if "ended_seq" not in event:
-            start = boundary
-            if span:
-                consumed = span[1]
-        else:
-            text = " ".join(text for sample, text in rows if start <= sample < boundary)
-            if text:
-                source.submit(Transcript(event["utterance_id"], text))
+        matched = matcher.observe(event, rows)
+        text = " ".join(line["text"] for line in matched)
+        if text:
+            submit(Transcript(event["utterance_id"], text))
 
     return observe
 
@@ -55,8 +39,9 @@ async def replay(args, trace):
     if args.whisper and not args.whisper.is_dir():
         raise ValueError("--whisper needs a local model directory")
     stt = WhisperTranscriber(str(args.whisper), device=args.whisper_device, compute_type="int8" if args.whisper_device == "cpu" else "default") if args.whisper else ExternalTranscripts()
-    feed = timed_transcripts(args.transcripts, stt) if args.transcripts else None
     llm = OpenAICompatibleDecider(args.llm_url, args.model, api_key_env=args.llm_key_env) if args.llm_url else None
+
+    feed = timed_transcripts(args.transcripts, lambda t: assist.observe_transcript(t)) if args.transcripts else None
 
     def observe(event):
         if feed:

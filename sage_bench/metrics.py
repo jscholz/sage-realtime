@@ -18,7 +18,7 @@ def summarize(events, lines, played):
                 r.setdefault("first", t)
                 r["generated"] += e["samples"]
             elif kind == "result":
-                r["call_id"] = e["call_id"]
+                r.setdefault("call_ids", set()).add(e["call_id"])
             elif kind == "transcript":
                 r["transcript"] += e["delta"]
             else:
@@ -68,9 +68,12 @@ def summarize(events, lines, played):
         if "evidence" in done:
             evidence.append(dict(reply_id=rid, evidence=done["evidence"]))
         if "first" in r:
-            cid = (done.get("source") or {}).get("call_id", r.get("call_id"))
-            if cid in answers and "played_at" in r:
-                handover.setdefault(cid, r["played_at"] - answers[cid])
+            ids = set(r.get("call_ids", ()))
+            if cid := (done.get("source") or {}).get("call_id"):
+                ids.add(cid)
+            if "played_at" in r:
+                for cid in ids & answers.keys():
+                    handover.setdefault(cid, r["played_at"] - answers[cid])
             first.append(r["first"])
     latency = []
     for i, line in enumerate(lines):
