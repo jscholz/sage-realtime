@@ -1117,6 +1117,8 @@ class Assist:
 
         merged = isinstance(result, AuditResult)
         if merged:
+            if result.decision.decision not in ("leave", "say", "tool", "quiet", "resume"):
+                return
             decision = await self._audit_decision(turn, result)
             if decision is None:  # Stale or shadow.
                 return
@@ -1124,6 +1126,8 @@ class Assist:
             rid, revision = result.rid, result.revision
             promised = None
         else:
+            if result.decision.decision not in ("leave", "answer", "delegate", "quiet", "resume"):
+                return
             if not self._consult_current(turn, result):
                 return
             decision, reason, promised = result.decision, result.reason, result.promised

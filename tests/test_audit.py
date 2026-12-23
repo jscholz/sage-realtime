@@ -6,6 +6,8 @@ from unittest.mock import AsyncMock, patch
 from test_assist import Link, LLM, QUESTION, settle
 from test_assist_v2 import ASK, CLAIM, reply
 from sage_assist import Assist, Completion, Transcript
+from sage_assist.assist import AuditResult, Consultation
+from sage_assist.supervisor import Decision
 from sage_assist.audit import PROMPT, TOOL, configure, evaluate, parse
 
 
@@ -347,6 +349,37 @@ async def failures():
             raise AssertionError("HTTP error swallowed")
 
 
+async def executor_kinds():
+    handover = [dict(type="sage.handover", utterance_id="u", query="Paris", unless_replied=True)]
+    inject = [dict(type="sage.inject", utterance_id="u", query=QUESTION, content="Paris")]
+    quiet = [dict(type="sage.quiet", on=True)]
+    resume = [dict(type="sage.quiet", on=False)]
+    for kind, separate, merged in (
+        ("leave", [], []),
+        ("answer", [], []),
+        ("delegate", handover, []),
+        ("say", [], inject),
+        ("tool", [], handover),
+        ("quiet", quiet, quiet),
+        ("resume", resume, resume),
+        ("unknown", [], []),
+    ):
+        for mode, expected in (("separate", separate), ("merged", merged)):
+            a, _ = await session(mode=mode)
+            turn = a.turns["u"]
+            turn.text = QUESTION
+            a.quiet = kind == "resume" or (mode == "merged" and kind in ("answer", "unknown"))
+            decision = Decision(kind, "Paris")
+            if mode == "merged":
+                result = AuditResult(decision, dict(latest=QUESTION, profile=dict(abilities="")),
+                                     turn.revision, None, 0, None)
+            else:
+                result = Consultation(decision, "consult", QUESTION, None, None)
+            await a._execute(turn, result)
+            commands = [{k: v for k, v in cmd.items() if k != "event_id"} for cmd in a.link.sent]
+            assert commands == expected, (mode, kind, commands)
+
+
 async def mode_matrix():
     for mode in ("separate", "merged", "shadow", "unavailable"):
         for change in ("revision", "mute", "reply", "grant"):
@@ -444,7 +477,7 @@ def test_audit():
             continue
         raise AssertionError(bad)
     assert all(rule in PROMPT for rule in ("right answer", "can't confirm", "mishear names", "self-knowledge"))
-    for test in (mode_matrix, delayed_check, actions, guards, races, shadow, adapter, grants, late_tools, comparisons, failures):
+    for test in (executor_kinds, mode_matrix, delayed_check, actions, guards, races, shadow, adapter, grants, late_tools, comparisons, failures):
         asyncio.run(test())
 
 
