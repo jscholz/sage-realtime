@@ -24,7 +24,7 @@ import numpy as np
 import soundfile as sf
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from sage_realtime.client import DuplexClient  # noqa: E402
+from sage_realtime.client import SageClient  # noqa: E402
 
 RECORD = False
 PROMISE = re.compile(r"\b(i'?ll|let me|i will)\b.{0,20}\b(ask|check|look)", re.I)
@@ -38,7 +38,7 @@ async def run_case(url: str, case: dict, base: Path) -> dict:
     total = total[: len(total) // 16000 * 16000]
     spoken_end = lead + len(audio) / 16000
     said, requests, first_reply = [], [], None
-    async with DuplexClient(url, record=RECORD) as call:
+    async with SageClient(url, record=RECORD) as call:
         start = time.monotonic()
         for k in range(len(total) // 16000):
             await asyncio.sleep(max(0.0, start + k + 1 - time.monotonic()))

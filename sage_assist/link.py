@@ -44,13 +44,15 @@ class RealtimeLink:
         self.reader = None
 
     @classmethod
-    async def connect(cls, url: str, *, consume_events=True, **settings):
+    async def connect(cls, url: str, *, token=None, consume_events=True, **settings):
         import websockets
 
         parts = urlsplit(url)
         if parts.path in ("", "/"):
             url = parts._replace(path="/v1/realtime").geturl()
-        link = cls(await websockets.connect(url, max_size=2**23), consume_events=consume_events)
+        headers = {"Authorization": f"Bearer {token}"} if token else None
+        socket = await websockets.connect(url, additional_headers=headers, max_size=2**23)
+        link = cls(socket, consume_events=consume_events)
         try:
             async with asyncio.timeout(30):
                 created = await link._receive()

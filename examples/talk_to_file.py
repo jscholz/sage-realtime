@@ -13,7 +13,7 @@ import numpy as np
 import soundfile as sf
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from sage_realtime.client import DuplexClient  # noqa: E402
+from sage_realtime.client import SageClient  # noqa: E402
 
 
 async def main():
@@ -31,7 +31,7 @@ async def main():
     seconds = -(-len(audio) // 16000) + args.tail_seconds
     audio = np.pad(audio, (0, seconds * 16000 - len(audio)))
     reply, words = [], []
-    async with DuplexClient(args.url, voice=args.voice) as call:
+    async with SageClient(args.url, voice=args.voice) as call:
         start = time.monotonic()
         for i in range(seconds):
             await asyncio.sleep(max(0.0, start + i + 1 - time.monotonic()))

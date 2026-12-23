@@ -10,6 +10,7 @@ import numpy as np
 
 from .. import echo
 from .app import SessionDriver, command
+from .auth import accept_socket, access_token
 
 IN_RATE = 24000          # Realtime audio, both directions
 MODEL_RATE = 16000
@@ -423,12 +424,11 @@ class RealtimeConversation(RealtimeEvents):
 
 async def serve_realtime(service, sock, client: str, allowed) -> None:
     """Handle one /v1/realtime connection (accept, configure, run)."""
-    token = sock.query_params.get("token") or (sock.headers.get("authorization") or "").removeprefix("Bearer ").strip() or None
-    if not allowed(token):
+    if not allowed(access_token(sock)):
         return await _deny(sock, 401)
     if not service.admission()[0]:
         return await _deny(sock, 503)
-    await sock.accept()
+    await accept_socket(sock)
     slot = "starting-rt-" + str(time.monotonic_ns())[-6:]
     service.active.add(slot)
     try:

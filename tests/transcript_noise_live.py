@@ -18,7 +18,7 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from sage_realtime.client import DuplexClient  # noqa: E402
+from sage_realtime.client import SageClient  # noqa: E402
 
 
 def load(path: Path) -> np.ndarray:
@@ -44,7 +44,7 @@ async def main():
     audio = np.concatenate(program)
     audio = np.concatenate([audio, np.zeros(-len(audio) % 16000 + 16000 * 4, np.float32)])
     heard = []
-    async with DuplexClient(url, record="--record" in sys.argv, options=dict(speak="never", names=names, supervisor=False)) as call:
+    async with SageClient(url, record="--record" in sys.argv, options=dict(speak="never", names=names, supervisor=False)) as call:
         start = time.monotonic()
         for k in range(len(audio) // 16000):
             await asyncio.sleep(max(0.0, start + k / 2 - time.monotonic()))     # twice real time

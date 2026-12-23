@@ -28,7 +28,7 @@ class ConfigTests(unittest.TestCase):
                 self.assertIn(f"{key} -> {replacement}", str(error.exception))
 
     def test_whisper_configs(self):
-        for name in ("service.docker.json", "demo/service.demo.json"):
+        for name in ("service.docker.json", "demo/service.demo.json", "demo/service.qwen.json"):
             config = json.loads((Path(__file__).resolve().parents[1] / name).read_text())
             self.assertEqual(config["assist"]["whisper"], dict(
                 model="/weights/ears/whisper-large-v3-turbo-ct2", device="cpu", compute_type="int8"))

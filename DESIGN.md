@@ -1,4 +1,4 @@
-# Duplex voice service — design (as built, 20 Dec 2026)
+# Sage Realtime — design (as built, 20 Dec 2026)
 
 A full-duplex voice (and camera) conversation service around the open
 Sage-Interaction model (a MiniCPM-o 4.5 fine-tune, Apache-2.0). It listens and

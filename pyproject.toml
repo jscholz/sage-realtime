@@ -21,8 +21,9 @@ dependencies = [
 
 [project.optional-dependencies]
 aec = ["livekit==1.4.0"]
-bench = ["scipy>=1.14"]
-assist-whisper = ["faster-whisper==1.2.1"]
+assist = ["sage-assist==0.1.0"]
+bench = ["sage-assist==0.1.0", "scipy>=1.14"]
+assist-whisper = ["sage-assist[whisper]==0.1.0"]
 # tools/setup_weights.py
 setup = ["huggingface_hub>=0.34"]
 
@@ -31,9 +32,10 @@ requires = ["hatchling>=1.25"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["sage_realtime", "sage_assist", "sage_bench"]
+packages = ["sage_realtime", "sage_bench"]
 
 [tool.uv.sources]
+sage-assist = { path = "sage_assist" }
 torch = { index = "pytorch-cu128" }
 
 [[tool.uv.index]]

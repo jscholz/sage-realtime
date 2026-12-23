@@ -714,6 +714,31 @@ wheels = [
 ]
 
 [[package]]
+name = "sage-assist"
+version = "0.1.0"
+source = { directory = "sage_assist" }
+dependencies = [
+    { name = "httpx" },
+    { name = "numpy" },
+    { name = "websockets" },
+]
+
+[package.optional-dependencies]
+whisper = [
+    { name = "faster-whisper" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "faster-whisper", marker = "extra == 'whisper'", specifier = "==1.2.1" },
+    { name = "httpx", specifier = ">=0.28" },
+    { name = "numpy", specifier = ">=1.24" },
+    { name = "soundfile", marker = "extra == 'demo'", specifier = ">=0.13" },
+    { name = "websockets", specifier = ">=15" },
+]
+provides-extras = ["demo", "whisper"]
+
+[[package]]
 name = "sage-realtime"
 version = "0.1.0"
 source = { editable = "." }
@@ -735,10 +760,14 @@ dependencies = [
 aec = [
     { name = "livekit" },
 ]
+assist = [
+    { name = "sage-assist" },
+]
 assist-whisper = [
-    { name = "faster-whisper" },
+    { name = "sage-assist", extra = ["whisper"] },
 ]
 bench = [
+    { name = "sage-assist" },
     { name = "scipy" },
 ]
 setup = [
@@ -748,7 +777,6 @@ setup = [
 [package.metadata]
 requires-dist = [
     { name = "fastapi", specifier = ">=0.115" },
-    { name = "faster-whisper", marker = "extra == 'assist-whisper'", specifier = "==1.2.1" },
     { name = "httpx", specifier = ">=0.28" },
     { name = "huggingface-hub", marker = "extra == 'setup'", specifier = ">=0.34" },
     { name = "livekit", marker = "extra == 'aec'", specifier = "==1.4.0" },
@@ -756,6 +784,9 @@ requires-dist = [
     { name = "onnxruntime", specifier = ">=1.22" },
     { name = "pillow", specifier = ">=11" },
     { name = "safetensors", specifier = ">=0.6" },
+    { name = "sage-assist", marker = "extra == 'assist'", directory = "sage_assist" },
+    { name = "sage-assist", marker = "extra == 'bench'", directory = "sage_assist" },
+    { name = "sage-assist", extras = ["whisper"], marker = "extra == 'assist-whisper'", directory = "sage_assist" },
     { name = "scipy", marker = "extra == 'bench'", specifier = ">=1.14" },
     { name = "soundfile", specifier = ">=0.13" },
     { name = "tokenizers", specifier = ">=0.21,<0.22" },
@@ -763,7 +794,7 @@ requires-dist = [
     { name = "uvicorn", specifier = ">=0.34" },
     { name = "websockets", specifier = ">=15" },
 ]
-provides-extras = ["aec", "bench", "assist-whisper", "setup"]
+provides-extras = ["aec", "assist", "bench", "assist-whisper", "setup"]
 
 [[package]]
 name = "scipy"

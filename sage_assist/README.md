@@ -7,9 +7,8 @@ and answer the voice model's own requests. It uses only the public wire events.
 
 You can install just the Python 3.11+ client from a checkout with
 `pip install /path/to/repo/sage_assist`. This pulls in NumPy, HTTPX and
-websockets. Torch and the Sage server are unnecessary. Use a separate
-environment for the server because the root distribution also ships this
-module. For the WAV demo, run `pip install './sage_assist[demo,whisper]'`
+websockets. Torch and the Sage server are unnecessary. The server extras depend on this
+same client distribution. For the WAV demo, run `pip install './sage_assist[demo,whisper]'`
 from the repo root. The extras add soundfile and faster-whisper respectively.
 
 Try a recording against a running server and a chat completions endpoint.
@@ -142,28 +141,33 @@ later profile and settings echoes. Assignment only changes this client.
 `Assist.connect(attention_s=...)` also sends the value to the server. To follow
 server updates, use the profile or `settings={"attention_s": ...}` and omit
 the constructor override.
-**Judged address.** With a supervisor configured, its judgment decides follow-ups inside the window: a statement
-said to the assistant counts when the supervisor decides `answer` or `delegate` (the question-or-request rule below
-applies only without a decider). `judged_address=True` (Assist kwarg; server `assist.judged_address`) goes further:
-outside any window and without the name, the supervisor's `answer`/`delegate` grants the turn (reason `judged`), so a
-person alone with the assistant need not say its name; in a meeting the supervisor must tell talk to the assistant
-from people talking to each other. The wake name stays a sure trigger. When the supervisor wants a reply but the
-voice offered none (no held reply), Assist waits `plain_grant_delay` (1 s) for one and otherwise sends a plain grant
-so the voice answers at its next free second. One grant per utterance.
 
-With a supervisor judgment, an addressed statement can qualify as a follow-up.
-Without a judgment, `sage_assist.wake.follow_up` looks for a question or request
-using punctuation, opening words and "please". A statement such as "The cardboard
-rocket is ready" fails this fallback check.
 A follow-up must start within the window measured from the end of the last
-reply, or the granted utterance if there was no reply. A follow-up can overlap
-an interrupted reply by up to two seconds. The supervisor receives
-`attention: true` and can choose `answer` for a direct reply or `delegate` for a
-hand-over. A `leave` stays held and does not extend the window. If supervision
-is disabled or no decider is configured, any follow-up qualifies automatically. Each grant restarts the window.
+reply, or the granted utterance if there was no reply. It can overlap an
+interrupted reply by up to two seconds. Each grant restarts the window.
 Mute, quiet and standalone dismissals such as “never mind” close it.
+
+- With an active supervisor and decider, or in merged audit mode, the
+  judgment decides. The supervisor receives `attention: true`. An addressed
+  statement can qualify when the decision is `answer` or `delegate`.
+  A `leave` stays held and does not extend the window.
+- Without that judgment mode (supervision disabled or no decider),
+  `sage_assist.wake.follow_up()` accepts only questions and requests, using
+  punctuation, opening words and “please”. “The cardboard rocket is ready”
+  fails this check.
+
+The wake name always works. Outside the window, opt in to
+`judged_address=True` (server `assist.judged_address`) to let an `answer` or
+`delegate` judgment grant an unnamed turn with reason `judged`. Inside the
+window, follow-up grants report `decision="grant", reason="attention"`.
+
+Assist grants each held reply ID once. An utterance can have several,
+including the voice reply and a later agent result. If nothing is held,
+Assist waits `plain_grant_delay` (one second by default) for a held reply.
+If none arrives and the utterance still qualifies and has had no grant,
+Assist sends one plain grant so the voice can answer at its next free second.
 Switching to `always` releases the current utterance’s waiting hand-over
-and discards any older ones. The log and `on_decision` report `decision="grant", reason="attention"`.
+and discards any older ones.
 
 The profile supplies background to the supervisor,
 answer checker and reference agent. A custom agent sees `request.profile`.

@@ -1,10 +1,10 @@
-"""A small Python client for the duplex voice service.
+"""A small Python client for Sage Realtime.
 
     import asyncio, numpy as np
-    from sage_realtime.client import DuplexClient
+    from sage_realtime.client import SageClient
 
     async def main():
-        async with DuplexClient("ws://127.0.0.1:18080/ws", voice="default") as call:
+        async with SageClient("ws://127.0.0.1:18080/ws", voice="default") as call:
             for second in my_microphone_seconds():          # float32, 16 kHz, 16000 samples each
                 await call.send_audio(second)               # paced by you: one per second, as it is spoken
                 for event in call.poll():                   # what came back meanwhile
@@ -32,11 +32,12 @@ import numpy as np
 IN_RATE, OUT_RATE = 16000, 24000
 
 
-class DuplexClient:
+class SageClient:
     def __init__(self, url: str, *, camera: bool = False, voice: str | None = None, record: bool = False,
                  token: str | None = None, options: dict | None = None):
         """options: further hello fields (tail, assist, echo, barge, supervisor)."""
-        self.url = url + (("&" if "?" in url else "?") + "token=" + token if token else "")
+        self.url = url
+        self._headers = {"Authorization": f"Bearer {token}"} if token else None
         self.hello = dict(type="hello", camera=camera, record=record, **({"voice": voice} if voice else {}), **(options or {}))
         self.events: asyncio.Queue = asyncio.Queue()
         self.ready: dict | None = None
@@ -46,10 +47,10 @@ class DuplexClient:
         self._ws = None
         self._reader = None
 
-    async def __aenter__(self) -> "DuplexClient":
+    async def __aenter__(self) -> "SageClient":
         import websockets
 
-        self._ws = await websockets.connect(self.url, max_size=2**23)
+        self._ws = await websockets.connect(self.url, additional_headers=self._headers, max_size=2**23)
         await self._ws.send(json.dumps(self.hello))
         first = json.loads(await self._ws.recv())
         if first.get("type") != "ready":
@@ -108,3 +109,6 @@ class DuplexClient:
 
     async def next(self, timeout: float | None = None) -> dict:
         return await asyncio.wait_for(self.events.get(), timeout)
+
+
+DuplexClient = SageClient  # Backward-compatible import.

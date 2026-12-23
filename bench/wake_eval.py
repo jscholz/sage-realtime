@@ -25,7 +25,7 @@ import numpy as np
 import soundfile as sf
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from sage_realtime.client import DuplexClient  # noqa: E402
+from sage_realtime.client import SageClient  # noqa: E402
 from sage_assist.wake import addressed  # noqa: E402
 
 
@@ -40,7 +40,7 @@ async def transcribe_scene(url: str, path: Path, names, speed: float) -> list[di
         a = np.interp(np.arange(0, len(a), r / 16000), np.arange(len(a)), a).astype(np.float32)
     a = np.concatenate([a, np.zeros(16000 * 4 - len(a) % 16000, np.float32)])
     heard = []
-    async with DuplexClient(url, options=dict(speak="never", names=list(names), supervisor=False)) as call:
+    async with SageClient(url, options=dict(speak="never", names=list(names), supervisor=False)) as call:
         start = time.monotonic()
         for k in range(len(a) // 16000):
             await asyncio.sleep(max(0.0, start + k / speed - time.monotonic()))

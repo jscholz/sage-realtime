@@ -17,7 +17,7 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from sage_realtime.client import DuplexClient  # noqa: E402
+from sage_realtime.client import SageClient  # noqa: E402
 
 QUESTIONS = [a for a in sys.argv[2:] if a != "--fast"] or ["What is the capital of France?", "How many legs does a spider have?", "What year did the Berlin Wall fall?",
                              "What is the boiling point of water in Fahrenheit?"]
@@ -28,7 +28,7 @@ FAST = "--fast" in sys.argv                      # fast (no-thinking) answer che
 
 async def ask(url: str, question: str) -> dict:
     said, cards = [], []
-    async with DuplexClient(url, record=True, options=dict(check_thinking=not FAST)) as call:
+    async with SageClient(url, record=True, options=dict(check_thinking=not FAST)) as call:
         silence = np.zeros(16000, np.float32)
         for _ in range(2):
             await call.send_audio(silence)

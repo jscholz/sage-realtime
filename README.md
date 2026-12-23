@@ -178,26 +178,41 @@ hear stalls.
 | 8-bit | off | 4 / 5 | 1.15 s / collapses (6 s) |
 | 8-bit | on | 5 / 6 | 0.88 s / 1.17 s |
 
-## The demo (service + a local second model)
+## The demo
 
-`demo/` runs the service and, optionally, Qwen through llama.cpp's server on a
-second GPU:
+The base Compose file runs Sage on GPU 0 with CPU Whisper. It uses the
+host's Ollama by default. Any [OpenAI-compatible LLM](#choose-an-llm) works.
 
 ```bash
-cd demo && cp demo.env.example .env      # set paths and GPUs
+cd demo
+cp demo.env.example .env
 mkdir -p logs
-docker compose up -d --build
 ```
 
-Set `SAGE_WEIGHTS` to the folder prepared with `--ears` above. The demo
-hosts `sage_assist` in the Sage process. Whisper uses `"device": "cpu"` and `"compute_type": "int8"` in
-`demo/service.demo.json` to leave GPU memory for conversations. Use
-`"device": "cuda"` for faster transcription if the Sage GPU has room. The container
-only sees `SAGE_GPU`, so Whisper cannot use the separate `QWEN_GPU`.
+Set `SAGE_USER` in `.env` to the output of `echo "$(id -u):$(id -g)"` and
+`SAGE_WEIGHTS` to the directory prepared with `--ears` above. Choose an endpoint
+before running `docker compose up -d --build`.
 
-The Qwen weights are not fetched for you; the demo expects
-`unsloth/Qwen4-35B-A3B-GGUF` (`UD-IQ4_XS`, plus `mmproj-F16.gguf` so it can see
-camera frames) in `QWEN_MODELS`. Any other llama.cpp model works.
+- **Host Ollama** uses `http://host.docker.internal:11434/v1`. On Linux,
+  Compose maps that name to Docker's `host-gateway`. A service listening only
+  on host loopback is unreachable from the container. Bind Ollama to the
+  Docker bridge address with `OLLAMA_HOST=<bridge-IP>:11434` and restrict
+  access to trusted clients. Pull `llama3.2:3b` or set the installed model name.
+- **Other endpoints** work with a copy of `service.demo.json` named
+  `service.local.json`. Set `SAGE_CONFIG=./service.local.json` in `.env` and
+  replace `assist.llm` in the copy. Compose passes through `OPENAI_API_KEY`
+  and `OPENROUTER_API_KEY`. Add any other `api_key_env` name under
+  `sage.environment` and supply its value through the environment.
+- **Optional local Qwen** uses llama.cpp. Leave `SAGE_CONFIG` unset to use
+  `service.qwen.json`. Set `QWEN_MODELS` to a folder containing the
+  `unsloth/Qwen4-35B-A3B-GGUF` UD-IQ4_XS shards and `mmproj-F16.gguf`.
+  Both services default to GPU 0. If memory is tight, set `QWEN_GPU` to a
+  second card or offload layers to CPU with `QWEN_EXTRA`. Start both with
+  `docker compose -f compose.yaml -f compose.qwen.yaml up -d --build`.
+
+Open `http://127.0.0.1:18080/` once Sage is ready. When running the image
+directly, `SAGE_CONFIG` selects the config path inside the container.
+The entrypoint still accepts `DUPLEX_VOICE_CONFIG` as a fallback.
 
 ## Using it from code
 
@@ -209,6 +224,33 @@ camera frames) in `QWEN_MODELS`. Any other llama.cpp model works.
 - Health and load: `/api/health`
 
 As a dependency: `uv add "sage-realtime @ git+https://github.com/jscholz/sage-realtime@<commit>"`.
+
+### Installation modes
+
+The root `sage-realtime` wheel contains the runtime, server and benchmark code.
+Only the standalone `sage-assist` wheel provides the `sage_assist` import.
+In a checkout, `uv sync --extra assist` resolves it from the local subdirectory.
+Use `--extra assist-whisper` for transcription or `--extra bench` for Assist
+and SciPy. With pip, install both projects together for these extras, for
+example `pip install ./sage_assist '.[assist-whisper]'`.
+
+Client-only installations can use `pip install ./sage_assist` or keep a Git
+pin ending in `@<commit>#subdirectory=sage_assist`. These need no server or Torch.
+
+### Access codes
+
+Set `token` in the service config to protect both WebSockets and
+`POST /api/precision`. Use HTTPS and WSS. Pass `token=` to `SageClient`
+(formerly `DuplexClient`), `Assist.connect` or `RealtimeLink.connect`.
+These clients send `Authorization: Bearer <code>`.
+
+For the demo, open `/#token=<percent-encoded-code>`. The fragment stays
+in the browser. The page clears it from the address bar, uses a Bearer
+header for precision changes and offers WebSocket protocols `sage.v1`
+and `sage.auth.<base64url-encoded UTF-8 code>`. The server selects only
+`sage.v1`. Treat the protocol header as sensitive. Legacy browsers can
+fall back to `?token=<percent-encoded-code>`. Sage redacts token values in
+its server logs, but proxies and browser history may retain query strings.
 
 ## Meeting controls (`/v1/realtime`)
 

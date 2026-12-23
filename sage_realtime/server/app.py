@@ -50,6 +50,7 @@ from fastapi.staticfiles import StaticFiles
 
 from .. import echo
 from .store import Store
+from .auth import RedactTokens, accept_socket, access_token
 
 HERE = Path(__file__).parent
 PKG = HERE.parent
@@ -1019,7 +1020,7 @@ def create_app(cfg: dict):
 
     @app.get("/")
     async def index():
-        return FileResponse(HERE / "web/index.html", headers={"Cache-Control": "no-store"})
+        return FileResponse(HERE / "web/index.html", headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
 
     @app.get("/api/health")
     async def health():
@@ -1033,7 +1034,7 @@ def create_app(cfg: dict):
         body = await request.json()
         if not service.cfg["precision_switch"]:
             return JSONResponse(dict(ok=False, error="Switching precision is not enabled on this service."), status_code=403)
-        if not allowed(body.get("token") or request.query_params.get("token")):
+        if not allowed(access_token(request, body.get("token"))):
             return JSONResponse(dict(ok=False, error="This service needs an access code."), status_code=401)
         bits = body.get("bits")
         if bits not in (8, 16):
@@ -1069,10 +1070,10 @@ def create_app(cfg: dict):
 
     @app.websocket("/ws")
     async def ws(sock: WebSocket):
-        await sock.accept()
+        await accept_socket(sock)
         client = sock.headers.get("x-forwarded-for") or (sock.client.host if sock.client else "") or "local"
         try:
-            if not allowed(sock.query_params.get("token")):
+            if not allowed(access_token(sock)):
                 await sock.send_text(json.dumps(dict(type="error", seq=1, message="This service needs an access code.")))
                 return await sock.close(code=1008)
             if service.runtime is None:
@@ -1109,6 +1110,10 @@ def create_app(cfg: dict):
 
 def main() -> None:
     import uvicorn
+    import logging
+
+    for name in ("uvicorn.access", "uvicorn.error"):
+        logging.getLogger(name).addFilter(RedactTokens())
 
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", required=True)

@@ -1,0 +1,25 @@
+# docker compose -f compose.yaml -f compose.qwen.yaml up -d --build
+services:
+  sage:
+    volumes:
+      - ${SAGE_CONFIG:-./service.qwen.json}:/app/service.docker.json:ro
+  qwen:
+    image: ${QWEN_IMAGE:-ghcr.io/ggml-org/llama.cpp:server-cuda}
+    devices: ["nvidia.com/gpu=${QWEN_GPU:-0}"]
+    volumes:
+      - ${QWEN_MODELS:?set QWEN_MODELS in .env}:/models:ro
+    command: >
+      -m /models/${QWEN_GGUF:-Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf}
+      --mmproj /models/${QWEN_MMPROJ:-mmproj-F16.gguf}
+      --host 0.0.0.0 --port 8000 --alias qwen
+      -ngl 999 -c 32768 -fa on --cache-type-k q8_0 --cache-type-v q8_0
+      --jinja --reasoning-format auto --parallel 2
+      --temp 0.7 --top-p 0.8 --top-k 20 --min-p 0 -n 2048
+      ${QWEN_EXTRA:-}
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 300s
+    restart: unless-stopped
+    logging: {driver: json-file, options: {max-size: 50m, max-file: "5"}}

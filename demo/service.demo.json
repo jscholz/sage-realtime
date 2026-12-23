@@ -10,23 +10,13 @@
  "precision_switch": true,
  "assist": {
   "llm": {
-   "base_url": "http://qwen:8000/v1",
-   "model": "qwen"
+   "base_url": "http://host.docker.internal:11434/v1",
+   "model": "llama3.2:3b"
   },
   "whisper": {
    "model": "/weights/ears/whisper-large-v3-turbo-ct2",
    "device": "cpu",
    "compute_type": "int8"
-  },
-  "supervisor": {
-   "chat_template_kwargs": {
-    "enable_thinking": false
-   }
-  },
-  "fast_check": {
-   "chat_template_kwargs": {
-    "enable_thinking": false
-   }
   }
  }
 }

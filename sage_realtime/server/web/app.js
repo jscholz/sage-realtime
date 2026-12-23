@@ -2,8 +2,20 @@
 // transcript of both sides plus whatever the model asked the backend.
 'use strict';
 const $ = id => document.getElementById(id);
-const token = new URLSearchParams(location.search).get('token');
-const withToken = path => token ? `${path}?token=${encodeURIComponent(token)}` : path;
+const token = new URLSearchParams(location.hash.slice(1)).get('token')
+  || new URLSearchParams(location.search).get('token');
+if (token) {
+  const url = new URL(location.href);
+  url.searchParams.delete('token');
+  url.hash = '';
+  history.replaceState(null, '', url);
+}
+function openSocket(url) {
+  if (!token) return new WebSocket(url);
+  const encoded = btoa(String.fromCharCode(...new TextEncoder().encode(token)))
+    .replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
+  return new WebSocket(url, ['sage.v1', 'sage.auth.' + encoded]);
+}
 
 let ws = null, ctx = null, mic = null, cam = null, node = null, health = null;
 let epoch = 0, nextPlay = 0, lastPiece = 0, players = [], seq = 0, sent = 0, done = 0;
@@ -25,8 +37,19 @@ const unb64 = text => Uint8Array.from(atob(text), c => c.charCodeAt(0));
 
 // ---- settings (remembered in this browser) --------------------------------------
 const SETTINGS = ['tail', 'frameEvery', 'micSelect', 'camSelect', 'voice'], CHECKS = ['raw', 'aec', 'ns', 'agc', 'camera', 'nudge', 'echo', 'barge', 'supervisor', 'checkThink', 'record'];
-const stored = () => { try { return JSON.parse(localStorage.getItem('duplex-settings') || '{}'); } catch (e) { return {}; } };
-function saveSettings() { const s = {}; for (const id of SETTINGS) s[id] = $(id).value; for (const id of CHECKS) s[id] = $(id).checked; try { localStorage.setItem('duplex-settings', JSON.stringify(s)); } catch (e) {} }
+function stored() {
+  try {
+    const current = localStorage.getItem('sage-settings');
+    if (current !== null) return JSON.parse(current);
+    const legacy = localStorage.getItem('duplex-settings');
+    if (legacy === null) return {};
+    const settings = JSON.parse(legacy);
+    localStorage.setItem('sage-settings', legacy);
+    localStorage.removeItem('duplex-settings');
+    return settings;
+  } catch { return {}; }
+}
+function saveSettings() { const s = {}; for (const id of SETTINGS) s[id] = $(id).value; for (const id of CHECKS) s[id] = $(id).checked; try { localStorage.setItem('sage-settings', JSON.stringify(s)); } catch (e) {} }
 function loadSettings() {
   const s = stored();
   for (const id of SETTINGS) if (s[id] !== undefined && [...$(id).options].some(o => o.value === s[id])) $(id).value = s[id];
@@ -84,8 +107,7 @@ $('precision').addEventListener('change', async () => {
   precisionBusy = true; sel.disabled = true;
   note.textContent = `Reloading the model at ${bits} bits…`;
   try {
-    const token = new URLSearchParams(location.search).get('token');
-    const r = await (await fetch('api/precision', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ bits, token }) })).json();
+    const r = await (await fetch('api/precision', { method: 'POST', headers: { 'Content-Type': 'application/json', ...(token && { Authorization: 'Bearer ' + token }) }, body: JSON.stringify({ bits }) })).json();
     note.textContent = r.ok ? (r.changed ? `Now running at ${bits} bits.` : `Already at ${bits} bits.`) : (r.error || 'Could not switch.');
   } catch (e) { note.textContent = 'Could not switch: the service did not answer.'; }
   precisionBusy = false; poll();
@@ -283,7 +305,7 @@ async function start() {
     };
     const silent = ctx.createGain(); silent.gain.value = 0;
     ctx.createMediaStreamSource(mic).connect(node).connect(silent).connect(ctx.destination);
-    ws = new WebSocket(withToken(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}${location.pathname.replace(/[^/]*$/, '')}ws`));
+    ws = openSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}${location.pathname.replace(/[^/]*$/, '')}ws`);
     ws.onopen = () => ws.send(JSON.stringify({ type: 'hello', sage: { input: { echo: $('raw').checked ? 'raw' : 'cancelled' } }, speak: health?.wake_names ? 'when_addressed' : undefined, camera: !!cam, tail: $('tail').value || undefined, assist: $('nudge').checked ? undefined : 0, echo: $('echo').checked, barge: $('barge').checked, supervisor: $('supervisor').checked, check_thinking: $('checkThink').checked, record: $('record').checked, voice: $('voice').value || undefined,
       page: { agent: navigator.userAgent, rate: ctx.sampleRate, mic: (mic.getAudioTracks()[0] || {}).label, cam: cam ? (cam.getVideoTracks()[0] || {}).label : null,
               processing: { echoCancellation: !$('raw').checked && $('aec').checked, noiseSuppression: $('ns').checked, autoGainControl: $('agc').checked }, frame_every: Number($('frameEvery').value || 1) } }));

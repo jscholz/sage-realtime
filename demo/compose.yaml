@@ -1,18 +1,14 @@
-# The demo: the Sage Realtime service + an optional local "second model"
-# (Qwen via llama.cpp's server) for the questions it hands over.
-#
-#   cp demo.env.example .env    # edit paths, GPUs
-#   docker compose up -d --build                    # both
-#   docker compose up -d --build sage             # without the local second model
-#                                                   # (point service.demo.json assist.llm elsewhere)
-# Page: http://127.0.0.1:${SAGE_PORT:-18080}/   Share it on your Tailscale network with: tailscale serve --bg 18080
+# Copy demo.env.example to .env and set the weights path and user.
 services:
   sage:
     build: ..
     image: sage-realtime:latest
     devices: ["nvidia.com/gpu=${SAGE_GPU:-0}"]
     user: ${SAGE_USER:?set SAGE_USER=$(id -u):$(id -g) in .env}
+    extra_hosts: ["host.docker.internal:host-gateway"]
     environment:
+      - OPENAI_API_KEY
+      - OPENROUTER_API_KEY
       - SAGE_BITS=${SAGE_BITS:-}         # 8: language model in 8 bits (more conversations per GPU; fits 24 GB)
       - SAGE_MAX_CONVERSATIONS=${SAGE_MAX_CONVERSATIONS:-}   # ceiling on conversations at once (the server's memory/load checks may admit fewer)
     volumes:
@@ -23,26 +19,5 @@ services:
     read_only: true
     tmpfs: ["/tmp:exec,size=4g"]   # exec: Triton loads the kernels it compiles from here (8-bit)
     shm_size: 2g
-    restart: unless-stopped
-    logging: {driver: json-file, options: {max-size: 50m, max-file: "5"}}
-
-  qwen:
-    image: ${QWEN_IMAGE:-ghcr.io/ggml-org/llama.cpp:server-cuda}
-    devices: ["nvidia.com/gpu=${QWEN_GPU:-1}"]
-    volumes:
-      - ${QWEN_MODELS:?set QWEN_MODELS in .env}:/models:ro
-    command: >
-      -m /models/${QWEN_GGUF:-Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf}
-      --mmproj /models/${QWEN_MMPROJ:-mmproj-F16.gguf}
-      --host 0.0.0.0 --port 8000 --alias qwen
-      -ngl 999 -c 32768 -fa on --cache-type-k q8_0 --cache-type-v q8_0
-      --jinja --reasoning-format auto --parallel 2
-      --temp 0.7 --top-p 0.8 --top-k 20 --min-p 0 -n 2048
-      ${QWEN_EXTRA:-}
-    healthcheck:
-      test: ["CMD", "curl", "-sf", "http://localhost:8000/health"]
-      interval: 30s
-      timeout: 5s
-      start_period: 300s
     restart: unless-stopped
     logging: {driver: json-file, options: {max-size: 50m, max-file: "5"}}

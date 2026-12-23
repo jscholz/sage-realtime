@@ -22,7 +22,7 @@ import numpy as np
 import soundfile as sf
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from sage_realtime.client import DuplexClient  # noqa: E402
+from sage_realtime.client import SageClient  # noqa: E402
 
 
 def program(wavs: list[str], gap: float, seconds: int) -> np.ndarray:
@@ -57,7 +57,7 @@ async def caller(i: int, url: str, audio: np.ndarray, frame: bytes | None, delay
             if e["action"] == "speak":
                 stats.setdefault("said", []).append(e["text"])
     try:
-        async with DuplexClient(url, camera=frame is not None) as call:
+        async with SageClient(url, camera=frame is not None) as call:
             start = time.monotonic()
             for k in range(len(audio) // 16000):
                 await asyncio.sleep(max(0.0, start + k + 1 - time.monotonic()))
