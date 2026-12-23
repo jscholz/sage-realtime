@@ -23,6 +23,15 @@ keys directly under `assist` produce a warning and are ignored.
   `auditor.options` and `llm.extra` pass provider fields through unchanged,
   including nested options such as `chat_template_kwargs`. Keep secrets in environment variables named by `api_key_env`.
 
+## Startup silence
+
+`prime_silence_units` is a nonnegative integer process setting. It defaults to
+2. Set it to 0 to disable priming. After initial settings and context, both
+routes run this many one-second units of digital silence to help the model
+answer speech that starts immediately. The model listens without replying.
+These steps run as fast as inference allows while incoming audio or text
+queues. They bypass capture processing and leave the client sample clock at 0.
+
 ## Echo guard and capture mode
 
 The connection's **echo guard** suppresses quiet gated speech during playback

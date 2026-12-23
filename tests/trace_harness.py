@@ -47,6 +47,8 @@ class Scenario:
     names: tuple = ()
     assists: str = "server"
     answer_delay: float = 0
+    prime: bool = False
+    seed_profile: bool = False
     trailing: tuple = ()  # extra messages without a model step
 
 
@@ -75,6 +77,9 @@ class Session(engine.SessionOperations):
         self.inbox = engine.ResultInbox(policy="quiet")
         super().__init__(runtime, thinker, inbox=self.inbox, interruption=options.get("interruption"))
 
+    def count_tokens(self, text):
+        return len(text.split())
+
     def expect_reply(self):
         pass
 
@@ -86,7 +91,15 @@ class Session(engine.SessionOperations):
 
     def step_g(self, samples, *, results, hold, ask, **options):
         yield from ()
-        step = self.rt.steps.popleft()
+        if options.get("priming"):
+            assert not hold and not ask and not results and not options.get("text")
+            assert samples.shape == (16000,) and not samples.any()
+            step = Second("speak")  # even a high speak score must not create an offer
+        elif hold and options.get("text") and self.n == 0 and getattr(self.rt, "seed_profile", False):
+            assert "Guide" in options["text"]
+            step = Second()
+        else:
+            step = self.rt.steps.popleft()
         if frames := options.get("frames"):
             self.thinker.segment_images.append(frames)
         self.n += 1
@@ -102,7 +115,7 @@ class Session(engine.SessionOperations):
         if options.get("allow_result") and results:
             hold = False
         assert bool(results) == (action in ("result", "error_result", "listen_result")), f"unexpected result timing at second {self.n}"
-        if hold:
+        if hold or options.get("priming"):
             action, text, query, forced = "listen", "", None, "listen"
         elif ask:
             action, text, query, forced = "delegate", "", ask, "delegate"
@@ -120,7 +133,7 @@ class Session(engine.SessionOperations):
 
 
 class Service:
-    cfg = dict(token=None, tail="spread", vision=False, assist_bias=0, assist_units=0, assist_after=0,
+    cfg = dict(prime_silence_units=0, token=None, tail="spread", vision=False, assist_bias=0, assist_units=0, assist_after=0,
                assist_min_speech_ms=0, barge_in=True, record_default=False,
                max_session_seconds=600, idle_seconds=120, frame_memory=0,
                context_window=(0, 0), tail_interrupt_rms=0.01, result_playback_slack=0.5, max_pending_requests=4)
@@ -133,9 +146,12 @@ class Service:
     def __init__(self, case, *, reference=None, cfg=None):
         self.reference = reference
         self.cfg = cfg or self.cfg
+        if case.prime:
+            self.cfg = self.cfg.copy()
+            del self.cfg["prime_silence_units"]  # exercise the process default
         self.answer_delay = case.answer_delay
         self.active = set()
-        self.runtime = SimpleNamespace(steps=deque(case.steps), llm=None, details={}, vocoder=SimpleNamespace(voice="fake"))
+        self.runtime = SimpleNamespace(seed_profile=case.seed_profile, steps=deque(case.steps), llm=None, details={}, vocoder=SimpleNamespace(voice="fake"))
         self.store = Mock()
         self.answers = deque(case.answers)
 
@@ -212,6 +228,8 @@ class Socket:
 
     async def feed(self, case, rt):
         options = dict(speak=case.speak, names=case.names)
+        if case.seed_profile:
+            options["profile"] = dict(agent=dict(name="Guide"), tell_model="seed")
         send = self.inbox.put_nowait
         if case.assists == "client":
             options.update(assists="client", units=True)
@@ -243,6 +261,8 @@ class Socket:
                 continue
             if step.typed:
                 item = dict(type="message", role="user", content=[dict(type="input_text", text=step.typed)])
+                if seq == 1:
+                    del item["role"]  # explicit roles before capture are reconnect history
                 send(dict(type="conversation.item.create", item=item) if rt else dict(type="text", text=step.typed))
                 continue
             level = 0.1 if step.user_speaking else 0
@@ -259,7 +279,7 @@ class Socket:
         send(None if rt else dict(type="stop"))
 
 
-async def run(case, path, clock, session_factory=Session, cfg=None):
+async def run(case, path, clock, session_factory=Session, cfg=None, batched=False):
     from sage_realtime.server import hosted
 
     ids = count(1)
@@ -269,6 +289,15 @@ async def run(case, path, clock, session_factory=Session, cfg=None):
         reference = hosted.Reference(dict(llm=dict(model="fake"), whisper=dict(model="fake")),
                                      decider_factory=lambda **kw: models, transcriber_factory=lambda **kw: models)
     service = Service(case, reference=reference, cfg=cfg)
+    if batched:
+        from sage_realtime.thinker import drive
+
+        async def run_step(make_generator):
+            await asyncio.sleep(0)  # let the receiver queue input during startup
+            return drive(make_generator(), None)
+
+        service.batcher = Mock()
+        service.run_step = run_step
     models.answers = service.answers
     sock = Socket(service)
     server = app.create_app(service.cfg, service_factory=lambda cfg: service, session_factory=session_factory,
@@ -277,7 +306,8 @@ async def run(case, path, clock, session_factory=Session, cfg=None):
     async with asyncio.timeout(90):
         await asyncio.gather(handler(sock), sock.feed(case, path == "/v1/realtime"))
     trace = service.store.open.return_value
-    trace.close.assert_called_once_with(reason="left" if path == "/v1/realtime" else "stopped", units=len(case.steps), frames_seen=0)
+    total = len(case.steps) + (2 if case.prime else 0) + int(case.seed_profile)
+    trace.close.assert_called_once_with(reason="left" if path == "/v1/realtime" else "stopped", units=total, frames_seen=0)
     for call in trace.event.call_args_list:
         assert call.args[1].get("type") != "assist.error", call
     assert not (models.texts or models.decisions or service.answers or service.runtime.steps), "unused script"

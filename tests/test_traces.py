@@ -77,6 +77,8 @@ def client_cases():
     first = dict(grant, held_id="first")
     retry = hand("retry", unless_replied_after="item_2")
     return dict(
+        prime_audio=client(VOICE, LISTEN, prime=True, seed_profile=True, speak="never"),
+        prime_text=client(Second(typed=QUESTION, delay=0), say(ANSWER), prime=True),
         cleaned_audio=client(trailing=(
             update(input=dict(echo="raw", cleaned_audio=True)),
             dict(type="input_audio_buffer.append", audio=base64.b64encode(bytes(482)).decode()),
@@ -235,6 +237,22 @@ def compare(record=False):
                         events = replay(case, path)
                 else:
                     events = replay(case, path)
+            if case.prime:
+                with patch("sage_realtime.echo.available", return_value=True):
+                    assert replay(case, path, batched=True) == events
+                units = [e for e in events if e["type"] in ("unit", "sage.unit")]
+                assert [u["input_seq"] for u in units] == [1, 2, 3, 4]
+                assert [u["n"] for u in units[:2]] == ([2, 3] if case.seed_profile else [1, 2])
+                for u in units[:2]:
+                    assert u["source"] == "filler" and u["client_samples"] is None
+                    assert not u["voice_measured"] and not u["user_speaking"]
+                    assert u["action"] == "listen" and u["reply_id"] is None
+                assert not any(e["type"] in ("held", "sage.reply_held") for e in events)
+                assert next(e for e in events if e["type"] == "sage.utterance")["started_seq"] == 3
+                if name == "prime_audio":
+                    assert units[2]["client_samples"] == [0, 24000 if transport == "realtime" else 16000]
+                else:
+                    assert units[2]["source"] == "text"
             actual = [json.dumps(event, sort_keys=True, ensure_ascii=False) + "\n" for event in events]
             example = TRACES.parents[1] / "docs/protocol/traces" / file.name
             publish = case.assists == "client" and transport == "realtime"

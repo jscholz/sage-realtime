@@ -341,7 +341,7 @@ class Session(SessionOperations):
         return self.drive(self.step_g(*args, **kwargs))
 
     def step_g(self, waveform: np.ndarray, *, frames=(), results=(), text: str | None = None, interrupt: bool = False, playing: bool = False, near_end: bool | None = None,
-             hold: bool = False, ask: str | None = None, before_release=None, allow_result=False, reply_now: bool = False) -> Unit:
+             hold: bool = False, ask: str | None = None, before_release=None, allow_result=False, reply_now: bool = False, priming: bool = False) -> Unit:
         """waveform: one second, float32 at 16 kHz. frames: PIL images seen
         during it. results: ReadyResult objects that became available.
         interrupt: the server decided the user cut the reply off.
@@ -364,6 +364,8 @@ class Session(SessionOperations):
         with torch.inference_mode():
             self.index += 1
             chunk, evidence, speaking, barged = self.gate_input(waveform, playing, near_end)
+            if priming:
+                speaking = barged = False
             seconds["gate"] = time.monotonic() - t0
             if interrupt or barged:
                 yield from thinker.close_interrupted_turn_g()
@@ -409,6 +411,8 @@ class Session(SessionOperations):
                 # held has usually passed by the time a client's grant arrives (21 Dec, meeting mode).
                 if force is None and reply_now and not speaking:
                     force = "reply"
+            if priming:
+                force = "listen"
             result = yield from thinker.act_g(allow_interruption=self.allow_interruption, speak_bias=0.0 if force else bias, force=force, query=ask)
             if result.action in ("speak", "delegate") and not result.is_listen:
                 self.awaiting = False
