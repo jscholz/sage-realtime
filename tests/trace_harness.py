@@ -48,6 +48,7 @@ class Scenario:
     names: tuple = ()
     assists: str = "server"
     answer_delay: float = 0
+    trailing: tuple = ()  # extra messages without a model step
 
 
 class Clock(selectors.DefaultSelector):
@@ -253,6 +254,8 @@ class Socket:
             else:
                 pcm = np.full(16000, level, "<f4") if step.mic is None else step.mic.astype("<f4")
                 send(dict(type="audio", seq=seq, data=base64.b64encode(pcm).decode()))
+        for message in case.trailing:
+            send(message)
         await asyncio.sleep(0.5)
         send(None if rt else dict(type="stop"))
 

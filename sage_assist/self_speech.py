@@ -5,7 +5,7 @@ from functools import lru_cache
 from itertools import groupby
 
 
-OPENERS = set("so okay well and but hey yes no".split())
+OPENERS = set("so okay well and but hey yes no wait sorry".split())
 STOPWORDS = set("""
     a an the and or but at by for from in of on to with as if so that this these those
     i me my we our you your he she it they them is am are was were be been do does did
@@ -13,7 +13,76 @@ STOPWORDS = set("""
 """.split())
 
 
+SMALL = {w: i for i, w in enumerate(
+    "zero one two three four five six seven eight nine ten eleven twelve thirteen "
+    "fourteen fifteen sixteen seventeen eighteen nineteen".split())}
+TENS = {w: i * 10 for i, w in enumerate(
+    "twenty thirty forty fifty sixty seventy eighty ninety".split(), 2)}
+
+
+def _small(words, i):
+    word = words[i] if i < len(words) else ""
+    if word.isdecimal() and len(word) <= 4:
+        return int(word), i + 1
+    if word in TENS:
+        unit = SMALL.get(words[i + 1], 0) if i + 1 < len(words) else 0
+        if 0 < unit < 10:
+            return TENS[word] + unit, i + 2
+        return TENS[word], i + 1
+    if word in SMALL:
+        return SMALL[word], i + 1
+    return None, i
+
+
+def _number(words, i):
+    value, j = _small(words, i)
+    if value is None:
+        return None, i
+    if 10 <= value <= 99 and j < len(words):
+        # Years with a leading zero in the second pair, e.g. 19 05.
+        if words[j] in ("oh", "zero"):
+            unit, end = _small(words, j + 1)
+            if unit is not None and unit < 10:
+                return value * 100 + unit, end
+        second, end = _small(words, j)
+        if second is not None and second < 100 and (second >= 10 or len(words[j]) == 2):
+            return value * 100 + second, end
+    total = 0
+    for name, scale in (("thousand", 1000), ("hundred", 100)):
+        if not (0 < value < 100 and j < len(words) and words[j] == name):
+            continue
+        total += value * scale
+        j += 1
+        # Consume "and" only when it introduces another number.
+        next_word = j + 1 if j < len(words) and words[j] == "and" else j
+        value, end = _small(words, next_word)
+        if value is None or value >= scale:
+            return total, j
+        j = end
+    return total + value, j
+
+
+def _normalize(words):
+    """Keep original token ranges for slicing after folding spoken numbers."""
+    result, spans = [], []
+    i = 0
+    while i < len(words):
+        number, end = _number(words, i)
+        if number is None:
+            result.append(words[i])
+            end = i + 1
+        else:
+            result.append(str(number))
+        spans.append((i, end))
+        i = end
+    return result, spans
+
+
 def _word(token):
+    if "-" in token:
+        first, _, last = token.casefold().strip(".,!?").partition("-")
+        if first in TENS and 0 < SMALL.get(last, 0) < 10:
+            return str(TENS[first] + SMALL[last])
     return re.sub(r"[^\w]", "", token.casefold())
 
 
@@ -31,7 +100,7 @@ def _phonetic(word):
 def _matches(word, other):
     if word == other:
         return True
-    if min(len(word), len(other)) < 3:
+    if word in OPENERS or word.isdecimal() or other.isdecimal() or min(len(word), len(other)) < 3:
         return False
     if _stem(word) == _stem(other):
         return True
@@ -51,7 +120,7 @@ def _bridge(words, reply, start, i, j):
         if k == right:
             continue
         # Preserve interruptions between independently matching phrases.
-        if skip_word and not skip_reply and words[i] in {"wait", "stop", "no"}:
+        if skip_word and (words[i] in OPENERS or (not skip_reply and words[i] == "stop")):
             continue
         if skip_word and not skip_reply and i - start >= 2 and k - right >= 2:
             continue
@@ -70,7 +139,9 @@ def _echo_runs(words, reply, *, require_prefix=False):
         for i in range(start, end + 1):
             if i < end:
                 word, other = words[i], reply[i + offset]
-                if _matches(word, other) and (i > 0 or word not in OPENERS or word == other):
+                if _matches(word, other):
+                    if word.isdecimal():
+                        yield i, i + 1, i + offset, i + offset + 1
                     continue
                 if start < i:
                     yield from _bridge(words, reply, start, i, i + offset)
@@ -91,7 +162,7 @@ def _echo_runs(words, reply, *, require_prefix=False):
 def _seam_match(word, other, *, anchored):
     if word == other:
         return True
-    if word in OPENERS:
+    if word in OPENERS or word.isdecimal() or other.isdecimal():
         return False
     if anchored:
         # A clipped syllable can lose the vowel distinction or the
@@ -164,8 +235,8 @@ class SelfSpeechFilter:
     def clean(self, text, start_seq, end_seq, *, removed=None, utterance_id=None):
         """Strip overlapping echo and optionally collect the removed phrases."""
         tokens = [m for m in re.finditer(r"\S+", text) if re.search(r"\w", m.group())]
-        words = [_word(m.group()) for m in tokens]
-        if len(words) < 3:
+        words, spans = _normalize([_word(m.group()) for m in tokens])
+        if len(tokens) < 3 and not any(w.isdecimal() for w in words):
             return text
         start = self.spans.get(start_seq, (start_seq-1, start_seq))[0]
         end = self.spans.get(end_seq, (end_seq-1, end_seq))[1]
@@ -177,6 +248,10 @@ class SelfSpeechFilter:
                 continue
             replies.setdefault(rid, []).append((generated, part))
 
+        # A new sentence can begin with the very conjunction that
+        # continues the reply. Require following anchors to remove it.
+        boundaries = {i for i, (a, _) in enumerate(spans) if a and words[i] in OPENERS
+                      and tokens[a - 1].group().endswith((".", "!", "?"))}
         remove = set()
         seams = set()
         for rid, units in replies.items():
@@ -185,10 +260,12 @@ class SelfSpeechFilter:
             if not reply:
                 continue
             for left, right, first, last in _echo_runs(words, reply, require_prefix=require_prefix):
-                remove.update(range(left, right))
+                stop = right - 1 if right - 1 in boundaries else right
+                remove.update(range(left, stop))
                 if left and first and _seam_match(words[left - 1], reply[first - 1], anchored=True):
                     seams.add(left - 1)
-                if right < len(words) and last < len(reply) and _seam_match(words[right], reply[last], anchored=True):
+                if (right not in boundaries and right < len(words) and last < len(reply)
+                        and _seam_match(words[right], reply[last], anchored=True)):
                     seams.add(right)
             if not require_prefix and any(_seam_match(words[0], w, anchored=False) for w in onset_words):
                 seams.add(0)
@@ -206,6 +283,7 @@ class SelfSpeechFilter:
             return ""
 
         # Slice the original so punctuation, casing and internal spacing survive.
+        remove = {k for i in remove for k in range(*spans[i])}
         kept = []
         for echo, indices in groupby(range(len(tokens)), key=remove.__contains__):
             run = list(indices)
@@ -270,4 +348,4 @@ class SelfSpeechFilter:
             if trim and duration < 1:
                 words = [w for i, w in enumerate(words) if i / len(words) < duration]
             reply.extend(words)
-        return reply, require_prefix, onset_words
+        return _normalize(reply)[0], require_prefix, onset_words

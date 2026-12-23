@@ -34,6 +34,48 @@ decisions and hosted transcription. During raw playback the double-talk test rep
 voice interruption RMS threshold. The plain speech probability and duration
 checks still apply.
 
+### Returning the cleaned microphone
+
+For streaming transcription on the client, check for the `cleaned_audio`
+capability alongside `echo_cancel`. Opt in on Realtime before the first
+nonempty append.
+
+```json
+{"type":"session.update","session":{"sage":{"input":{"echo":"raw","cleaned_audio":true}}}}
+```
+
+Check for `session.updated.session.sage.input.cleaned_audio: true`. The
+stream defaults to off. Enabling it without raw input, using a non-boolean,
+or changing input after capture starts returns `unsupported_sage_setting`.
+
+Each append emits `input_audio_buffer.cleaned` as soon as complete 10 ms
+frames are processed, with under about 15 ms of buffering plus processing
+during continuous capture. A partial frame waits for the next append. An
+append can produce no event or differ from its output by up to 10 ms. At
+session end the server completes the last frame and sends only the captured
+samples before closing. Keep the connection open to receive the tail.
+
+Use the half-open `client_samples` ranges to assemble the stream. The
+`audio` field contains base64 little-endian mono PCM16 at the declared
+input rate (24 kHz on Realtime, 240 samples per frame). Cancellation runs
+at that rate. The stream precedes model resampling, gating, residual
+zeroing and one-second unit assembly.
+
+```json
+{"type":"input_audio_buffer.cleaned","seq":4,"client_samples":[0,240],"gap":true}
+{"type":"input_audio_buffer.cleaned","seq":5,"client_samples":[240,242],"audio":"AQACAA==","aec":false}
+```
+
+Every appended sample is accounted for once, in order, across replies,
+`sage.mute`, `sage.quiet` and `sage.frames.clear`. If samples must be skipped,
+`gap: true` marks their exact range without audio or synthetic silence.
+If cancellation fails, the server sends the original mic PCM with
+`aec: false`. See the [normal append and flush trace](traces/cleaned_audio.realtime.jsonl).
+A reconnect starts a new session with both capture and cleaned sample
+clocks at zero.
+
+### Playback reports
+
 With capability `playback_ack`, send `sage.playback` a few times a second during
 playback and once more at the end or on flush. It works in both modes.
 

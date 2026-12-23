@@ -6,6 +6,25 @@
       "type": "object",
       "properties": {
         "type": {
+          "const": "input_audio_buffer.append"
+        },
+        "event_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "audio": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "audio"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
           "const": "sage.playback"
         },
         "event_id": {
@@ -387,17 +406,35 @@
                   "type": "boolean"
                 },
                 "input": {
-                  "type": "object",
-                  "properties": {
-                    "echo": {
-                      "enum": [
-                        "cancelled",
-                        "raw"
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "echo": {
+                          "const": "cancelled"
+                        },
+                        "cleaned_audio": {
+                          "const": false
+                        }
+                      },
+                      "required": [
+                        "echo"
+                      ]
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "echo": {
+                          "const": "raw"
+                        },
+                        "cleaned_audio": {
+                          "type": "boolean"
+                        }
+                      },
+                      "required": [
+                        "echo"
                       ]
                     }
-                  },
-                  "required": [
-                    "echo"
                   ]
                 }
               }

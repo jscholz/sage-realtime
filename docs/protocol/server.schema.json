@@ -73,8 +73,6 @@
         "evidence": {
           "type": "object",
           "properties": {
-            "playout_offset_ms": {"type": "number"},
-            "playout_offset_reports": {"type": "integer", "minimum": 1},
             "echo_fraction": {
               "type": "number",
               "minimum": 0,
@@ -470,8 +468,6 @@
             "evidence": {
               "type": "object",
               "properties": {
-                "playout_offset_ms": {"type": "number"},
-                "playout_offset_reports": {"type": "integer", "minimum": 1},
                 "echo_fraction": {
                   "type": "number",
                   "minimum": 0,
@@ -940,17 +936,35 @@
                   "type": "boolean"
                 },
                 "input": {
-                  "type": "object",
-                  "properties": {
-                    "echo": {
-                      "enum": [
-                        "cancelled",
-                        "raw"
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "echo": {
+                          "const": "cancelled"
+                        },
+                        "cleaned_audio": {
+                          "const": false
+                        }
+                      },
+                      "required": [
+                        "echo"
+                      ]
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "echo": {
+                          "const": "raw"
+                        },
+                        "cleaned_audio": {
+                          "type": "boolean"
+                        }
+                      },
+                      "required": [
+                        "echo"
                       ]
                     }
-                  },
-                  "required": [
-                    "echo"
                   ]
                 }
               },
@@ -1156,6 +1170,73 @@
         "response_id",
         "sage",
         "item"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "input_audio_buffer.cleaned"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "client_samples": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "audio": {
+          "type": "string",
+          "minLength": 1
+        },
+        "aec": {
+          "const": false
+        },
+        "gap": {
+          "const": true
+        }
+      },
+      "required": [
+        "type",
+        "seq",
+        "client_samples"
+      ],
+      "oneOf": [
+        {
+          "required": [
+            "audio"
+          ],
+          "not": {
+            "required": [
+              "gap"
+            ]
+          }
+        },
+        {
+          "required": [
+            "gap"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "audio"
+                ]
+              },
+              {
+                "required": [
+                  "aec"
+                ]
+              }
+            ]
+          }
+        }
       ]
     },
     {

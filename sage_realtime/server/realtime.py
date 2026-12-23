@@ -47,7 +47,7 @@ CAPABILITIES = ["playback_ack", "speak_control", "context_seed", "frames_clear",
 def _sage_view(service, max_seconds: int | None = None) -> dict:
     capabilities = CAPABILITIES + (["assist_hosted"] if getattr(service, "reference", None) else [])
     if echo.available():
-        capabilities.append("echo_cancel")
+        capabilities.extend(["echo_cancel", "cleaned_audio"])
     return dict(protocol="sage.2", assists=["server", "client"], capabilities=capabilities, max_session_seconds=max_seconds or service.cfg["max_session_seconds"], idle_seconds=service.cfg["idle_seconds"])
 
 
@@ -243,12 +243,20 @@ class RealtimeConversation(RealtimeEvents):
         # Buffer at the capture rate so RMS spans match client_samples across partial appends.
         self.raw_mic = np.empty(0, np.float32)
         self.clean_mic = np.empty(0, np.float32)
+        self.cleaned_until = 0
         self.resample = Resampler()
         self.frame: bytes | None = None
         self.seq = 0
         self.driver.trace.event("realtime", dict(type="session", instructions_ignored=bool(session.get("instructions")), tools=[t.get("name") for t in session.get("tools") or []]))
 
     async def send(self, message):
+        if message["type"] == "bye" and self.driver.cleaned_audio:
+            playback = self.driver.playback
+            if playback.pending.size:
+                # Complete the last frame internally, excluding padding from the wire.
+                pad = IN_RATE // 100 - playback.pending.size
+                await self._cancel(np.zeros(pad, np.float32), pad)
+            await self._gap_until(playback.cursor)
         if message["type"] == "audio" and self.response is not None:
             self.driver.trace.played(message["samples"])
         if message["type"] == "request":
@@ -261,6 +269,40 @@ class RealtimeConversation(RealtimeEvents):
             await self.sock.send_text(_event(kind, seq=self.event_seq, **fields))
 
     # ---- incoming --------------------------------------------------------------------
+    async def _gap_until(self, start):
+        if start > self.cleaned_until:
+            await self._out("input_audio_buffer.cleaned", client_samples=[self.cleaned_until, start], gap=True)
+            self.cleaned_until = start
+
+    async def _cancel(self, pcm, pad=0):
+        playback = self.driver.playback
+        pending = playback.pending
+        start = playback.cursor - len(pending)
+        end = playback.cursor + len(pcm)
+        flags = {}
+        try:
+            clean = playback.process(pcm, (playback.cursor, end))
+        except Exception:
+            # Native processing can fail after updating cursor and pending.
+            # Recover the whole frame group from the original capture.
+            capture = np.concatenate((pending, pcm))
+            n = len(capture) // (IN_RATE // 100) * (IN_RATE // 100)
+            clean, playback.pending = capture[:n], capture[n:].copy()
+            playback.cursor = end
+            flags["aec"] = False
+        if pad:
+            clean = clean[:-pad]
+            playback.cursor -= pad
+        raw = (clean * 32768).astype("<i2").tobytes()
+        if self.driver.cleaned_audio:
+            await self._gap_until(start)
+            if raw:
+                await self._out("input_audio_buffer.cleaned", client_samples=[start, start + len(clean)],
+                                audio=base64.b64encode(raw).decode(), **flags)
+                self.cleaned_until = start + len(clean)
+            await self._gap_until(playback.cursor - len(playback.pending))
+        return clean, raw
+
     async def keep_time(self) -> None:
         """The conversation moves one second at a time as audio arrives. A client that
         stops streaming (typed text only, a paused microphone) would freeze it mid-reply,
@@ -304,8 +346,7 @@ class RealtimeConversation(RealtimeEvents):
                     playback = self.driver.playback
                     if isinstance(playback, echo.EchoCanceller):
                         self.raw_mic = np.concatenate((self.raw_mic, pcm))
-                        pcm = playback.process(pcm, (playback.cursor, playback.cursor + len(pcm)))
-                        raw = (pcm * 32768).astype("<i2").tobytes()
+                        pcm, raw = await self._cancel(pcm)
                         if not pcm.size:
                             continue
                     else:

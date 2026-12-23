@@ -389,6 +389,7 @@ class SessionDriver:
         # Requested owner. Without a hosted client, "server" resolves to "none".
         self.owner = "server"
         self.units_on = False
+        self.cleaned_audio = None
         self.playback = echo.Playback(24000 if transport.realtime else 16000)
         self.samples = 0
         self.audio_started = False
@@ -562,10 +563,12 @@ class SessionDriver:
             return
         audio = options.get("input")
         if ("input" in options and (self.audio_started or not isinstance(audio, dict)
-                or set(audio) != {"echo"} or audio["echo"] not in ("cancelled", "raw")
+                or audio.keys() - {"echo", "cleaned_audio"} or audio.get("echo") not in ("cancelled", "raw")
+                or not isinstance(audio.get("cleaned_audio", False), bool)
+                or (audio.get("cleaned_audio") and (audio["echo"] != "raw" or not self.transport.realtime))
                 or (audio["echo"] == "raw" and not echo.available()))):
             await self.send(dict(type="error", **receipt, code="unsupported_sage_setting",
-                                 message="Choose cancelled or raw before audio. Raw requires the aec extra."), local=local)
+                                 message="Choose cancelled or raw before audio. Raw requires the aec extra. Cleaned audio requires raw Realtime input."), local=local)
             return
         if (options.keys() - {"input", "assists", "speak", "units", "mute", "names", "protocol", "profile", "attention_s", "interrupt_response"}
                 or not isinstance(interrupt, bool)
@@ -581,6 +584,7 @@ class SessionDriver:
                 rate = self.playback.rate
                 self.playback = (echo.EchoCanceller(rate, self.cfg.get("aec_delay_ms", DEFAULTS["aec_delay_ms"]))
                                  if audio["echo"] == "raw" else echo.Playback(rate))
+                self.cleaned_audio = audio.get("cleaned_audio")
             except Exception:
                 await self.send(dict(type="error", **receipt, code="unsupported_sage_setting",
                                      message="Could not initialize audio processing."), local=local)
@@ -609,6 +613,8 @@ class SessionDriver:
         effective = "none" if self.owner == "server" and not hosting else self.owner
         sage = dict(protocol="sage.2", assists=effective, units=self.units_on, speak=d.permit, mute=d.mute, quiet=d.quiet)
         sage["input"] = dict(echo="raw" if isinstance(self.playback, echo.EchoCanceller) else "cancelled")
+        if self.cleaned_audio is not None:
+            sage["input"]["cleaned_audio"] = self.cleaned_audio
         if self.transport.realtime:
             sage["interrupt_response"] = self.interrupt_response
         if attention is not None or profile:

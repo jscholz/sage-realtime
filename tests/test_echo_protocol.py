@@ -1,4 +1,6 @@
 """CPU websocket replay with the real Silero gate and scripted generation."""
+import base64
+import json
 from importlib.util import find_spec
 from pathlib import Path
 from types import SimpleNamespace
@@ -7,7 +9,7 @@ from unittest.mock import patch
 import numpy as np
 
 from acoustics import speech, microphone, rms
-from trace_harness import Scenario, Second, Service, Session, replay, engine
+from trace_harness import Scenario, Second, Service, Session, Socket, replay, engine
 from sage_assist import Assist
 from sage_realtime.gate import InputGate
 from sage_realtime.echo import EchoCanceller, Playback
@@ -24,12 +26,106 @@ def test_settings():
         with patch("sage_realtime.echo.available", return_value=available):
             events = replay(Scenario(steps, assists="client"), "/v1/realtime")
         caps = events[0]["session"]["sage"]["capabilities"]
+        assert ("cleaned_audio" in caps) == available
         assert ("echo_cancel" in caps) == available and "playback_ack" in caps
         settings = [e["session"]["sage"] for e in events if e["type"] == "session.updated"]
         assert settings[0]["input"]["echo"] == "cancelled"
         assert settings[-1]["input"]["echo"] == ("raw" if available else "cancelled")
         assert not settings[-1]["mute"]
         assert [e["error"]["code"] for e in events if e["type"] == "error"] == ["unsupported_sage_setting"]*(3-available)
+
+
+def cleaned_setting(mode="raw", enabled=True):
+    return dict(type="session.update", session=dict(sage=dict(input=dict(echo=mode, cleaned_audio=enabled))))
+
+
+def append(samples):
+    return dict(type="input_audio_buffer.append", audio=base64.b64encode(samples.astype("<i2")).decode())
+
+
+def test_cleaned_audio():
+    # The first three seconds span a reply ending, mute, quiet and frame clearing.
+    unit = np.zeros(24001, np.float32)
+    steps = [
+        Second("speak", "Done", end_of_turn=True, audio=(.1,) * 2400, mic=unit,
+               controls=(cleaned_setting("cancelled"), cleaned_setting(enabled=1), cleaned_setting())),
+        Second(mic=unit, controls=(dict(type="mute", on=True), cleaned_setting(enabled=False))),
+        Second(mic=unit, controls=(dict(type="quiet", on=True), dict(type="frames.clear"))),
+    ]
+    sizes = [1, 238, 2, 479, 43, 240, 513, 81, 12] * 11
+    mic = np.arange(sum(sizes), dtype="<i2")
+    parts = np.split(mic, np.cumsum(sizes)[:-1])
+    case = Scenario(steps, assists="client", trailing=tuple(map(append, parts)))
+    process = EchoCanceller.process
+    expected = []
+
+    def cancel(aec, samples, span):
+        assert aec.rate == 24000
+        start = span[0] - len(aec.pending)
+        clean = process(aec, samples, span)
+        # Make every frame identifiable, including during mute.
+        result = (np.arange(start, start + len(clean)) % 32000 + 1).astype("<i2")
+        if result.size:
+            expected.append(result)
+        return result.astype(np.float32) / 32768
+
+    receive = Socket.receive_text
+    received = 0
+    checkpoints = []
+
+    async def read(sock):
+        nonlocal received
+        # Check the wire before allowing the next message into the handler.
+        last = next((e for e in reversed(sock.events) if e["type"] == "input_audio_buffer.cleaned"), None)
+        checkpoints.append((received // 240 * 240, last["client_samples"][1] if last else 0))
+        message = await receive(sock)
+        event = json.loads(message)
+        if event["type"] == "input_audio_buffer.append":
+            received += len(base64.b64decode(event["audio"])) // 2
+        return message
+
+    with patch.object(EchoCanceller, "process", cancel), patch.object(Socket, "receive_text", read):
+        events = replay(case, "/v1/realtime")
+    assert all(done == sent for done, sent in checkpoints)
+    assert [e["error"]["code"] for e in events if e["type"] == "error"] == ["unsupported_sage_setting"] * 3
+    assert any(e["type"] == "sage.reply.done" for e in events)
+    assert any(e["type"] == "sage.frames.cleared" for e in events)
+    assert any(e["session"]["sage"]["input"].get("cleaned_audio") for e in events if e["type"] == "session.updated")
+    chunks = [e for e in events if e["type"] == "input_audio_buffer.cleaned"]
+    assert chunks[0]["seq"] < next(e["seq"] for e in events if e["type"] == "sage.unit")
+    end = 3 * len(unit) + len(mic)
+    assert received == end
+    cursor = 0
+    for event, block in zip(chunks, expected, strict=True):
+        stop = min(end, cursor + len(block))
+        assert event["client_samples"] == [cursor, stop]
+        assert base64.b64decode(event["audio"]) == block[:stop-cursor].tobytes()
+        cursor = stop
+    assert cursor == end and end % 240
+
+
+def test_cleaned_failure():
+    samples = np.arange(721, dtype="<i2")
+    parts = np.split(samples, [11, 241, 480])
+    case = Scenario([], assists="client", trailing=(cleaned_setting(), *map(append, parts)))
+    process = EchoCanceller.process
+
+    def cancel(aec, pcm, span):
+        result = process(aec, pcm, span)
+        if span[1] == 241:
+            raise RuntimeError("processing failed")
+        if span[1] == 480:
+            return result[:0]  # explicit loss after consuming the frame
+        return result
+
+    with patch.object(EchoCanceller, "process", cancel):
+        events = replay(case, "/v1/realtime")
+    first, gap, recovered, tail = [e for e in events if e["type"] == "input_audio_buffer.cleaned"]
+    assert first["client_samples"] == [0, 240] and first["aec"] is False
+    assert base64.b64decode(first["audio"]) == samples[:240].tobytes()
+    assert gap["client_samples"] == [240, 480] and gap["gap"] and "audio" not in gap
+    assert recovered["client_samples"] == [480, 720] and "aec" not in recovered
+    assert tail["client_samples"] == [720, 721] and len(base64.b64decode(tail["audio"])) == 2
 
 
 def test_reports():
@@ -316,6 +412,8 @@ def test_interrupts():
 
 if __name__ == "__main__":
     test_settings()
+    test_cleaned_audio()
+    test_cleaned_failure()
     test_native_failure()
     test_reports()
     test_tail_clock()

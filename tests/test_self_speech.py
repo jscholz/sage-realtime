@@ -128,7 +128,7 @@ def test_seams():
     assert f.clean("Start by me " + user, 3, 4) == user
     assert f.clean("Start by no " + user, 3, 4) == "no " + user
 
-    for opener in "so okay well and but hey yes no".split():
+    for opener in "so okay well and but hey yes no wait sorry".split():
         f = SelfSpeechFilter()
         f.note_playback(dict(reply_id="r", played_ms=1000, at_sample=60000))
         line = opener + " " + user
@@ -139,6 +139,29 @@ def test_seams():
         f.observe(dict(UNIT, text=opener))
         assert f.clean(line, 3, 4) == user
         assert f.clean(line, 5, 6) == line
+
+
+def test_numbers_and_openers():
+    f = SelfSpeechFilter()
+    user = "And what about gluten free flour?"
+    f.observe(dict(UNIT, text="A bicycle uses chainrings at the front and a cassette"))
+    assert f.clean("bicycle uses chainrings in the front. " + user, 2, 2) == user
+    user = "Can you repeat the first step?"
+    for forms in [
+        ("eighteen seventy six", "1876", "'18 '76", "18 76", "one thousand eight hundred and seventy-six"),
+        ("two thousand and three", "2003"),
+        ("nineteen oh five", "1905", "19 05"),
+        ("nine hundred fifty two", "952"),
+        ("forty two", "42"),
+    ]:
+        for reply in forms:
+            f.observe(dict(UNIT, text="That happened in " + reply))
+            for line in forms:
+                assert f.clean(line + ".", 2, 2) == ""
+                removed = []
+                assert f.clean(line + ". " + user, 2, 2, removed=removed) == user
+                assert removed == [line + "."]
+                assert f.clean(line + ".", 10, 10) == line + "."
 
 
 def test_reply_window():
@@ -208,6 +231,7 @@ if __name__ == "__main__":
     test_mixed()
     test_barge()
     test_seams()
+    test_numbers_and_openers()
     test_reply_window()
     test_recognition_gap()
     asyncio.run(integration())

@@ -34,7 +34,9 @@ def server(event_type, optional=(), **fields):
 
 def schemas():
     settings = dict(assists=choices("server", "client"), speak=choices("always", "never", "when_addressed"),
-                    units=BOOL, mute=BOOL, input=obj(echo=choices("cancelled", "raw")))
+                    units=BOOL, mute=BOOL, input={"oneOf": [
+                        obj(("cleaned_audio",), echo={"const": "cancelled"}, cleaned_audio={"const": False}),
+                        obj(("cleaned_audio",), echo={"const": "raw"}, cleaned_audio=BOOL)]})
     protocol = {"const": "sage.2"}
     metadata = obj(("reply_id", "command_id"), origin=choices("model", "handover"), utterance_id=NULLABLE,
                    reply_id=ID, command_id=ID)
@@ -50,6 +52,7 @@ def schemas():
                   abilities=STRING, about=STRING, tell_model=choices("none", "seed"),
                   context=choices("call", "meeting"), notes=STRING)
     yield "client", [
+        client("input_audio_buffer.append", ("event_id",), audio=STRING),
         client("sage.playback", ("event_id", "queued_ms"), reply_id=ID, at_sample=COUNT,
                played_ms=seconds, queued_ms=seconds),
         client("sage.handover", ("utterance_id", "unless_replied", "unless_replied_after", "ttl_ms"),
@@ -106,6 +109,10 @@ def schemas():
         server("response.function_call_arguments.done", item_id=ID, response_id=ID, **call),
         server("response.output_item.done", response_id=ID, sage=metadata,
                item=obj(id=ID, type={"const": "function_call"}, **call)),
+        dict(server("input_audio_buffer.cleaned", ("audio", "aec", "gap"),
+                    client_samples=dict(SAMPLES, type="array"), audio=ID, aec={"const": False}, gap={"const": True}),
+             oneOf=[{"required": ["audio"], "not": {"required": ["gap"]}},
+                    {"required": ["gap"], "not": {"anyOf": [{"required": ["audio"]}, {"required": ["aec"]}]}}]),
         server("input_audio_buffer.speech_started", item_id=ID, audio_start_ms=COUNT),
         server("input_audio_buffer.speech_stopped", item_id=ID, audio_end_ms=COUNT),
         server("input_audio_buffer.committed", item_id=ID),

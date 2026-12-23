@@ -2,10 +2,11 @@
 """Replay both transports against tests/traces. See TRACES.md."""
 import argparse
 import asyncio
+import base64
 import difflib
 import json
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from trace_harness import Models, Scenario, Second, replay
 
@@ -75,6 +76,10 @@ def client_cases():
     first = dict(grant, held_id="first")
     retry = hand("retry", unless_replied_after="item_2")
     return dict(
+        cleaned_audio=client(trailing=(
+            update(input=dict(echo="raw", cleaned_audio=True)),
+            dict(type="input_audio_buffer.append", audio=base64.b64encode(bytes(482)).decode()),
+        )),
         withdrawal=client(Second("speak", "First", audio=AUDIO), Second(controls=(update(speak="never"),)),
                           Second("speak", "Second", audio=AUDIO, controls=(update(speak="always"),))),
         transit=client(VOICE, Second("speak", "It's", audio=AUDIO),
@@ -195,12 +200,19 @@ def compare(record=False):
         for transport, path in (("ws", "/ws"), ("realtime", "/v1/realtime")):
             if name in ("held_timeout", "result_timeout") and transport == "realtime":
                 continue  # the demo can pause input without filler
-            if name == "alignment" and transport == "ws":
+            if name in ("alignment", "cleaned_audio") and transport == "ws":
                 continue
             file = TRACES / f"{name}.{transport}.jsonl"
             # Keep capability fixtures identical with and without the optional wheel.
             with patch("sage_realtime.echo.available", return_value=True):
-                events = replay(case, path)
+                if name == "cleaned_audio":
+                    # Deterministic frame passthrough without the optional native module.
+                    backend = Mock()
+                    backend.rtc.AudioFrame.side_effect = lambda data, *_: Mock(data=data)
+                    with patch.dict("sys.modules", livekit=backend):
+                        events = replay(case, path)
+                else:
+                    events = replay(case, path)
             actual = [json.dumps(event, sort_keys=True, ensure_ascii=False) + "\n" for event in events]
             example = TRACES.parents[1] / "docs/protocol/traces" / file.name
             publish = case.assists == "client" and transport == "realtime"
