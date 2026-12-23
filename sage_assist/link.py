@@ -10,6 +10,9 @@ from ._contract import events as wire
 
 
 class SageLink(Protocol):
+    # True for links that correlate profile updates by event_id.
+    profile_receipts: bool = False
+
     def events(self) -> AsyncIterator[dict]:
         """Yield server events in sequence order."""
         ...

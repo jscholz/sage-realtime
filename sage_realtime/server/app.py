@@ -509,7 +509,7 @@ class SessionDriver:
         if not enabled:
             return
         if self.hosted:
-            self.hosted.assist.names = tuple(names)
+            await self.hosted.settings(names=names)
             return
         from .hosted import Hosted, LocalLink, reference_options
         from .realtime import LocalEvents
@@ -595,8 +595,7 @@ class SessionDriver:
         if self.reference:
             await self.set_hosted(hosting, names)
             if self.hosted:
-                self.hosted.assist.profile = profile
-                self.hosted.assist.wake_enabled = permit == "when_addressed"
+                await self.hosted.settings(profile=profile, wake_enabled=permit == "when_addressed")
         _, events = d.change_permissions(permit, mute)
         for event in events:
             await self.send(event)

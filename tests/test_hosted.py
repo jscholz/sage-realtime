@@ -170,7 +170,18 @@ async def run(case, mode):
         pcm = np.array([-1., 1.] * (rate // 2), "<f4").tobytes()
     assert audio.pcm == pcm + pcm[:len(pcm) * 3 // 10]
     assert not [e for e in log if e["type"] == "assist.error"]
-    return [(e["type"], e.get("decision"), e.get("confirmed"), e.get("correction"), e.get("event", {}).get("type"))
+
+    # Compare complete policy commands in order. Each session issues fresh
+    # identifiers, so compare the index of the actual offer being granted.
+    offers = [e["held_id"] for e in log if e["type"] == "sage.reply_held"]
+
+    def command(event):
+        fields = {k: v for k, v in event.items() if k != "event_id"}
+        if "held_id" in fields.get("sage", {}):
+            fields["sage"] = dict(fields["sage"], held_id=offers.index(fields["sage"]["held_id"]))
+        return fields
+
+    return [(e["type"], e.get("decision"), e.get("confirmed"), e.get("correction"), command(e.get("event", {})))
             for e in log if e["type"] in ("assist.decision", "assist.check", "assist.command")
             and e.get("event", {}).get("type") != "conversation.item.create"]
 
@@ -398,6 +409,17 @@ async def profile_settings():
         await asyncio.sleep(0)
         assert assist.profile == replacement and assist.names == ("Sam",)
         assert not assist._profiles
+
+        # Hosted metadata must be available immediately. Only the ordered
+        # snapshot should apply attention and invalidate turns on mute.
+        await assist.handle(dict(type="sage.utterance", utterance_id="pending", started_seq=10))
+        turn = assist.turns["pending"]
+        previous = assist.attention_s
+        await update(profile=dict(agent=dict(name="Guide"), attention_s=7), mute=True)
+        assert assist.profile.agent["name"] == "Guide" and assist.attention_s == previous
+        assert turn.revision == 0
+        await asyncio.sleep(0)
+        assert assist.muted and assist.attention_s == 7 and turn.revision == 1
     finally:
         await driver.hosted.close()
 
