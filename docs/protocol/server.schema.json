@@ -1,0 +1,1489 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "sage.2 server",
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "sage.command"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "input_seq": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "status": {
+          "enum": [
+            "queued",
+            "applied",
+            "covered",
+            "admitted",
+            "expired",
+            "rejected",
+            "cancelled"
+          ]
+        },
+        "reason": {
+          "type": "string"
+        },
+        "reply_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "call_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "utterance_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "seq",
+        "id",
+        "input_seq",
+        "status"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "sage.unit"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "evidence": {
+          "type": "object",
+          "properties": {
+            "playout_offset_ms": {"type": "number"},
+            "playout_offset_reports": {"type": "integer", "minimum": 1},
+            "echo_fraction": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "phase_peak": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "near_end": {
+              "type": "boolean"
+            },
+            "coherence": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "predicted_residual_rms": {
+              "type": "number",
+              "minimum": 0
+            },
+            "margin_db": {
+              "type": "number"
+            },
+            "residual_band": {
+              "enum": [
+                "full",
+                "80-300",
+                "300-600"
+              ]
+            },
+            "raw_rms": {
+              "type": "number",
+              "minimum": 0
+            },
+            "clean_rms": {
+              "type": "number",
+              "minimum": 0
+            },
+            "speech_probability": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "plain_probability": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "plain_ms": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "playing": {
+              "type": "boolean"
+            },
+            "playing_source": {
+              "enum": [
+                "report",
+                "estimate"
+              ]
+            },
+            "aec": {
+              "type": "boolean"
+            },
+            "echo_guard": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "raw_rms",
+            "clean_rms",
+            "speech_probability",
+            "plain_probability",
+            "plain_ms",
+            "playing",
+            "playing_source",
+            "aec",
+            "echo_guard"
+          ]
+        },
+        "input_seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "n": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "source": {
+          "enum": [
+            "audio",
+            "filler",
+            "text"
+          ]
+        },
+        "client_samples": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "voice_measured": {
+          "type": "boolean"
+        },
+        "voice_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "user_speaking": {
+          "type": "boolean"
+        },
+        "utterance_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reply_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "action": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "end_of_turn": {
+          "type": "boolean"
+        },
+        "speech_done": {
+          "type": "boolean"
+        },
+        "queued_audio_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "quiet": {
+          "type": "boolean"
+        },
+        "forced": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "admitted": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "result",
+                  "inject"
+                ]
+              },
+              "id": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "required": [
+              "kind",
+              "id"
+            ]
+          }
+        }
+      },
+      "required": [
+        "type",
+        "seq",
+        "evidence",
+        "input_seq",
+        "n",
+        "source",
+        "client_samples",
+        "voice_measured",
+        "voice_ms",
+        "user_speaking",
+        "utterance_id",
+        "reply_id",
+        "action",
+        "text",
+        "end_of_turn",
+        "speech_done",
+        "queued_audio_ms",
+        "quiet",
+        "forced",
+        "admitted"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "output_audio_buffer.cleared"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "response_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "epoch": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "seq",
+        "response_id",
+        "epoch",
+        "reason"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "sage.utterance"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "source": {
+          "enum": [
+            "text"
+          ]
+        },
+        "utterance_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "started_seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "ended_seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "client_samples": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "minItems": 2,
+          "maxItems": 2
+        }
+      },
+      "required": [
+        "type",
+        "seq",
+        "utterance_id",
+        "started_seq",
+        "client_samples"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "sage.reply.done"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "reply_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "utterance_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "text": {
+          "type": "string"
+        },
+        "last_seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "source": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "const": "model"
+                }
+              },
+              "required": [
+                "kind"
+              ]
+            },
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "const": "result"
+                },
+                "call_id": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "required": [
+                "kind",
+                "call_id"
+              ]
+            },
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "const": "inject"
+                },
+                "command_id": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "required": [
+                "kind"
+              ]
+            }
+          ]
+        }
+      },
+      "required": [
+        "type",
+        "seq",
+        "reply_id",
+        "utterance_id",
+        "text",
+        "last_seq",
+        "source"
+      ],
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "reason": {
+              "enum": [
+                "completed"
+              ]
+            }
+          },
+          "required": [
+            "reason"
+          ],
+          "not": {
+            "required": [
+              "cause"
+            ]
+          }
+        },
+        {
+          "type": "object",
+          "properties": {
+            "reason": {
+              "enum": [
+                "interrupted"
+              ]
+            },
+            "evidence": {
+              "type": "object",
+              "properties": {
+                "playout_offset_ms": {"type": "number"},
+                "playout_offset_reports": {"type": "integer", "minimum": 1},
+                "echo_fraction": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "phase_peak": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "near_end": {
+                  "type": "boolean"
+                },
+                "coherence": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "predicted_residual_rms": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "margin_db": {
+                  "type": "number"
+                },
+                "residual_band": {
+                  "enum": [
+                    "full",
+                    "80-300",
+                    "300-600"
+                  ]
+                },
+                "raw_rms": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "clean_rms": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "speech_probability": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "plain_probability": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "plain_ms": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "playing": {
+                  "type": "boolean"
+                },
+                "playing_source": {
+                  "enum": [
+                    "report",
+                    "estimate"
+                  ]
+                },
+                "aec": {
+                  "type": "boolean"
+                },
+                "echo_guard": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "raw_rms",
+                "clean_rms",
+                "speech_probability",
+                "plain_probability",
+                "plain_ms",
+                "playing",
+                "playing_source",
+                "aec",
+                "echo_guard"
+              ]
+            },
+            "cause": {
+              "enum": [
+                "barge_in",
+                "model_gave_way",
+                "talked_over_tail"
+              ]
+            }
+          },
+          "required": [
+            "reason",
+            "evidence",
+            "cause"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "reason": {
+              "enum": [
+                "cancelled"
+              ]
+            },
+            "cause": {
+              "enum": [
+                "response_cancel",
+                "mute",
+                "sage_cancel",
+                "speak_withdrawn",
+                "session_closed"
+              ]
+            }
+          },
+          "required": [
+            "reason",
+            "cause"
+          ]
+        }
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "sage.reply_held"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "held_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "utterance_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "held_seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "expires_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 20000
+        }
+      },
+      "required": [
+        "type",
+        "seq",
+        "held_id",
+        "utterance_id",
+        "held_seq",
+        "expires_ms"
+      ],
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "model"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "not": {
+            "required": [
+              "call_id"
+            ]
+          }
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "result"
+              ]
+            },
+            "call_id": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "kind",
+            "call_id"
+          ]
+        }
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "sage.reply_dropped"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "held_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "reason": {
+          "enum": [
+            "stale",
+            "replaced",
+            "muted",
+            "granted"
+          ]
+        }
+      },
+      "required": [
+        "type",
+        "seq",
+        "held_id",
+        "reason"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "sage.frames.cleared"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "dropped": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "type",
+        "seq",
+        "dropped"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "sage.context_trimmed"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "dropped_items": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "kept_items": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "kept_tokens": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "type",
+        "seq",
+        "dropped_items",
+        "kept_items",
+        "kept_tokens"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "sage.idle_warning"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "seconds_left": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "type",
+        "seq",
+        "seconds_left"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "sage.session_ending"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "reason": {
+          "enum": [
+            "idle",
+            "max_seconds"
+          ]
+        }
+      },
+      "required": [
+        "type",
+        "seq",
+        "reason"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "session.created"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "session": {
+          "type": "object",
+          "properties": {
+            "sage": {
+              "type": "object",
+              "properties": {
+                "protocol": {
+                  "const": "sage.2"
+                },
+                "capabilities": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "assists": {
+                  "const": [
+                    "server",
+                    "client"
+                  ]
+                },
+                "max_session_seconds": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "idle_seconds": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "protocol",
+                "capabilities",
+                "assists",
+                "max_session_seconds",
+                "idle_seconds"
+              ]
+            }
+          },
+          "required": [
+            "sage"
+          ]
+        }
+      },
+      "required": [
+        "type",
+        "seq",
+        "session"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "session.updated"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "session": {
+          "type": "object",
+          "properties": {
+            "audio": {
+              "type": "object",
+              "properties": {
+                "input": {
+                  "type": "object",
+                  "properties": {
+                    "turn_detection": {
+                      "type": "object",
+                      "properties": {
+                        "interrupt_response": {
+                          "type": "boolean"
+                        }
+                      },
+                      "required": [
+                        "interrupt_response"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "turn_detection"
+                  ]
+                }
+              },
+              "required": [
+                "input"
+              ]
+            },
+            "sage": {
+              "type": "object",
+              "properties": {
+                "attention_s": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "interrupt_response": {
+                  "type": "boolean"
+                },
+                "profile_set": {
+                  "type": "boolean"
+                },
+                "protocol": {
+                  "const": "sage.2"
+                },
+                "quiet": {
+                  "type": "boolean"
+                },
+                "hosted_assist": {
+                  "type": "boolean"
+                },
+                "assists": {
+                  "enum": [
+                    "server",
+                    "client",
+                    "none"
+                  ]
+                },
+                "speak": {
+                  "enum": [
+                    "always",
+                    "never",
+                    "when_addressed"
+                  ]
+                },
+                "units": {
+                  "type": "boolean"
+                },
+                "mute": {
+                  "type": "boolean"
+                },
+                "input": {
+                  "type": "object",
+                  "properties": {
+                    "echo": {
+                      "enum": [
+                        "cancelled",
+                        "raw"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "echo"
+                  ]
+                }
+              },
+              "required": [
+                "interrupt_response",
+                "protocol",
+                "quiet",
+                "assists",
+                "speak",
+                "units",
+                "mute",
+                "input"
+              ]
+            }
+          },
+          "required": [
+            "audio",
+            "sage"
+          ]
+        }
+      },
+      "required": [
+        "type",
+        "seq",
+        "session"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "response.function_call_arguments.done"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "item_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "response_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "call_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "name": {
+          "const": "ask_agent"
+        },
+        "arguments": {
+          "type": "string"
+        },
+        "sage": {
+          "type": "object",
+          "properties": {
+            "origin": {
+              "enum": [
+                "model",
+                "handover"
+              ]
+            },
+            "utterance_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "reply_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "command_id": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "origin",
+            "utterance_id"
+          ]
+        }
+      },
+      "required": [
+        "type",
+        "seq",
+        "item_id",
+        "response_id",
+        "call_id",
+        "name",
+        "arguments",
+        "sage"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "response.output_item.done"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "response_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sage": {
+          "type": "object",
+          "properties": {
+            "origin": {
+              "enum": [
+                "model",
+                "handover"
+              ]
+            },
+            "utterance_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "reply_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "command_id": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "origin",
+            "utterance_id"
+          ]
+        },
+        "item": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "type": {
+              "const": "function_call"
+            },
+            "call_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "name": {
+              "const": "ask_agent"
+            },
+            "arguments": {
+              "type": "string"
+            },
+            "sage": {
+              "type": "object",
+              "properties": {
+                "origin": {
+                  "enum": [
+                    "model",
+                    "handover"
+                  ]
+                },
+                "utterance_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "reply_id": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "command_id": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "required": [
+                "origin",
+                "utterance_id"
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "type",
+            "call_id",
+            "name",
+            "arguments",
+            "sage"
+          ]
+        }
+      },
+      "required": [
+        "type",
+        "seq",
+        "response_id",
+        "sage",
+        "item"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "input_audio_buffer.speech_started"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "item_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "audio_start_ms": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "type",
+        "seq",
+        "item_id",
+        "audio_start_ms"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "input_audio_buffer.speech_stopped"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "item_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "audio_end_ms": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "type",
+        "seq",
+        "item_id",
+        "audio_end_ms"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "input_audio_buffer.committed"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "item_id": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "type",
+        "seq",
+        "item_id"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "response.output_item.added"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "response_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "item": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "id"
+          ]
+        }
+      },
+      "required": [
+        "type",
+        "seq",
+        "response_id",
+        "item"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "response.created"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "response": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "id"
+          ]
+        }
+      },
+      "required": [
+        "type",
+        "seq",
+        "response"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "response.done"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "response": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "id"
+          ]
+        }
+      },
+      "required": [
+        "type",
+        "seq",
+        "response"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "error"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "error": {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string",
+              "minLength": 1
+            },
+            "message": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "code",
+            "message"
+          ]
+        }
+      },
+      "required": [
+        "type",
+        "seq",
+        "error"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "response.output_audio.delta"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "response_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "item_id": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "type",
+        "seq",
+        "response_id",
+        "item_id"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "response.output_audio.done"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "response_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "item_id": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "type",
+        "seq",
+        "response_id",
+        "item_id"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "response.output_audio_transcript.delta"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "response_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "item_id": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "type",
+        "seq",
+        "response_id",
+        "item_id"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "response.output_audio_transcript.done"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "response_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "item_id": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "type",
+        "seq",
+        "response_id",
+        "item_id"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "conversation.item.input_audio_transcription.completed"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "item_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "transcript": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "seq",
+        "item_id",
+        "transcript"
+      ]
+    }
+  ]
+}

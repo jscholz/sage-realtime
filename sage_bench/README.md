@@ -1,0 +1,169 @@
+# Simulated phone
+
+Use the repo's Python environment with SciPy installed (`uv sync --extra bench`).
+Run from the repo root. Each invocation opens one session. JSON goes to stdout
+and a short table goes to stderr.
+
+```sh
+export SAGE_BENCH_TTS_VOICE=/path/to/voice.onnx
+export SAGE_BENCH_TTS_COMMAND="uvx --offline --from piper-tts piper"
+python -m sage_bench --scenario echo_only --url ws://127.0.0.1:18080/v1/realtime --echo raw
+python -m sage_bench --scenario double_talk_barge --echo cancelled > result.json
+python -m sage_bench --scenario meeting_handover --llm-url http://localhost:8000/v1 --model default
+```
+
+Sage needs sage.2 client assists. The default `cancelled` setting bypasses
+server AEC even when the simulated mic contains echo. Use `raw` to exercise
+server AEC on a server with echo cancellation available. The phone renders
+100 ms at a time, adds near-end speech, room reflections and noise, then sends
+the mic block. A clear drops queued audio. Reflections from already played
+samples continue. Playback reports use cumulative played time per reply and
+a jittered, nondecreasing microphone sample index.
+
+## Scenarios
+
+Pass a [built-in](scenarios/) name or a JSON path to `--scenario`.
+Copy a JSON file to customize it. All times are seconds except `jitter_ms`.
+`--seconds` overrides the run length, including time for the last answer.
+
+| Name | Exercise |
+| --- | --- |
+| echo_only | Inject a long answer three seconds in and listen for false cuts. |
+| double_talk_barge | Start speaking two seconds into playout. |
+| meeting_handover | Grant on wake, delegate, then speak three unrelated lines during the 24 s wait. The result should be spoken on arrival. |
+| followup_attention | Address the assistant once and ask again inside the attention window. |
+| call_always | Ask two questions with unrestricted speech. |
+
+- Each line has `text`. Supply a matching `wav` relative to the JSON file or
+  synthesize the text locally before the session starts. The bench downmixes
+  and resamples to 24 kHz and plays the full clip at its natural duration.
+  `--tts-command` and `--tts-voice` override the environment variables above.
+  The default command is `piper`. It receives text on stdin and arguments
+  `-m VOICE -f OUTPUT.wav`. Set `voice` on a line to override the model.
+  WAVs are cached under `~/.cache/sage_bench` by text, voice and command.
+  For another provider pass `tts=` to `run` with a `synthesize(text, voice)`
+  method returning mono float32 at 24 kHz. Scripted CPU tests use `TestTone`.
+- Set one of `at`, `after_start` (from first played sample) or `after_reply`
+  (from completion and queue drain). Relative triggers use the one-based
+  `reply` number, default 1. An unmet trigger leaves the line unscheduled.
+- `settings` includes `speak`, `names`, `attention_s`, `interrupt_response`
+  and `input.echo`. Sage runs client Assist for `never` and emulates
+  `when_addressed` using `never` plus the configured wake names. Native
+  `when_addressed` requires hosted STT. The bench matches known text to
+  detected utterances by time and submits it through ExternalTranscripts
+  at audio end plus `transcript_delay` (default 0.25, override with
+  `--stt-delay`), or when the utterance ID arrives if later. No STT is needed.
+- Each line's scripted `decision` defaults to `leave`. Use `answer` for
+  attention or `delegate` for handover. With `--llm-url`, Assist sends
+  transcript context to that OpenAI-compatible base URL using `--model`
+  and optional `--llm-key-env NAME`. The agent still uses `agent.answer` and
+  `agent.delay` for each ask_agent call.
+- `acoustics.mode` is `none`, `synthetic` or `measured`. Set linear `gain`,
+  additional device `delay`, and `jitter_ms` (uniform offsets up to ±100 ms
+  in the examples). Noise is present in all modes.
+
+## Private measured path
+
+Use synchronized mic and played-reference WAVs. Select a stretch with
+speaker audio and no near-end speech. Include enough variation to excite the
+room. The estimator fits a regularized 600 ms impulse response at 24 kHz,
+including any existing device lag. Keep recordings and IRs outside the repo.
+
+```sh
+python -m sage_bench --estimate ~/private/mic.wav ~/private/reference.wav ~/private/room.npy --start 5 --stop 20
+python -m sage_bench --scenario echo_only --ir ~/private/room.npy
+```
+
+The estimator refuses existing outputs and repository destinations. `--ir`
+sets measured mode with gain 1 and no extra delay. In JSON use
+`"acoustics": {"mode":"measured","path":"/absolute/path/room.npy","gain":1,"delay":0}`.
+
+## Another transport
+
+Implement [Transport](transport.py) and run
+`python -m sage_bench --transport bridge:Bridge --url ws://localhost:9000 --scenario call_always`.
+Or await `sage_bench.runner.run(sage_bench.scenario.load("call_always"), Bridge(url))`.
+This example bridge uses binary mono PCM16LE at 24 kHz for input and JSON
+with base64 audio for output. Translate the controls and event keys to suit
+your protocol. For WebRTC, resample at this boundary.
+
+```python
+import base64, json, numpy as np, websockets
+
+class Bridge:
+    def __init__(self, url):
+        self.url = url
+
+    async def connect(self, settings):
+        self.ws = await websockets.connect(self.url)
+        await self.send_control(dict(type="configure", settings=settings))
+
+    async def send_audio(self, pcm_int16, rate):
+        await self.ws.send(pcm_int16.astype("<i2").tobytes())
+
+    async def events(self):
+        async for message in self.ws:
+            event = json.loads(message)
+            if event["type"] == "audio":
+                event["pcm"] = np.frombuffer(base64.b64decode(event.pop("data")), "<i2")
+            yield event
+
+    async def send_playback(self, reply_id, played_ms, at_sample, queued_ms):
+        await self.send_control(dict(type="played", reply_id=reply_id, played_ms=played_ms,
+                                     at_sample=at_sample, queued_ms=queued_ms))
+
+    async def answer_call(self, call_id, text):
+        await self.send_control(dict(type="answer", call_id=call_id, text=text))
+
+    async def send_control(self, event):
+        await self.ws.send(json.dumps(event))
+
+    async def close(self):
+        await self.ws.close()
+```
+
+Yield ordered dictionaries with a `type` and the following fields.
+
+| Type | Fields |
+| --- | --- |
+| audio | reply_id, pcm (mono int16 array) |
+| transcript | reply_id, delta |
+| done | reply_id, reason (completed/interrupted/cancelled), optional text, cause, evidence and source.call_id |
+| result | reply_id, call_id for early result attribution |
+| utterance_start / utterance_end | utterance_id, started_seq (one-based second), ended_seq on end |
+| call | call_id, query |
+| held / dropped | held_id, reason on drop (granted or replaced) |
+| cleared | optional reason, flush the speaker queue |
+
+Echo scenarios use a `sage.inject` control with query and content. Bridges
+must translate it to their own reply trigger. Bridges own their wake logic.
+
+## Reading a run
+
+A false interrupt is a clear with no scheduled speech in the preceding
+second. Attempts count lines starting during playback. A clear during that
+line or up to one second later counts as a catch. Compare played and generated
+seconds separately from transcript completion, which checks completed status
+and delta agreement with final text when supplied. A completed generation
+can still lose queued audio.
+
+Latencies are seconds. First audio is measured at receipt after each line
+and before the next line. Decision latency runs from external transcript
+submission to the supervisor decision. The JSON `decisions` list includes
+each Assist decision, its reason and query, the utterance ID and text, and
+seconds since submission (null if no transcript was submitted). This includes
+grants and holds, which are excluded from `decision_latency`.
+Handover latency links an agent
+answer to its first played result sample by call ID. Missing audio gives JSON null.
+Cut evidence is included when supplied by the server.
+
+Add an `expect` object to check integer metrics with `_min` or `_max`.
+The CLI prints every failed check and exits nonzero. All built-ins require
+played audio (`replies_min`) and zero false interrupts. A transcript alone
+fails with `no reply audio`. The attention scenario requires two grants.
+The meeting requires one grant, exactly one call, three lines fully
+inside the 24 s wait (`waiting_lines_min`) and result playout within
+two seconds of answer arrival (`handover_spoken_within_s`).
+
+Run `python tests/test_sage_bench.py` for the localhost CPU tests. The
+optional private capture test estimates the echo path in memory.

@@ -1,0 +1,16 @@
+.git
+.venv
+weights
+logs
+runs
+**/__pycache__
+service.json
+*.local.json
+.env
+*.env
+!*.env.example
+**/service.json
+**/*.local.json
+**/.env
+**/*.env
+!**/*.env.example

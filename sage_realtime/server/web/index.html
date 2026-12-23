@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sage Realtime</title>
+<meta name="description" content="A full-duplex voice and camera conversation model you can interrupt — research demo.">
+<link rel="stylesheet" href="static/style.css?v=25">
+</head>
+<body>
+<div class="app">
+  <header>
+    <div class="brand"><span class="dot" id="dot"></span><h1 id="name">Sage Realtime</h1></div>
+    <span id="pill" class="pill wait">Connecting…</span>
+    <span class="grow"></span>
+    <span id="load" class="load"></span>
+    <span id="timer" class="timer"></span>
+  </header>
+
+  <main>
+    <section class="conversation">
+      <div id="log" class="log">
+        <div class="welcome" id="welcome">
+          <h2>A voice model that listens while it talks.</h2>
+          <p>This is a full-duplex conversation model: it hears you continuously, answers in its own voice, can be interrupted mid-sentence, and can look through your camera. Questions it can't answer itself it hands to a second, larger model — you'll see the request appear here.</p>
+          <div class="tries">
+            <span class="try">“Hold up some fingers — how many?”</span>
+            <span class="try">Interrupt it mid-sentence</span>
+            <span class="try">“Can you look up …?”</span>
+            <span class="try">“Write me a four-line poem about …”</span>
+            <span class="try">“Be quiet for a bit” — then “you can talk again”</span>
+          </div>
+          <p class="hint">Press <b>Start</b> and allow the microphone. Nothing is recorded unless you switch on “Keep a log” in Settings.</p>
+        </div>
+      </div>
+      <form id="typed" class="composer" hidden><input id="text" type="text" placeholder="…or type a message" autocomplete="off"><button class="ghost">Send</button></form>
+    </section>
+
+    <aside>
+      <div class="card stage">
+        <video id="preview" autoplay muted playsinline hidden></video>
+        <div class="orb" id="orb"><div class="ring" id="ring"></div><span id="orbText">Ready</span></div>
+        <p id="state" class="state">Checking the service…</p>
+        <button id="talk" class="primary" disabled>Start</button>
+        <label class="toggle" id="cameraSwitch" hidden><input type="checkbox" id="camera"><span class="track"></span><span>Camera</span></label>
+      </div>
+
+      <details class="card" open>
+        <summary>Devices</summary>
+        <label>Microphone<select id="micSelect"><option value="">Default microphone</option></select></label>
+        <label id="camRow">Camera<select id="camSelect"><option value="">Default camera</option></select></label>
+        <p class="fine">Names appear once the browser has been allowed to use them.</p>
+      </details>
+
+      <details class="card" open>
+        <summary>Assists <span class="fine inline">— help from the server; switch any of them off</span></summary>
+        <label class="toggle assist" data-tip="When you stop speaking and have had no reply, the server raises the model's own score for 'speak' for the next three seconds. The model still chooses its words. Why: left alone, this model often stays silent after a clear question, especially with the camera on.">
+          <input type="checkbox" id="nudge" checked><span class="track"></span><span>Answer nudge</span><span class="q">?</span></label>
+        <label class="toggle assist" data-tip="While its reply is playing, quiet speech picked up by the microphone is treated as its own voice coming back, not as you. This runs on the server, on top of the browser's echo cancellation (in Settings), which subtracts the reply from the microphone signal before it is sent; the guard catches the echo the browser leaves behind. Why: without headphones the model hears itself, and has been seen answering its own echo ('I'm still here… I'm still here').">
+          <input type="checkbox" id="echo" checked><span class="track"></span><span>Echo guard</span><span class="q">?</span></label>
+        <label class="toggle assist" data-tip="Speaking while it talks stops it: clear speech ends the reply at once, and talking over the last words of a reply cuts the rest. Why: this model rarely gives way by itself, even with headphones; it has talked over people for 8–11 seconds. Off = only the model decides when to stop.">
+          <input type="checkbox" id="barge" checked><span class="track"></span><span>Voice interrupts it</span><span class="q">?</span></label>
+        <label class="toggle assist" data-tip="The backend LLM reads what you say (as text, about three seconds after you stop) and can make the voice model hand a question over, or keep it silent after 'be quiet'. Why: on its own this model handed over 3 of 8 questions it should have, and would not stay quiet. Cost: a second decider, a delay, and a dependence on the transcript.">
+          <input type="checkbox" id="supervisor" checked><span class="track"></span><span>Supervisor</span><span class="q">?</span></label>
+        <label class="toggle assist" data-tip="When the voice model has already answered and the supervisor would hand the question over, the backend LLM checks the answer instead: silent if it is right, a short correction if not. Careful: the backend LLM may think first (about 1.4 s; caught every wrong answer in a 60-question test). Off = fast (about 0.4 s), but it let 7 of 30 wrong answers through.">
+          <input type="checkbox" id="checkThink" checked><span class="track"></span><span>Careful answer checks</span><span class="q">?</span></label>
+        <p class="fine">Apply from the next conversation.</p>
+      </details>
+
+      <details class="card">
+        <summary>Settings</summary>
+        <label>Voice<select id="voice"><option value="">Default</option></select></label>
+        <div id="precisionRow" hidden>
+          <label>Precision
+            <select id="precision"><option value="16">Full (16-bit): best sound</option><option value="8">8-bit: more people at once</option></select></label>
+          <p class="fine" id="precisionNote">Changing it reloads the model for everyone (a few seconds), and only while nobody is talking.</p>
+        </div>
+        <label>End of a reply
+          <select id="tail"><option value="">A second at a time (smoother)</option><option value="oneshot">All at once</option></select></label>
+        <label>Camera frames
+          <select id="frameEvery"><option value="1">One per second</option><option value="2">Every 2 seconds</option><option value="3">Every 3 seconds</option></select></label>
+        <label class="toggle assist" data-tip="Logging is enabled for agent debugging purposes.">
+          <input type="checkbox" id="record"><span class="track"></span><span>Keep a log</span><span class="q">?</span></label>
+        <p class="fine">If it seems to answer itself or misses you in a noisy room, try headphones.</p>
+        <label class="check" title="Overrides browser echo cancellation. Requires the server aec extra."><input type="checkbox" id="raw"> Raw mic (server cancels)</label>
+        <label class="check" title="Done by your browser before the sound is sent: it subtracts what the speaker is playing from the microphone. The Echo guard (under Assists) works on the server, on whatever echo is left."><input type="checkbox" id="aec" checked> Browser echo cancellation</label>
+        <label class="check"><input type="checkbox" id="ns" checked> Browser noise suppression</label>
+        <label class="check"><input type="checkbox" id="agc" checked> Browser automatic gain</label>
+        <p class="fine">Apply from the next conversation.</p>
+      </details>
+
+      <details class="card">
+        <summary>Under the hood</summary>
+        <dl id="facts"></dl>
+      </details>
+
+      <div class="card actions">
+        <button id="copy" class="ghost" disabled>Copy transcript</button>
+        <p class="fine" id="notice"></p>
+      </div>
+    </aside>
+  </main>
+</div>
+<script src="static/app.js?v=31"></script>
+</body>
+</html>

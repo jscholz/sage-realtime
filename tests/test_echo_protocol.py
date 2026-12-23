@@ -1,0 +1,327 @@
+"""CPU websocket replay with the real Silero gate and scripted generation."""
+from importlib.util import find_spec
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import numpy as np
+
+from acoustics import speech, microphone, rms
+from trace_harness import Scenario, Second, Service, Session, replay, engine
+from sage_assist import Assist
+from sage_realtime.gate import InputGate
+from sage_realtime.echo import EchoCanceller, Playback
+
+
+def update(mode, **extra):
+    return dict(type="session.update", session=dict(sage=dict(input=dict(echo=mode), **extra)))
+
+
+def test_settings():
+    for available in [True, False]:
+        steps = [Second(controls=(update("unknown"), update("raw"))),
+                 Second(controls=(update("cancelled", mute=True), dict(type="session.update", session=dict(sage={}))))]
+        with patch("sage_realtime.echo.available", return_value=available):
+            events = replay(Scenario(steps, assists="client"), "/v1/realtime")
+        caps = events[0]["session"]["sage"]["capabilities"]
+        assert ("echo_cancel" in caps) == available and "playback_ack" in caps
+        settings = [e["session"]["sage"] for e in events if e["type"] == "session.updated"]
+        assert settings[0]["input"]["echo"] == "cancelled"
+        assert settings[-1]["input"]["echo"] == ("raw" if available else "cancelled")
+        assert not settings[-1]["mute"]
+        assert [e["error"]["code"] for e in events if e["type"] == "error"] == ["unsupported_sage_setting"]*(3-available)
+
+
+def test_reports():
+    clock = Playback(24000)
+    assert clock.playing is None
+    clock.feed_reference("r", np.zeros(24000))
+    good = dict(reply_id="r", played_ms=500, at_sample=18000)
+    assert clock.note_playback(good) and clock.playing and clock.origin == 0
+    for fields in (dict(reply_id="old"), dict(played_ms=100), dict(at_sample=100),
+                   dict(at_sample=-1), dict(queued_ms=-1), dict(played_ms="1")):
+        assert not clock.note_playback(dict(good, **fields))
+    assert not clock.note_playback(dict(good, at_sample=24001))
+    clock.cursor = 30000
+    assert clock.playing is False
+    end = dict(good, played_ms=1000, at_sample=30000)
+    assert clock.note_playback(dict(end, queued_ms=10)) and clock.playing
+    clock.cursor += 240
+    assert clock.playing is False
+    assert clock.note_playback(end) and not clock.playing
+    assert clock.note_playback(dict(end, queued_ms=5000))
+    clock.cursor = 66001
+    assert clock.playing is None
+    assert clock.note_playback(dict(good, at_sample=clock.cursor))
+    assert clock.playing
+    clock.feed_reference("next", np.zeros(24000))
+    assert not clock.note_playback(end) and clock.playing is None
+    fresh = dict(good, reply_id="next", played_ms=10, at_sample=clock.cursor)
+    assert clock.note_playback(fresh)
+    clock.flush()
+    clock.feed_reference("third", np.zeros(24000))
+    assert clock.note_playback(fresh) and not clock.note_playback(fresh)
+    assert clock.playing is None
+
+
+def test_native_failure():
+    steps = [Second(controls=(update("raw"), dict(type="session.update", session=dict(sage={}))))]
+    with patch("sage_realtime.echo.EchoCanceller.__init__", side_effect=RuntimeError("native failure")):
+        events = replay(Scenario(steps, assists="client"), "/v1/realtime")
+    assert [e["error"]["code"] for e in events if e["type"] == "error"] == ["unsupported_sage_setting"]
+    assert [e["session"]["sage"]["input"]["echo"] for e in events if e["type"] == "session.updated"][-1] == "cancelled"
+
+
+def test_tail_clock():
+    # Force reports to disagree with the wall clock in both directions.
+    for played, delay, expected in [(100, .1, False), (50, 1, True)]:
+        seen = []
+        original = Session.step_g
+
+        def step(session, samples, **kwargs):
+            seen.append(kwargs["playing"])
+            return (yield from original(session, samples, **kwargs))
+
+        report = dict(type="sage.playback", reply_id="item_1", played_ms=played, at_sample=48000)
+        steps = [Second("speak", "Ending", end_of_turn=True, audio=(.1,)*2400, speech_done=False),
+                 Second(user_speaking=True, delay=delay, controls=(report,))]
+        with patch.object(Session, "step_g", step):
+            events = replay(Scenario(steps, assists="client"), "/v1/realtime")
+        assert seen == [False, expected]
+        done, = [e for e in events if e["type"] == "sage.reply.done"]
+        assert (done.get("cause") == "talked_over_tail") == expected
+        if expected:
+            assert done["evidence"]["playout_offset_ms"] == 1000 - played
+            assert done["evidence"]["playout_offset_reports"] == 1
+
+
+def test_hosted_audio():
+    observe = Assist.observe_audio
+    for endpoint, rate, dtype, scale in [("/v1/realtime", 24000, "<i2", 32768), ("/ws", 16000, "<f4", 1)]:
+        captured = []
+
+        def record(assist, pcm):
+            captured.append(np.frombuffer(pcm, dtype=dtype) / scale)
+            observe(assist, pcm)
+
+        far = speech("charcoal", 5, rate)
+        mic = microphone(np.pad(far, (rate//5, 0)), np.zeros(4*rate), rate)
+        steps = [Second("speak", "A reply", audio=speech("charcoal", 5), controls=(update("raw"),))]
+        steps.extend(Second(mic=x) for x in np.split(mic, 4))
+        with patch.object(Assist, "observe_audio", record):
+            replay(Scenario(steps), endpoint)
+        cleaned = np.concatenate(captured)
+        assert len(cleaned) == 5*rate
+        assert rms(cleaned[-2*rate:]) < .1 * rms(mic[-2*rate:])
+
+
+def speech_gate():
+    path = Path("weights/vad/silero_vad.onnx")
+    if not path.exists():
+        path = Path(find_spec("silero_vad").origin).parent / "data/silero_vad.onnx"
+    return InputGate(str(path))
+
+
+def test_double_talk():
+    """Exercise AEC3 and the CPU barge gate on the first second of speech."""
+    session = SimpleNamespace(rt=SimpleNamespace(gate=speech_gate()), barge_in=True, use_gate=True,
+                              echo_rms=.015, thinker=SimpleNamespace(turn_ended=False))
+    for rate in (16000, 24000):
+        ref = speech("charcoal", 8, rate)
+        for delay, onset in ((.36, 5), (.03, 2), (.055, 2), (.08, 2)):
+            echo = microphone(ref, np.zeros_like(ref), rate, delay=delay)
+            voice = speech("bread", 8, rate, offset=.7)[onset*rate:(onset+1)*rate]
+            for db in (0, -5, -10):
+                aec = EchoCanceller(rate)
+                for i in range(onset+1):
+                    span = slice(i*rate, (i+1)*rate)
+                    far = echo[span]
+                    near = voice * (rms(far) / rms(voice) * 10**(db/20)) if i == onset else 0
+                    raw = far + near
+                    aec.feed_reference("r", ref[span], rate)
+                    clean = aec.process(raw, (span.start, span.stop))
+                    if onset == 2:
+                        # Hold cancellation at 5 dB, preserving the independent voice.
+                        clean = far * 10**(-5/20) + near
+                    evidence = aec.levels(clean, raw)
+                    if i == onset or db == 0:
+                        print(rate, delay, db, i, evidence["coherence"], evidence["margin_db"], evidence["near_end"])
+                    if i != onset or db != -10:
+                        assert evidence["near_end"] == (i == onset), evidence
+                audio = np.interp(np.arange(16000)*rate/16000, np.arange(rate), clean)
+                _, _, _, barged = engine.Session.gate_input(session, audio, True, evidence["near_end"])
+                if db == -10:
+                    print("best effort -10 dB", rate, delay, "barged", barged)
+                else:
+                    assert barged
+
+
+def test_short_onset():
+    session = SimpleNamespace(use_gate=True, barge_in=True, echo_rms=.015, tail_open=False,
+                              thinker=SimpleNamespace(turn_ended=False), rt=SimpleNamespace())
+    for ms, probability, level, near, expected in [
+        (72, .996, .030, True, True),
+        (128, .912, .031, True, True),
+        (72, .95, .030, True, False),
+        (32, .966, .030, True, False),
+        (72, .996, .012, True, False),
+        (128, .89, .031, True, False),
+        (128, .996, .050, False, False),
+        (128, .996, .050, None, False),
+        (200, .90, .012, True, True),
+    ]:
+        session.rt.gate = lambda audio: SimpleNamespace(audio=audio, speech=True, probability=1.,
+                                                       longest_ms=ms, plain_ms=ms, plain_probability=probability)
+        samples = np.full(16000, level)
+        assert engine.Session.gate_input(session, samples, True, near)[-1] == expected
+        session.thinker.turn_ended = True
+        assert not engine.Session.gate_input(session, samples, True, near)[-1]
+        session.thinker.turn_ended = False
+
+
+def test_raw_tail():
+    process = EchoCanceller.process
+
+    def leak(aec, samples, span):
+        process(aec, samples, span)
+        return samples * 10**(-5/20) if not talk else samples
+
+    for talk in (False, True):
+        reply = speech("charcoal", 2)
+        mic = 1.1 * speech("bread", 1) if talk else reply[:24000]
+        steps = [Second("speak", "Ending", end_of_turn=True, audio=reply, speech_done=False,
+                        controls=(update("raw"),)), Second(mic=mic, user_speaking=True)]
+        with patch.object(EchoCanceller, "process", leak):
+            events = replay(Scenario(steps, assists="client"), "/v1/realtime")
+        done, = [e for e in events if e["type"] == "sage.reply.done"]
+        assert (done.get("cause") == "talked_over_tail") == talk
+
+
+def test_final_audio_interrupt():
+    original = Session.step_g
+
+    def step(session, *args, **kwargs):
+        unit = yield from original(session, *args, **kwargs)
+        unit.gate["plain_probability"] = probability
+        return unit
+
+    # The final 840 ms is generated on the same step as the first
+    # 72 ms of voice. Also exercise audio still playing after reply.done.
+    for closing, clean, coherence, probability, ms, near, minimum, expected in [
+        (True, .042672, .2189, .973, 72, True, .3, True),
+        (True, .042672, .2189, .5, 72, True, .3, False),
+        (True, .018734, .655, .973, 72, False, .3, False),
+        (False, .110251, .2929, 1., 552, True, .3, True),
+        (False, .110251, .2929, 1., 552, False, .3, False),
+        (False, .031177, .6614, 1., 552, True, .3, False),
+        (False, .110251, .2929, .8, 552, True, .3, False),
+        (False, .117534, .0841, 1., 1000, True, 0., True),
+        (False, .099888, .2962, 1., 232, True, 0., True),
+    ]:
+        levels = dict(aec=True, clean_rms=clean, coherence=coherence, near_end=near)
+        report = dict(type="sage.playback", reply_id="item_1", played_ms=840, at_sample=48000)
+        first = Second("speak", "Answer", end_of_turn=not closing, speech_done=not closing,
+                       audio=(.1,) * 24000, controls=(update("raw"),))
+        last = Second("speak" if closing else "listen", end_of_turn=closing, audio=(.1,) * 20160,
+                      mic=np.full(24000, clean), user_speaking=True, plain_ms=ms, controls=(report,))
+        with (
+            # Only 160 ms is already queued. The closing step would add 840 ms.
+            patch.dict(Service.cfg, tail_min_remaining_s=minimum),
+            patch.object(Session, "step_g", step),
+            patch.object(EchoCanceller, "prepare_levels", return_value=lambda playing: levels if playing else {}),
+            patch.object(EchoCanceller, "process", Playback.process),
+        ):
+            events = replay(Scenario([first, last], assists="client"), "/v1/realtime")
+        created, = [e for e in events if e["type"] == "response.created"]
+        done, = [e for e in events if e["type"] == "sage.reply.done"]
+        cuts = [e for e in events if e["type"] == "output_audio_buffer.cleared"]
+        assert [e["response_id"] for e in cuts] == ([created["response"]["id"]] if expected else [])
+        if closing and expected:
+            assert done["cause"] == "talked_over_tail" and done["evidence"]["plain_ms"] == ms
+            assert sum(e["type"] == "response.output_audio.delta" for e in events) == 1
+        else:
+            assert done["reason"] == "completed"
+
+
+def test_interrupts():
+    gate = speech_gate()
+    original, detect = Session.step_g, engine.Session.gate_input
+
+    def step(session, samples, **kwargs):
+        session.rt.gate = gate
+        session.use_gate, session.echo_rms = True, .015
+        session.barge_in = True
+        _, evidence, speaking, barged = detect(session, samples, kwargs["playing"], kwargs.get("near_end"))
+        scripted = session.rt.steps[0]
+        scripted.user_speaking, scripted.plain_ms = speaking, evidence["plain_ms"]
+        unit = yield from original(session, samples, **kwargs)
+        unit.gate = evidence
+        if barged:
+            unit.interrupted, unit.forced = True, "barge-in"
+        return unit
+
+    for endpoint, rate in [("/v1/realtime", 24000), ("/ws", 16000)]:
+        for mode, talk, leak in [("raw", False, False), ("cancelled", False, False), ("raw", True, False),
+                                 ("raw", False, True), ("raw", True, True)]:
+            reply = speech("charcoal", 5)
+            near = speech("bread", 4, rate, offset=.9)
+            near[:(2 if talk else 4)*rate] = 0
+            if leak:
+                near *= .5
+            mic = microphone(np.pad(speech("charcoal", 5, rate), (rate//5, 0)), near, rate)
+            # Hold cancellation at 5 dB for the first three playback seconds.
+            # Keep the independent speaker at the microphone level.
+            process = EchoCanceller.process
+
+            def partial(aec, samples, span):
+                clean = process(aec, samples, span)
+                if leak and rate <= span[0] < 4*rate:
+                    voice = near[span[0]-rate:span[1]-rate]
+                    return voice + (samples-voice) * 10**(-5/20)
+                return clean
+
+            steps = [Second("speak", "A long answer", audio=reply, speech_done=False, controls=(update(mode),))]
+            for i, block in enumerate(np.split(mic, 4)):
+                report = dict(type="sage.playback", reply_id="item_1", played_ms=800+i*1000,
+                              at_sample=(i+2)*rate, queued_ms=4200-i*1000)
+                steps.append(Second(mic=block, speech_done=i == 3, controls=(report,)))
+            with patch.object(Session, "step_g", step), patch.object(EchoCanceller, "process", partial):
+                events = replay(Scenario(steps, assists="client"), endpoint)
+            done, = [e for e in events if e["type"] == "sage.reply.done"]
+            assert not any(e["type"] in ("error", "sage.command") for e in events)
+            units = [e for e in events if e["type"] in ("unit", "sage.unit")]
+            assert units[-1]["client_samples"] == [4*rate, 5*rate]
+            print(endpoint, mode, talk, done)
+            if mode == "raw" and not talk:
+                if leak:
+                    evidence = [u["evidence"] for u in units[1:4]]
+                    assert all(not e["near_end"] and e["echo_guard"] for e in evidence)
+                    assert max(e["clean_rms"] for e in evidence) > .02
+                    print("5 dB leak", [e["clean_rms"] for e in evidence])
+                assert done["reason"] == "completed" and "cause" not in done
+                assert not any(e["type"] in ("interrupt", "output_audio_buffer.cleared") for e in events)
+            else:
+                assert done["cause"] == "barge_in"
+                evidence = done["evidence"]
+                assert evidence == units[done["last_seq"] - 1]["evidence"]
+                assert evidence["aec"] == (mode == "raw")
+                assert evidence["playing"] and evidence["playing_source"] == "report"
+                assert evidence["plain_ms"] >= 200 and evidence["plain_probability"] >= .9
+                assert evidence["speech_probability"] > 0 and not evidence["echo_guard"]
+                assert (evidence["raw_rms"] != evidence["clean_rms"]) == (mode == "raw")
+                if talk:
+                    assert evidence["near_end"] and 0 <= evidence["echo_fraction"] <= 1
+                    assert done["last_seq"] == 4 if leak else done["last_seq"] >= 4
+
+
+if __name__ == "__main__":
+    test_settings()
+    test_native_failure()
+    test_reports()
+    test_tail_clock()
+    test_hosted_audio()
+    test_short_onset()
+    test_raw_tail()
+    test_final_audio_interrupt()
+    test_double_talk()
+    test_interrupts()

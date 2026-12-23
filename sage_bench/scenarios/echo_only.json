@@ -1,0 +1,30 @@
+{
+  "seconds": 24,
+  "settings": {
+    "speak": "always",
+    "input": {
+      "echo": "cancelled"
+    },
+    "interrupt_response": true
+  },
+  "lines": [],
+  "agent": {
+    "answer": "The meeting starts at noon.",
+    "delay": 1
+  },
+  "acoustics": {
+    "mode": "synthetic",
+    "gain": 0.6,
+    "delay": 0.16,
+    "jitter_ms": 100
+  },
+  "inject": {
+    "at": 3,
+    "query": "Explain the steps for making bread.",
+    "content": "Start by measuring the flour and water. Mix them together in a large bowl. Leave the dough to rest for half an hour before folding it gently. Cover the bowl and leave it somewhere warm until the dough doubles in size."
+  },
+  "expect": {
+    "replies_min": 1,
+    "false_interrupts_max": 0
+  }
+}

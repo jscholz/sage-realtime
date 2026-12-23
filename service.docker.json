@@ -1,0 +1,18 @@
+{
+ "name": "Sage Realtime",
+ "weights": "/weights",
+ "host": "0.0.0.0",
+ "port": 18080,
+ "store": "/logs",
+ "assist": {
+  "llm": {
+   "base_url": "http://host.docker.internal:8000/v1",
+   "model": "default"
+  },
+  "whisper": {
+   "model": "/weights/ears/whisper-large-v3-turbo-ct2",
+   "device": "cpu",
+   "compute_type": "int8"
+  }
+ }
+}

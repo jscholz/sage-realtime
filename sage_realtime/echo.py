@@ -1,0 +1,444 @@
+"""Per-stream render clock and optional WebRTC AEC3. All positions are mic samples."""
+from collections import deque
+from statistics import median
+
+import numpy as np
+
+
+def levels(clean, raw=None):
+    """Microphone levels before resampling and gating."""
+    def rms(samples):
+        return round(float(np.sqrt(np.mean(samples ** 2))), 6)
+
+    value = rms(clean)
+    return dict(clean_rms=value, raw_rms=value if raw is None else rms(raw), aec=raw is not None)
+
+
+def _gcc(raw, reference):
+    # LiveKit exposes only a delay setter. GCC-PHAT over valid offsets
+    # aligns the raw capture even when AEC removes the direct path.
+    if not np.any(reference) or not np.any(raw):
+        return np.zeros(len(reference) - len(raw) + 1)
+    n = 1 << (len(reference) - 1).bit_length()
+    cross = np.fft.rfft(reference, n) * np.fft.rfft(raw, n).conj()
+    corr = abs(np.fft.irfft(cross / (abs(cross) + 1e-7), n))
+    return corr[:len(reference) - len(raw) + 1][::-1]
+
+
+def _coherence(raw, reference, rate):
+    peaks = _gcc(raw, reference)
+    lag = peaks.argmax()
+    peak = float(peaks[lag])
+    start = len(reference) - len(raw) - lag
+    aligned = reference[start:start + len(raw)]
+
+    return _msc(raw, aligned, rate), peak, aligned
+
+
+def _msc(raw, aligned, rate):
+    # Welch MSC, 40 ms Hann windows with 50% overlap. Equal bin weights
+    # keep loud echo harmonics from masking a quieter second speaker.
+    width = rate // 25
+    window = np.hanning(width)
+
+    def spectrum(samples):
+        frames = np.lib.stride_tricks.sliding_window_view(samples, width)[::width // 2]
+        return np.fft.rfft(frames * window)[:, 12:161]  # 300–4000 Hz
+
+    x, y = spectrum(aligned), spectrum(raw)
+    power = (abs(x)**2).sum(axis=0) * (abs(y)**2).sum(axis=0)
+    msc = abs((x.conj() * y).sum(axis=0))**2 / (power + 1e-15)
+    return float(msc.mean())
+
+
+def _powers(samples):
+    # Phone speakers often have little output at voice fundamentals.
+    power = 2 * abs(np.fft.rfft(samples) / len(samples))**2  # 1 Hz bins
+    return np.array([np.mean(samples**2), power[80:300].sum(), power[300:600].sum()])
+
+
+def _measure(clean, raw, reference, rate):
+    coherence, peak, aligned = _coherence(raw, reference, rate)
+    # Integrate a 400 ms moving average of render power into the next
+    # second. A sample 100 ms before the boundary spills for 300 of
+    # 400 ms. Zero-pad to retain the same frequency bins and power scale.
+    width = rate * 4 // 10
+    tail = np.zeros_like(aligned)
+    tail[-width:] = aligned[-width:] * np.sqrt(np.arange(width) / width)
+    return coherence, peak, _powers(raw), _powers(aligned), _powers(clean), _powers(tail)
+
+
+def double_talk(clean, raw, reference, rate):
+    """Score an isolated second with the conservative startup prior."""
+    return DoubleTalk().score(*_measure(clean, raw, reference, rate))
+
+
+def _near_end(coherence, clean_rms, margin_db, *, quiet, cold, unknown=False, raw_rms=0., peak=1.):
+    if quiet:
+        return clean_rms > .02 and margin_db > 10
+    if coherence < .45 and not unknown:
+        # With <2 dB cancellation, even pure echo clears the 4 dB
+        # startup margin (the prior is half the mic amplitude). Weak
+        # phase can mean timing jitter too. Require a loud survivor or
+        # strong excess over learned loss before trusting a pass-through.
+        if clean_rms < .006:
+            return False
+        if clean_rms >= .8 * raw_rms:
+            return (clean_rms > .04 and margin_db > 4) or (not cold and margin_db > 7)
+        # Before training, the mic prior counts the speaker as echo too.
+        # A loud mic with little phase correlation can be double talk even
+        # when AEC heavily attenuates the onset. Keep the clean floor.
+        weak_echo = cold and raw_rms >= .04 and peak < .07
+        return margin_db > 4 or weak_echo
+    if coherence >= .70:
+        # A quieter second speaker can leave high coherence. Require a
+        # large excess over the trained residual in this narrow range.
+        return not cold and coherence < .75 and clean_rms > .006 and margin_db > 15
+    # The startup mic prior gives uncancelled speech about 6 dB
+    # of headroom. A trained model can demand a larger excess.
+    if cold:
+        # Moderately coherent and nothing learned yet: mostly unconverged echo (GPU meeting run: clean .031,
+        # coherence .66, margin 5.5, nobody talking). Real early barge-ins measured coherence < .45.
+        return clean_rms > .04 and margin_db > 7
+    return (clean_rms >= .006 and margin_db > 10) or (clean_rms > .02 and margin_db > 7)
+
+
+class DoubleTalk:
+    def __init__(self):
+        self.loss = None
+        self.tail = 0.
+        self.speech_level = 0.     # clean level of the previous second if it was near-end speech, else 0
+
+    def score(self, coherence, peak, mic, render, residual, next_tail, *, unknown_power=None):
+        cold = self.loss is None
+        quiet = unknown_power is None and render[0] < .01**2
+        if quiet:
+            # Without training use a conservative unity gain on render
+            # and its tail. The mic itself may now be entirely speech.
+            predicted = (1. if cold else self.loss) * (render + self.tail)
+        else:
+            predicted = mic * .25 if cold else self.loss * render
+        if cold and unknown_power is not None:
+            # Cap the startup mic prior by ALL available render energy.
+            # This still allows a loud independent voice to clear 7 dB.
+            predicted[0] = min(predicted[0], .25 * unknown_power)
+        self.tail = next_tail
+        predicted = np.maximum(predicted, .002**2)
+        margins = 10 * np.log10(np.maximum(residual, 1e-12) / predicted)
+        band = int(np.argmax(np.where(residual >= .004**2, margins, -np.inf)))
+        near = _near_end(coherence, np.sqrt(residual[0]), margins[band], quiet=quiet,
+                         cold=cold, unknown=unknown_power is not None, raw_rms=np.sqrt(mic[0]), peak=peak)
+        clean = float(np.sqrt(residual[0]))
+        # Continuity: speech that was near-end last second and goes on at a similar level is still near-end, even
+        # when the reference changes state under it (a reply ending switched the rule and split a question in two).
+        if not near and self.speech_level and clean >= max(.02, .5 * self.speech_level):
+            near = True
+        self.speech_level = clean if near else 0.
+        if not quiet and unknown_power is None and coherence >= (.70 if cold else .80):
+            observed = residual / np.maximum(render, .002**2)
+            self.loss = observed if cold else .7 * self.loss + .3 * observed
+        return dict(coherence=round(coherence, 4), echo_fraction=round(coherence, 4),
+                    phase_peak=round(peak, 4), near_end=bool(near),
+                    residual_band=("full", "80-300", "300-600")[band],
+                    predicted_residual_rms=round(float(np.sqrt(predicted[band])), 6),
+                    margin_db=round(float(margins[band]), 2))
+
+
+def available():
+    try:
+        from livekit import rtc
+        return hasattr(rtc, "AudioProcessingModule")
+    except (ImportError, OSError):
+        return False
+
+
+class Playback:
+    def __init__(self, rate):
+        self.rate = rate
+        self.cursor = self.length = self.origin = 0
+        self.reply_id = self.report = None
+        self.flushed = None
+        self.offsets = []
+        self.shift = self.estimate = 0
+
+    def offset_evidence(self, reply_id):
+        if reply_id != self.reply_id or not self.offsets:
+            return {}
+        return dict(playout_offset_ms=round(median(self.offsets) * 1000 / self.rate, 3),
+                    playout_offset_reports=len(self.offsets))
+
+    def _placement_shift(self):
+        return max(0, round(self.estimate - .16 * self.rate))
+
+    def feed_reference(self, reply_id, pcm, rate=24000):
+        if reply_id != self.reply_id:
+            self.shift = self._placement_shift()
+            self.offsets = []
+            self.reply_id, self.report = reply_id, None
+            self.origin, self.length = self.cursor + self.shift, 0
+        self.length += round(len(pcm) * self.rate / rate)
+
+    def _fresh(self, report):
+        return report and self.cursor - report["at_sample"] <= 1.5 * self.rate
+
+    def note_playback(self, report):
+        at = report.get("at_sample")
+        ms = report.get("played_ms")
+        queue = report.get("queued_ms", 0)
+        rid = report.get("reply_id")
+        if rid and rid == self.reply_id:
+            length, previous = self.length, self.report
+        elif self.flushed and rid == self.flushed[0]:
+            _, length, previous = self.flushed
+        else:
+            return False
+        if (type(at) is not int or not 0 <= at <= self.cursor + self.rate
+                or any(type(x) not in (int, float) or not 0 <= x < 2**31 for x in (ms, queue))
+                or ms > length * 1000 / self.rate + 1):
+            return False
+        # A stale high-water mark must not lock out a corrected playhead.
+        if previous and (at < previous["at_sample"] or
+                         (ms < previous["played_ms"] and self._fresh(previous))):
+            return False
+        if rid == self.reply_id:
+            self.report = dict(at_sample=at, played_ms=ms, queued_ms=queue)
+            self.offsets.append(at - self.origin + self.shift - ms * self.rate / 1000)
+        else:
+            self.flushed = None
+        return True
+
+    @property
+    def playing(self):
+        if self._fresh(self.report):
+            age = self.cursor - self.report["at_sample"]
+            elapsed = max(0, age) * 1000 / self.rate
+            played = round((self.report["played_ms"] + elapsed) * self.rate / 1000)
+            return self.report["queued_ms"] > elapsed or played < self.length
+        return None  # Dialogue falls back to its send-time estimate.
+
+    @property
+    def remaining_s(self):
+        """Seconds of the current reply the client has not played yet (from its reports), or None."""
+        if self._fresh(self.report):
+            age = self.cursor - self.report["at_sample"]
+            elapsed = max(0, age) * 1000 / self.rate
+            played_ms = self.report["played_ms"] + elapsed
+            return max(0., self.length * 1000 / self.rate - played_ms, self.report["queued_ms"] - elapsed) / 1000
+        return None
+
+    def flush(self):
+        if self.reply_id:
+            self.flushed = (self.reply_id, self.length, self.report)
+            self.offsets = []
+        self.reply_id = self.report = None
+        self.length = self.origin = 0
+
+    def process(self, mic, client_sample_range):
+        self.cursor = client_sample_range[1]
+        return mic
+
+
+class _RenderQueue:
+    """Bound both PCM and metadata even if capture stops altogether."""
+    def __init__(self, rate):
+        self.limit = 30 * rate
+        self.chunks = deque()
+        self.buffered = 0
+
+    def append(self, start, pcm):
+        if len(pcm) > self.limit:
+            start += len(pcm) - self.limit
+            pcm = pcm[-self.limit:].copy()
+        self.chunks.append((start, pcm))
+        self.buffered += len(pcm)
+        while self.buffered > self.limit or len(self.chunks) > 3000:
+            self.buffered -= len(self.chunks.popleft()[1])
+
+    def truncate(self, cutoff):
+        self.chunks = deque((pos, x[:cutoff-pos].copy()) for pos, x in self.chunks if pos < cutoff)
+        self.buffered = sum(len(x) for _, x in self.chunks)
+
+    def read(self, start, end):
+        far = np.zeros(end - start, np.float32)
+        for pos, pcm in self.chunks:
+            a, b = max(start, pos), min(end, pos + len(pcm))
+            if a < b:
+                far[a-start:b-start] = pcm[a-pos:b-pos]
+        while self.chunks and self.chunks[0][0] + len(self.chunks[0][1]) <= end:
+            self.buffered -= len(self.chunks.popleft()[1])
+        return far
+
+
+class EchoCanceller(Playback):
+    def __init__(self, rate=24000, delay_ms=180):
+        from livekit import rtc
+
+        super().__init__(rate)
+        self.frame = rtc.AudioFrame
+        self.delay_ms = delay_ms
+        self.delays = deque(maxlen=5)
+        self.confidence = 0.
+        self.max_lag = rate * 3 // 2
+        self.last_search = -rate
+        self.tap = 0
+        self.direct_path = False
+        self._reset_apm()
+        self.detector = DoubleTalk()
+        self.reference = np.zeros(self.max_lag, np.float32)
+        self.pending = np.empty(0, np.float32)
+        self.render_end = 0
+        # Share PCM, but keep the measurement clock independent of AEC
+        # placement so even a switch to a shorter route is observable.
+        self.sent = _RenderQueue(rate)
+        self.placed = _RenderQueue(rate)
+
+    def _placement_shift(self):
+        shift = super()._placement_shift()
+        # Preserve an adapted short path inside the AEC reset deadband.
+        if self.direct_path and shift <= .1 * self.rate:
+            return 0
+        return shift
+
+    def _reset_apm(self):
+        from livekit import rtc
+
+        self.apm = rtc.AudioProcessingModule(echo_cancellation=True, noise_suppression=False,
+                                             high_pass_filter=False, auto_gain_control=False)
+        # Only the delay remaining after placement belongs in the AEC hint.
+        shift = self.shift + self.tap
+        hint = round((self.estimate - shift) * 1000 / self.rate) if shift else self.delay_ms
+        self.apm.set_stream_delay_ms(hint)
+
+    def feed_reference(self, reply_id, pcm, rate=24000):
+        # Timestamp once at send time. Gaps and jittery playback reports
+        # must never shift previously scheduled audio.
+        same = reply_id == self.reply_id
+        previous_shift = self.shift + self.tap
+        if not same:
+            self.tap = 0
+            # The echo path belongs to the room and the device, not to the reply: keep the learned loss across
+            # replies (a model that splits an answer into several replies otherwise restarts "cold" each time,
+            # which let residual echo barge in near the end of one). Only the room tail is per reply.
+            self.detector.tail = 0.
+        offset = self.length if same else 0
+        super().feed_reference(reply_id, pcm, rate)
+
+        # AEC3 can retain the old delay even across long silences.
+        if not same and abs(self.shift - previous_shift) > .1 * self.rate:
+            self._reset_apm()
+        start = max(self.cursor + self.shift, self.render_end) if same else self.origin
+        if rate != self.rate:
+            pcm = np.interp(np.arange(self.length - offset) * rate / self.rate, np.arange(len(pcm)), pcm)
+        self.render_end = start + len(pcm)
+        if len(pcm):
+            self.sent.append(start - self.shift, pcm)
+            self.placed.append(start, pcm)
+
+    def flush(self):
+        super().flush()
+        cutoff = self.cursor + self.rate // 2
+        self.sent.truncate(cutoff)
+        self.placed.truncate(cutoff + self.shift)
+
+    @property
+    def chunks(self):
+        return self.placed.chunks
+
+    def _render(self, start, end):
+        return self.placed.read(start, end)
+
+    def process(self, mic, client_sample_range):
+        """Return complete 10 ms frames, retaining a partial append for the next call."""
+        start, self.cursor = client_sample_range
+        start -= len(self.pending)
+        mic = np.concatenate((self.pending, mic))
+        size = self.rate // 100
+        n = len(mic) // size * size
+        self.pending = mic[n:].copy()
+        far = self._render(start, start + n)
+        # Keep enough for one partial second, this append and the lag search.
+        history = self.reference[-(self.rate + self.max_lag):]
+        self.reference = np.concatenate((history, self.sent.read(start, start + n)))
+        if self.tap:
+            far = self.reference[-n-self.tap:-self.tap]
+        render = (far.clip(-1, 1) * 32767).astype('<i2')
+        capture = (mic[:n].clip(-1, 1) * 32767).astype('<i2')
+        for i in range(0, n, size):
+            block = slice(i, i + size)
+            self.apm.process_reverse_stream(self.frame(memoryview(render[block]), self.rate, 1, size))
+            frame = self.frame(memoryview(capture[block]), self.rate, 1, size)
+            self.apm.process_stream(frame)
+            capture[block] = frame.data
+        return capture.astype(np.float32) / 32768
+
+    def _estimate_delay(self, raw, wide):
+        # One mic second against 2.5 seconds of render. Require both a
+        # prominent phase peak and broadband coherence at the candidate.
+        peaks = _gcc(raw, wide)
+        threshold = max(.035, 9 * np.sqrt(np.mean(peaks**2)))
+        # Repeated syllables can give a slightly taller, incoherent peak.
+        for _ in range(2):
+            lag = int(peaks.argmax())
+            if peaks[lag] < threshold:
+                return
+            start = self.max_lag - lag
+            confidence = _msc(raw, wide[start:start + len(raw)], self.rate)
+            if confidence >= .25:
+                break
+            width = self.rate // 100
+            peaks[max(0, lag-width):lag+width] = 0
+        else:
+            return
+        self.delays.append((lag, confidence))
+        target = round(median(delay for delay, _ in self.delays))
+        if not self.confidence or abs(target - self.estimate) > .04 * self.rate:
+            self.estimate = target
+        self.confidence = median(score for _, score in self.delays)
+
+    def prepare_levels(self, clean, raw, remaining=0):
+        """Score a completed mic second, excluding subsequent buffered samples."""
+        end = len(self.reference) - remaining
+        wide = self.reference[end-len(clean)-self.max_lag:end]
+        base = levels(clean, raw)
+        detector = self.detector
+        energy = float(np.sum(wide**2))
+        loud = energy >= len(wide) * .006**2
+        now = self.cursor - len(self.pending) - remaining
+        if loud and now - self.last_search >= self.rate:
+            self.last_search = now
+            self._estimate_delay(raw, wide)
+        base.update(echo_delay_ms=round(self.estimate * 1000 / self.rate, 3) if self.confidence else None,
+                    echo_delay_confidence=round(self.confidence, 4))
+        radius = self.rate // 5
+        center = self.estimate if self.confidence else radius
+        # Include zero when the lower edge is within one Welch hop.
+        lo = 0 if center <= radius + self.rate // 50 else center - radius
+        hi = min(self.max_lag, center + radius)
+        ref = self.reference[end-len(clean)-hi:end-lo]
+        measurements = _measure(clean, raw, ref, self.rate)
+        if not self.shift and measurements[0] >= .70 and base["clean_rms"] < .18 * base["raw_rms"]:
+            self.direct_path = True
+        if not self.shift and not self.tap and self.estimate > .4 * self.rate:
+            # Bootstrap a long first reply from render history. Only the
+            # AEC read position changes. Queued samples and the detector
+            # clock stay fixed until placement takes over next reply.
+            self.tap = self._placement_shift()
+            self._reset_apm()
+            self.detector = DoubleTalk()
+        unknown_power = energy / len(raw) if loud and not self.confidence else None
+
+        # Realtime can enqueue several seconds before Dialogue knows
+        # playback state. Keep only measurements and the per-reply model.
+        # Diagnostic: the reference's own level over the scored second. Near zero while a reply is audibly
+        # playing means the reference is missing there (not merely misaligned).
+        render_rms = round(float(np.sqrt(np.mean(wide[-len(clean):] ** 2))), 6)
+
+        def resolve(playing):
+            if not playing:
+                return base
+            return dict(**base, render_rms=render_rms, **detector.score(*measurements, unknown_power=unknown_power))
+
+        return resolve
+
+    def levels(self, clean, raw, remaining=0):
+        return self.prepare_levels(clean, raw, remaining)(True)

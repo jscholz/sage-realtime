@@ -1,0 +1,53 @@
+{
+  "seconds": 42,
+  "settings": {
+    "speak": "never",
+    "names": [
+      "assistant"
+    ],
+    "attention_s": 12,
+    "input": {
+      "echo": "cancelled"
+    },
+    "interrupt_response": true
+  },
+  "lines": [
+    {
+      "at": 0,
+      "text": "Hey assistant, please check my calendar and tell me when our next meeting starts.",
+      "decision": "delegate"
+    },
+    {
+      "at": 10,
+      "text": "The cardboard rocket is ready for the parade."
+    },
+    {
+      "at": 16,
+      "text": "The figures on page two are final."
+    },
+    {
+      "at": 22,
+      "text": "We agreed on the budget yesterday."
+    }
+  ],
+  "agent": {
+    "answer": "The meeting starts at noon.",
+    "delay": 24
+  },
+  "acoustics": {
+    "mode": "none",
+    "gain": 0.6,
+    "delay": 0,
+    "jitter_ms": 100
+  },
+  "expect": {
+    "replies_min": 1,
+    "granted_min": 1,
+    "granted_max": 1,
+    "false_interrupts_max": 0,
+    "handover_spoken_within_s": 2,
+    "handovers_min": 1,
+    "handovers_max": 1,
+    "waiting_lines_min": 2
+  }
+}

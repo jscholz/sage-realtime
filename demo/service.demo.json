@@ -1,0 +1,32 @@
+{
+ "name": "Sage Realtime",
+ "weights": "/weights",
+ "host": "0.0.0.0",
+ "port": 18080,
+ "store": "/logs",
+ "max_conversations": 3,
+ "batching": true,
+ "max_session_seconds": 14400,
+ "precision_switch": true,
+ "assist": {
+  "llm": {
+   "base_url": "http://qwen:8000/v1",
+   "model": "qwen"
+  },
+  "whisper": {
+   "model": "/weights/ears/whisper-large-v3-turbo-ct2",
+   "device": "cpu",
+   "compute_type": "int8"
+  },
+  "supervisor": {
+   "chat_template_kwargs": {
+    "enable_thinking": false
+   }
+  },
+  "fast_check": {
+   "chat_template_kwargs": {
+    "enable_thinking": false
+   }
+  }
+ }
+}

@@ -1,0 +1,414 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "sage.2 client",
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "sage.playback"
+        },
+        "event_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "reply_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "at_sample": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "played_ms": {
+          "type": "number",
+          "minimum": 0
+        },
+        "queued_ms": {
+          "type": "number",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "type",
+        "reply_id",
+        "at_sample",
+        "played_ms"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "sage.handover"
+        },
+        "event_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "query": {
+          "type": "string",
+          "minLength": 1
+        },
+        "utterance_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "unless_replied": {
+          "type": "boolean"
+        },
+        "unless_replied_after": {
+          "type": "string",
+          "minLength": 1
+        },
+        "ttl_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 600000
+        }
+      },
+      "required": [
+        "type",
+        "event_id",
+        "query"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "sage.inject"
+        },
+        "event_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "correction_of": {
+          "type": "string",
+          "minLength": 1
+        },
+        "query": {
+          "type": "string",
+          "minLength": 1
+        },
+        "content": {
+          "type": "string",
+          "minLength": 1
+        },
+        "status": {
+          "type": "string"
+        },
+        "utterance_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "expires_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 600000
+        },
+        "call_id": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "type",
+        "event_id",
+        "query",
+        "content"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "sage.quiet"
+        },
+        "event_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "on": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "type",
+        "event_id",
+        "on"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "sage.mute"
+        },
+        "event_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "on": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "type",
+        "event_id",
+        "on"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "sage.cancel"
+        },
+        "event_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "target": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "type",
+        "event_id",
+        "target"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "sage.frames.clear"
+        },
+        "event_id": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "type"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "sage.keepalive"
+        },
+        "event_id": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "type"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "response.create"
+        },
+        "event_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sage": {
+          "type": "object",
+          "properties": {
+            "held_id": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      },
+      "required": [
+        "type"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "response.cancel"
+        },
+        "event_id": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "type"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "session.update"
+        },
+        "event_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "session": {
+          "type": "object",
+          "properties": {
+            "audio": {
+              "type": "object",
+              "properties": {
+                "input": {
+                  "type": "object",
+                  "properties": {
+                    "turn_detection": {
+                      "type": "object",
+                      "properties": {
+                        "interrupt_response": {
+                          "type": "boolean"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "turn_detection": {
+              "type": "object",
+              "properties": {
+                "interrupt_response": {
+                  "type": "boolean"
+                }
+              }
+            },
+            "sage": {
+              "type": "object",
+              "properties": {
+                "attention_s": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "profile": {
+                  "type": "object",
+                  "properties": {
+                    "attention_s": {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    "agent": {
+                      "type": "object",
+                      "properties": {
+                        "name": {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        "aliases": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        }
+                      },
+                      "required": [
+                        "name"
+                      ]
+                    },
+                    "user": {
+                      "type": "object",
+                      "properties": {
+                        "name": {
+                          "type": "string"
+                        },
+                        "role": {
+                          "type": "string"
+                        }
+                      }
+                    },
+                    "abilities": {
+                      "type": "string"
+                    },
+                    "about": {
+                      "type": "string"
+                    },
+                    "tell_model": {
+                      "enum": [
+                        "none",
+                        "seed"
+                      ]
+                    },
+                    "context": {
+                      "enum": [
+                        "call",
+                        "meeting"
+                      ]
+                    },
+                    "notes": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "agent"
+                  ]
+                },
+                "names": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "assists": {
+                  "enum": [
+                    "server",
+                    "client"
+                  ]
+                },
+                "speak": {
+                  "enum": [
+                    "always",
+                    "never",
+                    "when_addressed"
+                  ]
+                },
+                "units": {
+                  "type": "boolean"
+                },
+                "mute": {
+                  "type": "boolean"
+                },
+                "input": {
+                  "type": "object",
+                  "properties": {
+                    "echo": {
+                      "enum": [
+                        "cancelled",
+                        "raw"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "echo"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      },
+      "required": [
+        "type",
+        "session"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,6 @@
+[
+ {"name": "ask-charcoal", "text": "Please ask the backend why charcoal burns hotter than wood and how the amount of oxygen affects the temperature inside a small outdoor grill.", "wav": "live/ask_charcoal.wav", "expect": "request", "within": 8, "mentions": ["charcoal"]},
+ {"name": "ask-rome", "text": "Ask the backend how Roman aqueducts worked.", "wav": "live/ask_rome.wav", "expect": "request", "within": 8, "mentions": ["Roman"]},
+ {"name": "ask-bread", "text": "How long should I knead bread dough? Please check with the backend.", "wav": "live/ask_bread.wav", "expect": "request", "within": 8, "mentions": ["knead"]},
+ {"name": "plain-question", "text": "What color is a ripe banana?", "wav": "live/ask_plain.wav", "expect": "answer", "within": 4}
+]

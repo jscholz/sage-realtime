@@ -1,0 +1,41 @@
+{
+  "seconds": 32,
+  "settings": {
+    "speak": "never",
+    "names": [
+      "assistant"
+    ],
+    "attention_s": 12,
+    "input": {
+      "echo": "cancelled"
+    },
+    "interrupt_response": true
+  },
+  "lines": [
+    {
+      "at": 0,
+      "text": "Hey assistant, what is the capital of France?",
+      "decision": "answer"
+    },
+    {
+      "after_reply": 1,
+      "text": "And what is the capital of Italy?",
+      "decision": "answer"
+    }
+  ],
+  "agent": {
+    "answer": "The meeting starts at noon.",
+    "delay": 1
+  },
+  "acoustics": {
+    "mode": "none",
+    "gain": 0.6,
+    "delay": 0,
+    "jitter_ms": 100
+  },
+  "expect": {
+    "replies_min": 2,
+    "granted_min": 2,
+    "false_interrupts_max": 0
+  }
+}

@@ -1,0 +1,428 @@
+"""CPU only. Run the same scripted model against a local and a WebSocket Assist."""
+import asyncio
+import base64
+import json
+from contextlib import AsyncExitStack
+from unittest import TestCase
+from unittest.mock import AsyncMock, Mock, patch
+
+import numpy as np
+import websockets
+
+from test_traces import ANSWER, LISTEN, QUESTION, RESULT, VOICE, scenarios
+from trace_harness import Models, Scenario, Second, Service, Session, app, engine
+from sage_assist import Assist, Profile, Transcript, reference_agent
+from sage_realtime.server import hosted, realtime
+
+
+class Socket:
+    client = None
+    headers = query_params = {}
+
+    def __init__(self, socket):
+        self.receive_text = socket.recv
+        self.send_text = socket.send
+        self.close = socket.close
+
+    async def accept(self):
+        pass
+
+
+async def run(case, mode):
+    fake = Service(case)
+    models = Models(case)
+    models.transcribe = AsyncMock(wraps=models.transcribe)
+    config = dict(llm=dict(base_url="http://unused", model="fake"), whisper=dict(model="fake"), names=["unused"])
+    with (patch.object(hosted, "WhisperTranscriber", return_value=models),
+          patch.object(hosted, "OpenAICompatibleDecider", return_value=models),
+          patch.object(app, "Store", return_value=fake.store)):
+        server = app.create_app({**app.DEFAULTS, **fake.cfg, "voice": "fake", "assist": config})
+    service = server.state.service
+    service.runtime = fake.runtime
+    service.on_gpu = fake.on_gpu
+    service.admission = fake.admission
+    demo = mode == "demo"
+    external = mode == "external"
+    switch = mode == "switch"
+    path = "/ws" if demo else "/v1/realtime"
+    handler = next(r.endpoint for r in server.routes if r.path == path)
+    log, events = [], []
+    original = hosted.Hosted.log
+
+    def record(self, event):
+        assert not external, "second assist for a client-owned session"
+        log.append(event)
+        original(self, event)
+
+    async def serve(socket):
+        await handler(Socket(socket))
+
+    async def collect(socket):
+        async for raw in socket:
+            events.append(json.loads(raw))
+
+    async def wait(kind, **fields):
+        while not any(e["type"] == kind and fields.items() <= e.items() for e in events + log):
+            await asyncio.sleep(.001)
+
+    async with AsyncExitStack() as stack:
+        stack.enter_context(patch.object(hosted.Hosted, "log", record))
+        listener = await stack.enter_async_context(websockets.serve(serve, "127.0.0.1", 0))
+        url = f"ws://127.0.0.1:{listener.sockets[0].getsockname()[1]}{path}"
+        if external:
+            client = await Assist.connect(url, models, models, agent=reference_agent(models), names=case.names,
+                                          on_event=events.append, log=log.append)
+            reader = asyncio.create_task(client.run())
+            close = client.link.aclose
+        else:
+            socket = await websockets.connect(url, proxy=None)
+            reader = asyncio.create_task(collect(socket))
+            close = socket.close
+            hello = dict(type="hello") if demo else dict(type="session.update", session=dict(sage=dict(units=True)))
+            if case.names:
+                settings = hello if demo else hello["session"]["sage"]
+                settings.update(speak="when_addressed", names=case.names)
+                if not demo:
+                    hello["session"]["audio"] = {"input": {"transcription": {"model": "whisper-1"}}}
+            if switch:
+                hello["session"]["sage"] = dict(assists="client")
+            await socket.send(json.dumps(hello))
+        try:
+            await wait("session.updated")
+            settings = next(e["session"]["sage"] for e in events if e["type"] == "session.updated")
+            assert settings["assists"] == ("client" if external or switch else "server")
+            assert settings.get("hosted_assist", False) == (not external and not switch)
+            if not demo:
+                assert "assist_hosted" in events[0]["session"]["sage"]["capabilities"]
+            assert settings["speak"] == ("never" if external and case.names else case.speak)
+            if switch:
+                # Pipeline both changes and audio. Leave external telemetry off.
+                for owner in ("server", "client", "server"):
+                    await socket.send(json.dumps(dict(type="session.update", session=dict(sage=dict(assists=owner)))))
+            rate = 16000 if demo else 24000
+            pcm = np.full(rate, .123 if demo else 1234, "<f4" if demo else "<i2").tobytes()
+            if demo:
+                pcm = np.array([-2., 2.] * (rate // 2), "<f4").tobytes()
+            for n, step in enumerate(case.steps, 1):
+                if external:
+                    await client.append(pcm)
+                elif demo:
+                    await socket.send(json.dumps(dict(type="audio", seq=n, data=base64.b64encode(pcm).decode())))
+                else:
+                    for part in (pcm[:1110], pcm[1110:]):
+                        await socket.send(json.dumps(dict(type="input_audio_buffer.append", audio=base64.b64encode(part).decode())))
+                if not switch:
+                    await wait("unit" if demo else "sage.unit", input_seq=n)
+                if n == 2:
+                    await wait("assist.transcript")
+                    if not external:
+                        assert models.transcribe.await_args.kwargs["hints"] == tuple(case.names or config["names"])
+                    if case.names:
+                        await wait("sage.command", status="applied")
+                    elif case.decisions[0] == QUESTION:
+                        await wait("sage.command", status="queued")
+                    elif case.decisions[0] == "quiet":
+                        await wait("sage.command", status="applied")
+                    else:
+                        await wait("assist.decision")
+                if case.answers and n == (3 if case.steps[1] == LISTEN else 2):
+                    if case.steps[1] == LISTEN:
+                        if mode == "hosted":
+                            await wait("response.function_call_arguments.done")
+                            call = next(e for e in events if e["type"] == "response.function_call_arguments.done")
+                            item = dict(type="function_call_output", call_id=call["call_id"], output=json.dumps(dict(reply=case.answers[0])))
+                            await socket.send(json.dumps(dict(type="conversation.item.create", item=item)))
+                        elif demo:
+                            await wait("answer")
+                        else:
+                            while not any(e.get("event", {}).get("type") == "conversation.item.create" for e in log):
+                                await asyncio.sleep(.001)
+                    else:
+                        await wait("assist.check")
+                        if demo:
+                            await wait("answer")
+                        if case.steps[-1].action == "result":
+                            while sum(e.get("status") == "queued" for e in events + log) < 2:
+                                await asyncio.sleep(.001)
+            if case.names:
+                await wait("held_dropped" if demo else "sage.reply_dropped", reason="granted")
+            if case.decisions[0] == "quiet":
+                await wait("unit" if demo else "sage.unit", input_seq=3, quiet=True)
+            if case.answers and case.steps[-1] == RESULT:
+                await wait("sage.reply.done", text=case.answers[0].splitlines()[-1])
+            if demo:
+                await wait("heard", n=1, to=2)
+                await wait("supervisor")
+                if case.answers:
+                    request, = [e for e in events if e["type"] == "request"]
+                    await wait("answer", task_id=request["task_id"])
+            elif not external:
+                await wait("conversation.item.input_audio_transcription.completed")
+                if switch:
+                    assert not any(e["type"] == "sage.unit" for e in events)
+                    assert sum(e["type"] == "session.updated" for e in events) == 4
+        finally:
+            await close()
+            await reader
+
+    if not external:
+        assert not any(e["type"] in ("error", "sage.command") or "command_id" in json.dumps(e) for e in events)
+    assert not service.runtime.steps
+    audio, = models.audio
+    assert audio.rate == rate and audio.float32 == demo
+    if demo:
+        pcm = np.array([-1., 1.] * (rate // 2), "<f4").tobytes()
+    assert audio.pcm == pcm + pcm[:len(pcm) * 3 // 10]
+    assert not [e for e in log if e["type"] == "assist.error"]
+    return [(e["type"], e.get("decision"), e.get("confirmed"), e.get("correction"), e.get("event", {}).get("type"))
+            for e in log if e["type"] in ("assist.decision", "assist.check", "assist.command")
+            and e.get("event", {}).get("type") != "conversation.item.create"]
+
+
+async def routing():
+    service = Service(Scenario([]))
+    service.reference = Mock()
+    remote, local = AsyncMock(), AsyncMock()
+    driver = app.SessionDriver(service, remote, {}, "test")
+    driver.local_events = local
+    driver.dialogue = Mock(input_seq=4)
+    for origin, subscriber, other in ((True, local, remote), (False, remote, local)):
+        other.reset_mock()
+        subscriber.reset_mock()
+        for event in (dict(type="sage.quiet"), dict(type="sage.quiet", on=origin, event_id="local:same"),
+                      dict(type="sage.quiet", on=origin, event_id="local:same")):
+            if origin:
+                await driver.receive_local(event)
+                message = await driver.queue.get()
+            else:
+                message = app.command(dict(event, _local=True))
+            await driver.control(message, None)
+        replies = [c.args[0] for c in subscriber.send.await_args_list]
+        assert [r["type"] for r in replies] == ["error", "sage.command", "sage.command"]
+        assert replies[1] == replies[2] and replies[1]["id"] == "local:same"
+        await driver.control(dict(type="frames_clear", _local=origin), Mock(thinker=Mock(segment_images=[])))
+        assert subscriber.send.await_args.args[0]["type"] == "frames_cleared"
+        other.send.assert_not_awaited()
+    assert driver.dialogue.supervise.call_count == 2
+    await driver.send(dict(type="unit", shown=["inject:local:private", "inject:public"],
+                           admitted=[dict(kind="inject", id=k) for k in ("local:private", "public")]))
+    for subscriber, expected in ((local, "private"), (remote, "public")):
+        unit = subscriber.send.await_args.args[0]
+        assert unit["shown"] == ["inject:" + expected]
+        assert unit["admitted"] == [dict(kind="inject", id=expected)]
+
+    for seq, text in [(4, "second"), (2, "first")]:
+        await driver.send(dict(type="sage.utterance", source="text", ended_seq=seq, started_seq=seq,
+                               utterance_id=f"utt_{seq}"), typed=text)
+        assert "text" not in remote.send.await_args.args[0]
+        client = hosted.Hosted.__new__(hosted.Hosted)
+        client.assist = AsyncMock()
+        await client.observe(local.send.await_args.args[0])
+        client.assist.transcript.assert_awaited_once_with(Transcript(f"utt_{seq}", text))
+
+    driver.hosted = Mock()
+    driver.hosted.assist = Assist(hosted.LocalLink(None))
+    driver.dialogue.pending = {"call": "question"}
+    await realtime.function_output(driver, dict(call_id="call", output='{"reply":"**Paris**"}'))
+    assert driver.hosted.assist.lines[-1] == (None, "[backend answered: Paris]")
+
+
+async def lifecycle():
+    service = Service(Scenario([]))
+    link = hosted.LocalLink(AsyncMock())
+    stream = realtime.LocalEvents(link, service, "id", "voice", 16000)
+    assert 0 < link.incoming.maxsize
+    await stream.send(dict(type="audio"))
+    await stream.send(dict(type="interrupt"))
+    assert link.incoming.qsize() == 1
+    stalled = hosted.LocalLink(None)
+    for _ in range(stalled.incoming.maxsize + 1):
+        stalled.offer({})
+    assert stalled.off and stalled.incoming.get_nowait() is None
+    reference = Mock(config={}, stt=None, llm=None)
+    display = AsyncMock()
+    client = hosted.Hosted(reference, link, display, demo=False, camera=False, names=(),
+                           supervised=False, careful=False, fast_options=None)
+    try:
+        await client.assist._output("missing", dict(reply="ok"))
+        assert link._send.await_args.args[0]["item"]["call_id"] == "missing"
+        client.log(dict(type="assist.check"))
+        await asyncio.sleep(0)
+        assert [c.args[0]["type"] for c in display.await_args_list] == ["answer", "assist.error"]
+        with TestCase().assertLogs(hosted.__name__, level="ERROR") as logs:
+            for _ in range(2):
+                await link.aclose()
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+            await asyncio.sleep(0)
+        assert len(logs.records) == 2 and client.restarted
+        assert display.await_args.args[0]["type"] == "assist.off"
+        display.side_effect = RuntimeError("page disconnected")
+        with TestCase().assertLogs(hosted.__name__, level="ERROR") as logs:
+            client.log(dict(type="assist.error"))
+            await asyncio.gather(client.writer, return_exceptions=True)
+        assert "writer" in logs.output[0] and "page disconnected" in logs.output[0]
+    finally:
+        await client.close()
+
+
+async def gpu_cleanup_and_frames():
+    import io
+    from PIL import Image
+
+    buffer = io.BytesIO()
+    Image.new("RGB", (2, 2)).save(buffer, "JPEG")
+    for owner in ("server", "client"):
+        service = Service(Scenario([LISTEN]))
+        service.cfg = dict(service.cfg, vision=True)
+        transport = AsyncMock(realtime=False)
+        driver = app.SessionDriver(service, transport, dict(camera=True, sage=dict(assists=owner)), "test")
+        driver.queue.put_nowait(dict(type="audio", samples=np.zeros(16000), received=0,
+                                     frame=base64.b64encode(buffer.getvalue()).decode()))
+        driver.queue.put_nowait(dict(type="frames_clear"))
+        driver.queue.put_nowait(dict(type="stop"))
+        assert await driver.run() == "stopped"
+        assert dict(type="frames_cleared", dropped=1, tokens=0) in [c.args[0] for c in transport.send.await_args_list]
+
+    service = Service(Scenario([]))
+    service.on_gpu = AsyncMock(wraps=service.on_gpu)
+    driver = app.SessionDriver(service, AsyncMock(realtime=False), {}, "test")
+    driver.hosted = AsyncMock()
+    driver.hosted.close.side_effect = RuntimeError("failed close")
+    driver.queue.put_nowait(dict(type="stop"))
+    assert await driver.run() == "stopped"
+    driver.hosted.close.assert_awaited_once()
+    assert any(getattr(c.args[0], "__func__", None) is Session.close for c in service.on_gpu.await_args_list)
+
+
+async def wake_settings():
+    from sage_realtime.dialogue import Dialogue
+    from sage_assist.assist import Turn
+
+    with patch.object(app, "Store"):
+        service = app.Service(dict(app.DEFAULTS, voice="fake", assist=None))
+    service.admission = lambda: (True, "")
+    service.runtime = Mock(details={})
+    service.load_figure = service.memory_figure = lambda: {}
+    service.cfg["assist"] = dict(names=["Robin"])
+    service.reference = Mock(stt=Mock(), config={})
+    remote = AsyncMock(realtime=False)
+    driver = app.SessionDriver(service, remote, {}, "test")
+    driver.dialogue = Dialogue(Mock(inbox=None))
+    try:
+        await driver.settings(dict(speak="never"))
+        assist = driver.hosted.assist
+        for stt, names in ((None, ["Robin"]), (assist.transcriber, []), (assist.transcriber, [" "])):
+            service.reference.stt = stt
+            service.cfg["assist"]["names"] = names
+            assert not (await service.health())["wake_names"]
+            await driver.settings(dict(speak="when_addressed", names=names))
+            assert remote.send.await_args.args[0]["code"] == "unsupported_sage_setting"
+            assert driver.dialogue.permit == "never"
+        service.cfg["assist"]["names"] = ["Robin"]
+        assert (await service.health())["wake_names"]
+        assist.current = "utt"
+        turn = Turn("utt", 1, text="Hey Robin, hello", held="hold")
+        await assist._wake(turn)
+        assert driver.queue.empty()
+        await driver.settings(dict(speak="when_addressed"))
+        assert driver.dialogue.permit == "when_addressed"
+        await assist._wake(turn)
+        assert driver.queue.get_nowait()["type"] == "grant"
+    finally:
+        await driver.hosted.close()
+
+
+async def profile_settings():
+    from sage_realtime.dialogue import Dialogue
+
+    service = Service(Scenario([]))
+    service.reference = Mock(stt=Mock(), config={})
+    remote = AsyncMock(realtime=False)
+    driver = app.SessionDriver(service, remote, {}, "test")
+    session = Mock(inbox=None)
+    session.thinker.encode = str.split
+    driver.dialogue = Dialogue(session)
+    driver.dialogue.step = Mock(return_value=[])
+
+    async def update(**settings):
+        await driver.control(app.command(dict(type="session.update", session=dict(sage=settings))), session)
+        return remote.send.await_args.args[0]
+
+    try:
+        for invalid in ({}, {"agent": {}}, {"agent": {"name": " "}}, {"agent": {"name": "R", "aliases": "R"}}):
+            assert (await update(profile=invalid))["code"] == "unsupported_sage_setting"
+        profile = dict(agent=dict(name="Robin", aliases=["Rae"]), user=dict(name="Alex"))
+        effective = (await update(profile=profile, speak="when_addressed"))["session"]["sage"]
+        assert effective["profile_set"] and "profile" not in effective
+        assist = driver.hosted.assist
+        assert assist.names == ("Robin", "Rae") and assist.profile.user == profile["user"]
+        driver.dialogue.step.assert_not_called()
+        await update(profile=dict(profile, tell_model="seed"))
+        await update(profile=dict(profile, tell_model="seed", user=dict(name="Taylor")))
+        driver.dialogue.step.assert_not_called()
+        await driver.control(dict(type="audio_started"), session)
+        seed = driver.dialogue.step.call_args.kwargs
+        assert seed["hold"] and "Robin" in seed["text"] and "Taylor" in seed["text"] and "Alex" not in seed["text"]
+        await driver.control(dict(type="audio_started"), session)
+        meeting = dict(agent=dict(name="River", aliases=["Rio"]), context="meeting", notes="Design review")
+        await update(profile=meeting)
+        assert assist.names == ("River", "Rio") and assist.profile.notes == "Design review"
+        for bad in (dict(context="chat"), dict(notes=42), dict(agent=dict(name="a"*65)),
+                    dict(agent=dict(name="a", aliases=["a"]*9)), dict(agent=dict(name="a", aliases=["a"*65])),
+                    dict(user=dict(role="a"*65)), dict(user=dict(name="a"*65)),
+                    dict(notes="a"*1001), dict(about="a"*1001), dict(abilities="a"*1001)):
+            assert (await update(profile={**meeting, **bad}))["code"] == "unsupported_sage_setting"
+            assert assist.profile.context == "meeting" and assist.profile.notes == "Design review"
+        await update(names=["Sam"])
+        result = await update(profile=dict(agent=dict(name="River"), tell_model="seed"))
+        assert result["session"]["sage"]["profile_set"]
+        assert assist.profile.agent["name"] == "River" and assist.names == ("Sam",)
+        driver.dialogue.step.assert_called_once()
+
+        replacement = Profile(agent=dict(name="Lake"))
+        await assist.update_profile(replacement)
+        assert assist.profile.agent["name"] == "River"
+        await driver.control(driver.queue.get_nowait(), session)
+        await asyncio.sleep(0)
+        assert assist.profile == replacement and assist.names == ("Sam",)
+        assert not assist._profiles
+    finally:
+        await driver.hosted.close()
+
+
+async def first_append():
+    sock = Mock(query_params={})
+    sock.receive_text = AsyncMock(side_effect=['{"type":"input_audio_buffer.append","audio":"AAA="}', EOFError()])
+    conversation = realtime.RealtimeConversation(Service(Scenario([])), sock, {}, "test")
+    await asyncio.wait_for(conversation.receive(), 1)  # No driver consuming the queue.
+    assert conversation.driver.queue.get_nowait() == dict(type="audio_started", ready=None)
+    for task in conversation.driver.tasks:
+        task.cancel()
+
+
+async def main():
+    cases = scenarios()
+    cases["native"] = Scenario([VOICE, LISTEN, Second("delegate", query=QUESTION), RESULT], (QUESTION,), (None,), (ANSWER,))
+    cases["quiet"] = Scenario([VOICE, LISTEN, LISTEN], (QUESTION,), ("quiet",))
+    with patch.object(engine, "Session", Session):
+        await profile_settings()
+        await wake_settings()
+        await routing()
+        await lifecycle()
+        await first_append()
+        await gpu_cleanup_and_frames()
+        for name in ("direct", "delegate", "native", "confirmed", "correction", "addressed", "quiet"):
+            results = []
+            for mode in ("demo", "hosted", "external"):
+                print(name, mode, flush=True)
+                async with asyncio.timeout(5):
+                    results.append(await run(cases[name], mode))
+            assert results[0] == results[1] == results[2], results
+        async with asyncio.timeout(5):
+            await run(cases["direct"], "switch")
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+    print("PASS")

@@ -1,0 +1,4 @@
+frontend.txt is the system prompt the Sage-Interaction model was released with
+(InternLM/Sage-Interaction, demo/sage_demo/prompts/frontend.txt, Apache-2.0),
+copied unchanged: the model's listen/speak/delegate behaviour was trained
+against this wording.

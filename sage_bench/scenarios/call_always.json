@@ -1,0 +1,35 @@
+{
+  "seconds": 32,
+  "settings": {
+    "speak": "always",
+    "input": {
+      "echo": "cancelled"
+    },
+    "interrupt_response": true
+  },
+  "lines": [
+    {
+      "at": 1,
+      "text": "What are the steps for making bread?"
+    },
+    {
+      "after_reply": 1,
+      "text": "How long should I knead it?",
+      "decision": "answer"
+    }
+  ],
+  "agent": {
+    "answer": "The meeting starts at noon.",
+    "delay": 1
+  },
+  "acoustics": {
+    "mode": "none",
+    "gain": 0.6,
+    "delay": 0,
+    "jitter_ms": 100
+  },
+  "expect": {
+    "replies_min": 2,
+    "false_interrupts_max": 0
+  }
+}

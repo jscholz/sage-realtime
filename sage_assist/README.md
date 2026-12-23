@@ -1,0 +1,421 @@
+# sage_assist
+
+An optional Python client for [sage.2](../docs/protocol/README.md). The
+server hears the audio and controls when it speaks. The client can transcribe
+the listener, ask a second model for help, check an answer, listen for a name
+and answer the voice model's own requests. It uses only the public wire events.
+
+You can install just the Python 3.11+ client from a checkout with
+`pip install /path/to/repo/sage_assist`. This pulls in NumPy, HTTPX and
+websockets. Torch and the Sage server are unnecessary. Use a separate
+environment for the server because the root distribution also ships this
+module. For the WAV demo, run `pip install './sage_assist[demo,whisper]'`
+from the repo root. The extras add soundfile and faster-whisper respectively.
+
+Try a recording against a running server and a chat completions endpoint.
+
+```sh
+python -m sage_assist.demo --server ws://localhost:18080 \
+  --llm-url http://localhost:8080/v1 --model local \
+  --whisper /path/to/whisper --device cpu --wav question.wav
+```
+
+The demo prints transcripts, decisions and replies. It waits 30 seconds
+after streaming the file (`--wait`). Use `--llm-key-env MY_KEY` to select a key.
+Whisper defaults to English. For another language, use a multilingual
+model and e.g. `--whisper small --language fr` or pass `language="fr"`
+to `WhisperTranscriber`.
+Without a local directory faster-whisper may download the model.
+
+## Choose an LLM
+
+Use one JSON object below as the value of `assist.llm` in your service config.
+Sage listens on port 18080 by default. The LLM must serve Chat Completions
+at `/chat/completions` under the chosen base URL. A remote provider receives
+transcripts, questions, replies and, when enabled, camera frames.
+
+**Ollama** runs locally without a key. Start Ollama and run `ollama pull llama3.2:3b`.
+
+```json
+{"base_url": "http://127.0.0.1:11434/v1", "model": "llama3.2:3b"}
+```
+
+**OpenRouter**
+
+```json
+{"base_url": "https://openrouter.ai/api/v1", "model": "openai/gpt-4o-mini", "api_key_env": "OPENROUTER_API_KEY"}
+```
+
+**OpenAI or a compatible gateway** (adjust the URL and model for your gateway)
+
+```json
+{"base_url": "https://api.openai.com/v1", "model": "gpt-4o-mini", "api_key_env": "OPENAI_API_KEY"}
+```
+
+Set the named variable in the server environment. In both `assist.llm` and
+`assist.auditor.llm`, `api_key_env` takes precedence over literal `api_key`.
+A missing or empty named variable raises an error. Omit both for keyless use.
+The demo, replay and benchmark CLIs send a key only with `--llm-key-env NAME`.
+
+## A session
+
+```python
+import asyncio
+from sage_assist import (Assist, OpenAICompatibleDecider, RealtimeLink,
+                         WhisperTranscriber, reference_agent)
+
+async def talk(chunks):
+    stt = WhisperTranscriber("/path/to/whisper", device="cpu")
+    llm = OpenAICompatibleDecider("http://localhost:8080/v1", "local")
+    link = await RealtimeLink.connect("ws://localhost:18080")
+    assist = Assist(link, stt, llm, agent=reference_agent(llm), log=print)
+    reader = asyncio.create_task(assist.run())
+    try:
+        async for pcm in chunks:  # live 24 kHz mono signed PCM16, little endian
+            await assist.append(pcm)
+    finally:
+        reader.cancel()
+        await asyncio.gather(reader, return_exceptions=True)
+        await link.aclose()
+```
+
+Keep streaming through the reply. Use one reader per connection. For audio
+playback or your own event routing, wrap the link's event iterator and
+forward each event unchanged. Flush playback on `output_audio_buffer.cleared`.
+After reconnecting, create a fresh Assist and call
+`await assist.reseed([("user", "Hi"), ("assistant", "Hello")])` before
+sending any audio. Sage treats those messages as context. When the link
+ends, Assist cancels outstanding work.
+
+## Profiles and hooks
+
+Pass a session profile to `Assist(link, stt, llm, profile=profile)` or use
+`Assist.connect` to also send it in the opening settings.
+
+```python
+from sage_assist import Assist, Profile
+
+profile = Profile(agent={"name": "Robin", "aliases": ["Rae"]},
+                  user={"name": "Alex", "role": "editor"},
+                  abilities="read the user's calendar and expenses",
+                  about="The team works in London.", context="meeting",
+                  notes="Guests include the design team.")
+
+def public_lines(text, *, user_name):
+    public = []
+    private = []
+    for line in text.splitlines():
+        if line.startswith("Private:"):
+            private.append(line.removeprefix("Private:").strip())
+        else:
+            public.append(line)
+    if private:
+        show_on_private_screen(private)  # Implement this in your application.
+        public.append(f"I've put the details on {user_name}'s screen.")
+    return "\n".join(public)
+
+async def meeting(url, stt, llm, agent):
+    return await Assist.connect(
+        url, stt, llm, agent=agent, profile=profile,
+        on_decision=print, result_filter=public_lines,
+        request_wrapper=lambda query, context: "For the meeting participants: " + query)
+```
+
+Only `agent.name` is required. If `user.name` is missing or blank,
+`profile.user_name` and the prompts use "the owner". The supervisor and
+answer checker receive `context` (default `"call"`) and optional free-text
+`notes`. In a `"meeting"`, other people are present and the user may be
+talking to someone else.
+
+The agent name and aliases become transcription
+hints and wake names. Pass `names=[]` to disable them or give an explicit
+list. With wake names, `Assist.connect` selects `speak="never"` and grants
+held replies when addressed. A grant follows the utterance through a hand-over.
+Its result can speak for 60 seconds after arrival, even during a later turn.
+If a server still offers a held reply for that granted turn while its applied
+hand-over is pending, Assist grants the specific held ID. Mute clears this permission.
+
+An addressed grant opens a follow-up window. Pass `attention_s` to `Assist`,
+`Assist.connect` or `Profile` (default 20 seconds, 0 disables it). An explicit
+constructor value or assignment to `assist.attention_s` takes precedence over
+later profile and settings echoes. Assignment only changes this client.
+`Assist.connect(attention_s=...)` also sends the value to the server. To follow
+server updates, use the profile or `settings={"attention_s": ...}` and omit
+the constructor override.
+**Judged address.** With a supervisor configured, its judgment decides follow-ups inside the window: a statement
+said to the assistant counts when the supervisor decides `answer` or `delegate` (the question-or-request rule below
+applies only without a decider). `judged_address=True` (Assist kwarg; server `assist.judged_address`) goes further:
+outside any window and without the name, the supervisor's `answer`/`delegate` grants the turn (reason `judged`), so a
+person alone with the assistant need not say its name; in a meeting the supervisor must tell talk to the assistant
+from people talking to each other. The wake name stays a sure trigger. When the supervisor wants a reply but the
+voice offered none (no held reply), Assist waits `plain_grant_delay` (1 s) for one and otherwise sends a plain grant
+so the voice answers at its next free second. One grant per utterance.
+
+With a supervisor judgment, an addressed statement can qualify as a follow-up.
+Without a judgment, `sage_assist.wake.follow_up` looks for a question or request
+using punctuation, opening words and "please". A statement such as "The cardboard
+rocket is ready" fails this fallback check.
+A follow-up must start within the window measured from the end of the last
+reply, or the granted utterance if there was no reply. A follow-up can overlap
+an interrupted reply by up to two seconds. The supervisor receives
+`attention: true` and can choose `answer` for a direct reply or `delegate` for a
+hand-over. A `leave` stays held and does not extend the window. If supervision
+is disabled or no decider is configured, any follow-up qualifies automatically. Each grant restarts the window.
+Mute, quiet and standalone dismissals such as “never mind” close it.
+Switching to `always` releases the current utterance’s waiting hand-over
+and discards any older ones. The log and `on_decision` report `decision="grant", reason="attention"`.
+
+The profile supplies background to the supervisor,
+answer checker and reference agent. A custom agent sees `request.profile`.
+Describing abilities does not connect tools or give the checker access to
+private data. Use a Decider with access to the relevant information.
+The default is `tell_model="none"`. In a comparison, the voice model
+invented the owner's calendar in 4 of 8 runs with profile seeding and
+0 of 8 without it. Set `tell_model="seed"` to include a short description in the voice model's
+starting context. The server seeds once at first audio using the latest accepted profile.
+Later changes do not seed the model again. See the [wire settings](../docs/protocol/README.md#session-profile).
+
+Use `await assist.update_profile(new_profile)` to replace the entire profile
+mid-session. The method sends the update. Decisions and derived wake names
+change when Assist processes the server's confirmation. Rejected updates
+leave the previous profile active. Explicit
+`names` still take precedence. On reconnect, pass the latest profile to
+`Assist.connect` or use `await assist.reseed(items, profile=new_profile)`
+before audio. Both send the profile via `session.update`. Updates after
+audio starts leave the voice model's existing context intact.
+
+* `on_decision(event)` receives the logged decision plus `user_name`,
+  with `decision`, `reason`, `utterance_id` and `query`. This includes grants,
+  held requests, retries, checks and corrections. Async observers run as tasks.
+* `request_wrapper(query, context)` returns the request to send. Context holds
+  `utterance_id`, `latest`, `conversation`, `user_name` and `profile`. The wrapper runs
+  before a hand-over command and before native or speculative agent calls.
+  Each retry runs the wrapper again.
+* `result_filter(text)` returns the text for function outputs and injected
+  corrections. Declare a `user_name` keyword parameter to receive the resolved
+  name, also available as `assist.user_name` ("the owner" without a profile).
+  Both hooks may be synchronous or asynchronous. If either raises, Assist
+  logs a warning and uses the original input. If you answer
+  function calls outside Assist, apply your own filter there.
+
+The client tracks completed, interrupted and cancelled model replies per
+utterance. If another speaker cuts off a promise or refusal, the client
+immediately requests help for the original utterance. A completed promise or
+refusal can still trigger a hand-over after another reply. A claim about
+personal data gets an answer check even when the supervisor chose to leave
+the turn alone. The English patterns cover common sources such as mail and
+calendar entries and use the abilities text for extra topics. The checker
+also runs for granted meeting replies.
+
+## Replay a call
+
+```sh
+python -m sage_assist.replay --server ws://localhost:18080 --wav call.wav \
+  --transcripts t.jsonl --profile p.json --speak never --frames frames \
+  --llm-url http://localhost:8080/v1 --model local --trace trace.jsonl
+```
+
+Install the demo extra for WAV input. `--transcripts` reads JSONL with one
+object per utterance. Each object requires `start` and `end` (numbers in
+seconds from the beginning of the WAV, fractions allowed) and `text`
+(the transcript as a string). No optional fields are interpreted. Extra
+fields such as `confidence` or `utterance_id` and blank lines are ignored.
+
+```jsonl
+{"start":0.2,"end":1.6,"text":"Hey Robin, what's on my calendar?"}
+{"start":3.1,"end":4.25,"text":"Just Friday afternoon."}
+{"start":8,"end":9.5,"text":"Thanks, Robin."}
+```
+
+Replay assigns each row by its midpoint, including the start and excluding
+the end of the server utterance. It joins matches in midpoint order with
+spaces and submits the text through `ExternalTranscripts`. Unmatched rows
+are skipped.
+
+Alternatively pass `--whisper DIR` with the Whisper extra. Omit both to
+observe the voice without transcription. Use the profile object alone in
+`p.json`. Speaking defaults to `always`. With `--speak never`, profile names
+enable wake grants. Optional JPEG filenames give elapsed seconds, e.g.
+`0.jpg` and `2.5.jpg`.
+
+The tool selects client assists and prints JSON lines including decisions,
+commands, receipts, function calls and replies. `--trace` saves the same
+records, which may include private text. Supply `--llm-url` for supervision,
+checks and reference agent answers. Without it, function calls remain
+unanswered. Set `--wait` to change the 30 seconds of listening after playback.
+
+## Bring your own pieces
+
+* **Transcriber** implements `async transcribe(audio, *, utterance_id, hints)`
+  and returns `Transcript(utterance_id, text, confidence=None)`. An
+  `AudioChunk` holds PCM bytes and their rate. `AudioChunk.float32` is
+  false for little-endian signed 16-bit PCM and true for little-endian
+  32-bit floats in [-1, 1] (the 16 kHz demo). `UtteranceCutter` uses the
+  server's sample ranges, with 300 ms of padding at speech boundaries.
+  Use `assist.append` and set `rate` on Assist to the client's PCM rate
+  (default 24000). Every 20 seconds of open speech the cutter sends
+  another chunk under the same ID. Return just that chunk's text.
+  Assist combines the chunks into revisions of one conversation entry.
+* **Decider** implements `async complete(messages, *, schema=None,
+  options=None, timeout_s=None)` and returns `Completion(text)`. Messages
+  use OpenAI roles and text or image parts. A relay can pass
+  the schema and options through. The supplied adapter tries plain JSON
+  prompting on HTTP 400. Set defaults with `extra` and override them with
+  `supervisor_options`, `check_options` or `reference_agent(llm, options)`,
+  for example `{"reasoning_effort": "low"}`. Supervisor temperature
+  defaults to 0 and answer temperature to 0.3.
+* **SageLink** supplies `events()` in sequence order, `async send(event)`
+  and `async aclose()`. Negotiate client assists and units before audio.
+  RealtimeLink does that handshake and keeps reading while you await
+  `link.command(event)` or `link.wait(event_id)`. Pass `final=False` to
+  accept a queued receipt. Commands time out five seconds after their
+  TTL, and standalone waits default to 17 seconds. Override with
+  `timeout_s`. For receipts alone, connect with `consume_events=False`
+  to skip buffering events. Assist itself needs the event stream.
+  Reuse the same `event_id` when retrying a command.
+
+For streaming STT, pass an `ExternalTranscripts()` as the transcriber and
+call `source.submit(Transcript(uid, text))` on the asyncio loop. Use the id
+from `sage.utterance`. Supply `on_utterance(event)` to Assist for both
+boundaries or `on_event(event)` for all events. Hooks can be synchronous
+or async and run inline. External mode keeps no PCM, so audio can go
+directly to the link. Unknown IDs are dropped. Text submitted before
+the last unit waits up to 30 seconds. Text can also arrive after another
+utterance. A revision supersedes an unfinished decision. It cannot recall a
+grant or a request already sent. Send stable text for actions with side effects.
+Late delegates for a previous utterance carry `ttl_ms=2000`.
+Only the current utterance gets one retry on expiry.
+
+For live typed messages sent after audio starts, keep the sent texts in
+a FIFO deque. The server sends the ID without the text. Pair them in
+the hook passed as `on_utterance` to Assist.
+
+```python
+from collections import deque
+from sage_assist import Transcript
+
+typed = deque()  # append each live user text before sending it
+
+async def on_utterance(event):
+    if event.get("source") == "text" and "ended_seq" not in event:
+        await assist.transcript(Transcript(event["utterance_id"], typed.popleft()))
+```
+
+Pass your own `async agent(request) -> str` to answer `ask_agent`. The
+request contains the call id, query, utterance id, form and up to three
+(age in seconds, JPEG bytes) pairs. Set `camera=True` and send JPEGs with
+`await assist.frame(jpeg)` to share them with the agent and answer checks.
+Omit the agent to handle function outputs elsewhere. Early hand-off is off
+by default. Enable it only for agents safe to run speculatively, since a
+call may start on the model's words before it issues a function call.
+
+`supervisor`, `checks`, `promises` and `voice_filter` default to true.
+Without a Decider
+you can still use transcription, wake names and your own agent. For wake
+names use `assist = await Assist.connect(url, stt, llm, names=["Robin"])`.
+This forces `speak="never"` in the handshake. Close `assist.link` when done.
+If supplying your own link, negotiate `speak="never"` before constructing Assist. Grants always name a held reply. Use `await assist.mute(True)`
+to mute and `False` to resume. This uses session settings so the client sees
+the effective state. A raw `sage.mute` receipt alone omits the switch value.
+The optional synchronous `log` callback sees decision dictionaries, commands,
+outcomes and errors. These can contain conversation text.
+
+## Offline tests
+
+Run `python tests/test_assist.py` and `python tests/test_assist_v2.py`
+with the demo extra installed. The shadow comparison replays both hosted
+transports with scripted model decisions. Realtime omits the supervisor
+events and usually the units, so the matching /ws recording supplies the
+expected decisions. The recordings cover conditional hand-overs,
+corrections via inject, promise retries and grants tied to held replies.
+Manual controls in the recordings stay manual. Separate scripts exercise quiet/resume and noise filtering.
+
+## Raw microphones and SelfSpeechFilter
+
+Browser or OS AEC uses the default `"cancelled"`. For a phone speaker with
+raw capture, install the server's `aec` extra and [negotiate raw audio](../docs/protocol/README.md#integrating-a-client-audio).
+
+```python
+assist = await Assist.connect(url, transcriber, settings={"input": {"echo": "raw"}})
+# From the playback callback, a few times per second and on finish or flush
+await assist.playback(reply_id, played_ms, at_sample, queued_ms=remaining_ms)
+```
+
+Use the audio delta's `item_id` and the capture sample count at actual
+playout. The helper sends `sage.playback` and records the same timing locally.
+Hosted STT receives cleaned audio. Client-side Whisper and external STT
+can still hear the original mic. `SelfSpeechFilter` compares either transcript
+with reply units aligned to playback reports or, if absent, generation times.
+It estimates one second per unit and 300–600 ms of echo delay, looking back
+500 ms from the estimated speech onset. If echo suppression preceded a first
+unit with at least 900 ms of voice, it estimates onset 600 ms earlier.
+Replies to the current utterance and replies starting at or after its end
+are excluded.
+The filter removes matching runs anywhere in a mixed transcript. A run needs
+two matching words, or three if all are stop words. Matching tolerates similar
+spellings and sounds and one internal recognition error between anchors. Standalone one- and
+two-word repeats and short shared openings like “I think the opposite” survive.
+With at least two user words following, the filter also checks one word
+next to a matched run against the adjacent reply word. At line start, a
+playback report can independently place a matching word at speech onset.
+Common openers such as “well” and “okay” need an exact match in position.
+Each removed phrase logs as `assist.stripped` with its original text. If only
+stop words or punctuation remain, `assist.dropped` records the whole transcript
+with `reason="self_speech"`.
+The filter defaults on for raw sessions. Pass `self_speech_filter=True` or
+`False` to force either behavior. Playback reports improve alignment when
+audio is buffered. Without them the filter uses unit timing.
+
+## Voice audit modes
+
+Set `audit` on `Assist` or `Assist.connect`, or set `assist.audit` in the
+hosted service config. Start with `shadow` to compare decisions.
+
+* `separate` (default) keeps the supervisor, checker and reference answer prompts.
+* `shadow` runs the merged prompt alongside the separate path. Only the
+  separate path can act. Both `log` and `on_decision` receive one
+  `assist.audit_shadow` comparison per audited utterance, with
+  `utterance_id`, `separate`, `merged`, `separate_ms`, `merged_ms` and
+  `error`. Values are `leave` (no added speech), `say` (answer or correction),
+  `tool` (agent routing), `quiet` and `resume`. Times cover decisions through
+  any concurrent answer check, excluding agent execution and playback.
+  A reply completed after the comparison gets its own `assist.audit` timing.
+* `merged` uses a single chat completion for the stable transcript and
+  can audit the completed voice reply once more. Voice continues independently.
+  Answers and corrections use the result filter. Only a native `ask_agent`
+  function call with a single `query` field requests delegation from the
+  auditor. The normal request wrapper and conditional hand-over still apply.
+  A malformed decision or 12-second timeout is logged. Addressed personal
+  requests fall back to plain hand-over. Other failures leave the voice
+  alone, subject to the existing promise and grant safeguards.
+
+Both experimental modes disable speculative hand-off. Set `supervisor=False`
+to skip the merged calls. Use `assists: "none"` to remove hosted assistance.
+
+The hosted `assist` object can contain these settings alongside `llm`.
+
+```json
+{
+  "audit": "shadow",
+  "auditor": {
+    "llm": {"base_url": "http://localhost:8000/v1", "model": "local", "extra": {}},
+    "options": {"temperature": 0}
+  }
+}
+```
+
+The optional `auditor.llm` accepts the same fields as `llm`, including
+`api_key_env` and `api_key`. Omit `auditor.llm` to reuse the session Decider. `options` overrides request
+defaults for merged calls only. Use an OpenAI-compatible chat endpoint with
+native tools. It receives session profile, conversation and reply text.
+Python callers can pass the same dictionary or a Decider as `auditor`.
+Custom Deciders receive `options["tools"]` and return
+`Completion("", tool_calls=(call,))` for a native function call.
+
+Run `python bench/audit_eval.py --from-config service.json --mode merged`
+and repeat with `--mode separate`. Both report class hits and median/p95
+latencies across 295 snapshots in sets A–J. Errors count as misses.
+The separate baseline credits delegated external work using the expected
+tool label because the supervisor has a single delegation class. Neither
+mode executes an agent. Add `--judge` for separate content grading of A, C
+and answer-bearing J cases using `assist.llm`.

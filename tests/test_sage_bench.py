@@ -1,0 +1,215 @@
+"""Real-time localhost sessions with scripted CPU generation."""
+import asyncio
+import io
+import os
+import unittest
+from tempfile import TemporaryDirectory
+from contextlib import redirect_stdout, redirect_stderr
+from pathlib import Path
+from unittest.mock import AsyncMock, Mock, patch
+
+import numpy as np
+import soundfile as sf
+import websockets
+
+from test_hosted import Socket
+from trace_harness import Scenario, Second, Service, Session, app, engine
+from sage_bench.acoustics import Microphone, estimate
+from sage_bench.runner import run
+from sage_bench.tts import PiperCommand, TestTone
+from sage_bench.__main__ import main
+from sage_bench.metrics import failures, summarize
+from sage_bench.scenario import load
+from sage_bench.transport import SageRealtimeTransport
+
+
+class Model(Session):
+    def step_g(self, *args, results, **kwargs):
+        if results:
+            self.rt.steps[0] = Second("result", end_of_turn=True, audio=np.full(96000, .1))
+        return (yield from super().step_g(*args, results=results, **kwargs))
+
+
+async def exercise(name):
+    case = load(name)
+    meeting = name == "meeting_handover"
+    if not meeting:
+        case["seconds"] = 10
+    steps = [Second() for _ in range(case["seconds"])]
+    if meeting:
+        for line in case["lines"]:
+            i = line["at"]
+            steps[i] = Second(user_speaking=True, plain_ms=700)
+            steps[i+1] = Second("speak", "Held", end_of_turn=True)
+    elif name == "double_talk_barge":
+        steps[6] = Second(user_speaking=True, plain_ms=700)
+    elif name == "followup_attention":
+        for i in (0, 4):
+            steps[i] = Second(user_speaking=True, plain_ms=700)
+            steps[i+1] = Second("speak", "Held", end_of_turn=True)
+            steps[i+2] = Second("speak", "Answer", end_of_turn=True, audio=np.full(4800, .1))
+    fake = Service(Scenario(steps))
+    with patch.object(app, "Store", return_value=fake.store):
+        server = app.create_app({**app.DEFAULTS, **fake.cfg, "voice": "fake"})
+    service = server.state.service
+    service.runtime, service.on_gpu, service.admission = fake.runtime, fake.on_gpu, fake.admission
+    handler = next(r.endpoint for r in server.routes if r.path == "/v1/realtime")
+
+    async def serve(socket):
+        await handler(Socket(socket))
+
+    async with websockets.serve(serve, "127.0.0.1", 0) as listener:
+        url = f"ws://127.0.0.1:{listener.sockets[0].getsockname()[1]}/v1/realtime"
+        m = await run(case, SageRealtimeTransport(url), tts=TestTone())
+    assert not fake.runtime.steps
+    return m
+
+
+class Bench(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        async def replay():
+            with patch.object(engine, "Session", Model):
+                return await asyncio.gather(*(exercise(name) for name in
+                                              ("echo_only", "double_talk_barge", "meeting_handover",
+                                               "followup_attention")))
+
+        cls.echo, cls.barge, cls.meeting, cls.attention = asyncio.run(replay())
+
+    def test_echo(self):
+        reply, = self.echo["reply_completeness"].values()
+        self.assertEqual(reply["generated_seconds"], 4)
+        self.assertTrue(reply["transcript_complete"])
+        self.assertEqual(reply["ratio"], 1)
+        self.assertEqual(self.echo["false_interrupts"], 0)
+        self.assertEqual(self.echo["barge_ins_attempted"], 0)
+
+    def test_barge(self):
+        reply, = self.barge["reply_completeness"].values()
+        self.assertTrue(0 < reply["ratio"] < 1)
+        self.assertEqual(self.barge["false_interrupts"], 0)
+        self.assertEqual(self.barge["barge_ins_attempted"], 1)
+        self.assertEqual(self.barge["barge_ins_caught"], 1)
+
+    def test_attention(self):
+        self.assertEqual(failures(self.attention, load("followup_attention")["expect"]), [])
+        self.assertEqual(self.attention["granted"], 2)
+        first, second = self.attention["time_to_first_audio"]
+        self.assertTrue(1 < first < 3 and 1 < second < 3)
+
+    def test_meeting(self):
+        self.assertEqual(self.meeting["granted"], 1)
+        self.assertGreaterEqual(self.meeting["held"], 3)
+        self.assertGreaterEqual(self.meeting["replaced"], 1)
+        self.assertEqual(len(self.meeting["decision_latency"]), 4)
+        delegate, = (d for d in self.meeting["decisions"] if d["decision"] == "delegate")
+        self.assertIn(delegate["reason"], ("supervisor", "personal-request"))
+        self.assertEqual(delegate["utterance"], load("meeting_handover")["lines"][0]["text"])
+        self.assertEqual(delegate["query"], delegate["utterance"])
+        self.assertIn(delegate["latency"], self.meeting["decision_latency"])
+        self.assertEqual(len(self.meeting["handover_to_spoken"]), 1)
+
+    def test_handover_spoken(self):
+        self.assertEqual(failures(self.meeting, load("meeting_handover")["expect"]), [])
+        self.assertEqual(self.meeting["waiting_lines"], 3)
+        delay, = self.meeting["handover_to_spoken"].values()
+        print(f"handover_to_spoken {delay:.3f} s")
+        self.assertIsNotNone(delay)
+        self.assertTrue(0 <= delay < 2)
+
+
+class BenchInputs(unittest.TestCase):
+    def test_transcript_clock(self):
+        async def check():
+            transport = SageRealtimeTransport()
+            transport.connect = transport.send_audio = transport.close = AsyncMock()
+            clock = asyncio.get_running_loop().time
+            received = []
+
+            async def events():
+                yield dict(type="utterance_start", started_seq=1, utterance_id="u")
+                await asyncio.sleep(.1)
+                yield dict(type="utterance_end", started_seq=1, ended_seq=1, utterance_id="u")
+                await asyncio.Event().wait()
+
+            transport.events = events
+            transport.submit = lambda uid, text: received.append((clock()-start, uid, text))
+            tts = Mock()
+            tts.synthesize.return_value = np.ones(7200, np.float32)*.05
+            case = load("followup_attention")
+            case.update(seconds=.6, lines=case["lines"][:1], transcript_delay=.1)
+            start = clock()
+            metrics = await run(case, transport, tts=tts, voice="model")
+            line, = metrics["lines"]
+            self.assertEqual(line["end"], .3)
+            tts.synthesize.assert_called_once_with(line["text"], "model")
+            (when, uid, text), = received
+            self.assertEqual((uid, text), ("u", line["text"]))
+            self.assertAlmostEqual(when, .4, delta=.1)
+
+        asyncio.run(check())
+
+    def test_piper_cache(self):
+        def synthesize(args, **options):
+            self.assertEqual(options["input"], "Question?\n")
+            sf.write(args[-1], np.ones(18000)*.1, 12000)
+
+        with TemporaryDirectory(dir=".") as cache, patch("subprocess.run", side_effect=synthesize) as command:
+            tts = PiperCommand("local piper", cache)
+            for voice in ("one", "one", "two"):
+                audio = tts.synthesize("Question?", voice)
+                self.assertEqual(audio.dtype, np.float32)
+                self.assertEqual(audio.shape, (36000,))
+            self.assertEqual(command.call_count, 2)
+
+    def test_no_audio(self):
+        result = summarize([(1, dict(type="done", reply_id="empty"))], [], {})
+        with patch("sys.argv", ["bench", "--scenario", "echo_only"]), \
+                patch("sage_bench.__main__.run", return_value=result), \
+                redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(SystemExit, "replies_min.*no reply audio"):
+                main()
+
+    def test_missing_result(self):
+        expected = {"handover_spoken_within_s": 2}
+        for times in ({}, {"id": None}, {"id": 2.1}):
+            self.assertTrue(failures({"handover_to_spoken": times}, expected))
+
+
+class Acoustics(unittest.TestCase):
+    def test_recover_delay(self):
+        def wav(x):
+            f = io.BytesIO()
+            sf.write(f, x, 24000, format="WAV")
+            f.seek(0)
+            return f
+
+        x = np.random.default_rng(7).normal(0, .1, 24000)
+        h = estimate(wav(np.pad(.4*x[:-123], (123, 0))), wav(x), duration=.02)
+        self.assertEqual(np.argmax(abs(h)), 123)
+        self.assertAlmostEqual(h[123], .4, places=2)
+
+    def test_measured_tail(self):
+        f = io.BytesIO()
+        np.save(f, np.array([0., .5, .25]))
+        f.seek(0)
+        mic = Microphone("measured", path=f, gain=.5)
+        silence = np.zeros(2)
+        before = mic.mix(np.array([0., 1.]), silence)
+        after = mic.mix(silence, silence)
+        np.testing.assert_allclose(before, silence, atol=.001)
+        np.testing.assert_allclose(after, [.25, .125], atol=.001)
+
+    def test_private_capture(self):
+        if not os.getenv("SAGE_ECHO_CASE"):
+            self.skipTest("Set SAGE_ECHO_CASE to replay a capture")
+        folder = Path(os.environ["SAGE_ECHO_CASE"]).expanduser()
+        mic, ref = folder / "mic-as-sent.wav", folder / "reference.wav"
+        if not (mic.is_file() and ref.is_file()):
+            self.skipTest("Private capture unavailable")
+        h = estimate(mic, ref)
+        self.assertTrue(np.isfinite(h).all() and np.any(h))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
