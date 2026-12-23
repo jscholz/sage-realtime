@@ -52,7 +52,8 @@ class TranscriptMatcher:
         if kind not in (wire.SAGE_UTTERANCE, "utterance_start", "utterance_end"):
             return []
         boundary = span[0] if span else self.consumed
-        if "ended_seq" not in event and kind != "utterance_end":
+        ending = "ended_seq" in event or kind == "utterance_end"
+        if not ending:
             self.start = boundary or 0
             if span:
                 self.consumed = span[1]
@@ -62,7 +63,7 @@ class TranscriptMatcher:
         if not self.replay and event.get("source") == "text":
             return []
         if self.overlap and span:
-            # Include the full reporting unit at either utterance boundary.
+            # Short clips can fall entirely within a boundary unit.
             boundary = span[1]
         if boundary is None:
             # Legacy transports with no capture clock report one second per unit.
@@ -70,8 +71,16 @@ class TranscriptMatcher:
             boundary = event.get("ended_seq", event["started_seq"]) * self.rate
 
         if self.overlap:
-            return [line for line in lines
-                    if line["start"] * self.rate < boundary and line["end"] * self.rate > self.start]
+            def overlaps(line):
+                start, end = line["start"] * self.rate, line["end"] * self.rate
+                # The end event reports the first non-speaking unit. A clip
+                # starting there and continuing into the next unit has no
+                # overlap with detected speech. Leave it for the next onset.
+                if ending and span and start >= span[0] and end > boundary:
+                    return False
+                return start < boundary and end > self.start
+
+            return [line for line in lines if overlaps(line)]
 
         def midpoint(line):
             return (line["start"] + line["end"]) * self.rate / 2
