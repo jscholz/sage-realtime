@@ -147,11 +147,11 @@ class Runtime:
         rt.vocoder.set_voice(voice_wav)
         rt.gate = InputGate(vad_model)
         rt.tokenizer_file = str(Path(checkpoint) / "tokenizer.json")
-        torch.cuda.synchronize()
+        torch.cuda.synchronize(device)
         rt.details = dict(
             checkpoint=str(checkpoint), language_model_bits=bits, vision=bool(vision), voice=str(voice_wav),
-            gpu=torch.cuda.get_device_name(0), load_seconds=round(time.monotonic() - started, 1),
-            allocated_gib=round(torch.cuda.memory_allocated() / 2**30, 2),
+            gpu=torch.cuda.get_device_name(device), load_seconds=round(time.monotonic() - started, 1),
+            allocated_gib=round(torch.cuda.memory_allocated(device) / 2**30, 2),
             ours=["input gate", "audio encoder", "language model", "conversation loop", "speech-token model", "vision", "speech scheduling"]
             + (["token-to-waveform"] if own else []),
             original=[] if own else ["token-to-waveform (stepaudio2)"],

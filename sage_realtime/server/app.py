@@ -2,8 +2,7 @@ r"""The web service around sage_realtime.engine.
 
     python -m sage_realtime.server --config service.json
 
-One process: it loads the models once, serves the page, and holds one
-conversation at a time (a second caller is told the line is busy).
+One worker per GPU. Both transports use the same worker-local seats.
 
 On /ws an accepted conversation gets ready first, then session.updated
 with session.sage.assists. ready.backend is {"model":"..."} for a configured
@@ -40,10 +39,10 @@ import json
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
+from types import MappingProxyType
 
 import numpy as np
 from fastapi import FastAPI, Request, WebSocket          # at module level: the route's type hints are resolved from here
@@ -55,6 +54,8 @@ from sage_protocol import PROTOCOL, Profile
 from .. import echo
 from ..conditioning import input_conditioner
 from ..config import ProcessConfig, SessionConfig, resolve, wake_names
+from .admission import Admission, DeviceTelemetry, WorkerSnapshot
+from .deployment import load_runtime, release_runtime, sweep_sessions
 from .store import Store
 from .auth import RedactTokens, accept_socket, access_token
 
@@ -62,11 +63,18 @@ HERE = Path(__file__).parent
 DEFAULTS = ProcessConfig().model_dump()  # compatibility for embedded servers
 
 
-class Service:
-    def __init__(self, cfg: ProcessConfig | dict, *, runtime=None, store_factory=None, reference_factory=None):
+class Service(Admission):
+    def __init__(self, cfg: ProcessConfig | dict, *, runtime=None, store_factory=None, reference_factory=None,
+                 hosted_factory=None, runtime_factory=load_runtime, sweeper_factory=sweep_sessions,
+                 telemetry: DeviceTelemetry | None = None, worker_id: str | None = None):
         # Embedded reference factories can expose changing wake names to health.
         source = cfg.get("assist") if reference_factory and isinstance(cfg, dict) else None
-        self.cfg = cfg = ProcessConfig.model_validate(cfg)
+        cfg = ProcessConfig.model_validate(cfg)
+        super().__init__(cfg, runtime, telemetry)
+        self.worker_id = worker_id or uuid.uuid4().hex
+        self.runtime_factory = runtime_factory
+        self.sweeper_factory = sweeper_factory
+        self.hosted_factory = hosted_factory
         self.wake_names = (lambda: wake_names(source.get("names"))) if isinstance(source, dict) else (
             lambda: wake_names(cfg.assist.names) if cfg.assist else [])
         self.gpu = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gpu")       # every model call runs here, one at a time
@@ -74,20 +82,15 @@ class Service:
         if cfg.batching:
             from .batcher import Batcher
 
-            self.batcher = Batcher(on_busy=lambda s, e: self._busy_add(s, e))   # replaces the executor for all GPU work
-        self.runtime = runtime
-        self.active: set[str] = set()  # includes handshakes
+            self.batcher = Batcher(on_busy=self._busy_add)   # replaces the executor for all GPU work
         self.started = time.time()
-        self.served = 0
-        self.busy: list[tuple[float, float]] = []    # (start, end) of recent GPU calls, for the load figure
-        self.worst_wait = 0.0                        # longest a second of audio waited for the GPU, last minute
-        self.worst_wait_at = 0.0
         self.store = (store_factory or Store)(cfg.store, cfg.ttl_days, tuple(cfg.also_sweep), keep_frames=cfg.keep_frames)
         self.reference = None
         if cfg.assist:
-            from .hosted import Reference
+            if reference_factory is None:
+                from .hosted import Reference as reference_factory
 
-            self.reference = (reference_factory or Reference)(source if source is not None else cfg.assist)
+            self.reference = reference_factory(source if source is not None else cfg.assist)
         self.prompt = Path(cfg.frontend_prompt).read_text()
         # Voices a caller may choose by name; "voice" (a file) is the default and is always offered.
         self.voices = {str(k): str(v) for k, v in (cfg.voices or {}).items()}
@@ -95,115 +98,21 @@ class Service:
         self.voices.setdefault(self.default_voice, str(cfg.voice))
 
     def load(self) -> None:
-        import torch
-
-        from ..engine import Runtime
-
-        # The little CPU work per second (spectrogram, speech detector) is faster
-        # and steadier on one thread: a thread team stalls for ~0.1 s whenever
-        # the machine is busy with something else.
-        torch.set_num_threads(1)
-
-        self.runtime = Runtime.load(self.cfg.checkpoint, voice_wav=self.cfg.voice, vad_model=self.cfg.vad_model,
-                                    bits=self.cfg.bits, vision=self.cfg.vision, sound=self.cfg.sound, sound_cache=self.cfg.sound_cache)
+        self.runtime = self.runtime_factory(self.cfg, self.telemetry.device_index)
         if self.batcher is not None:
             self.batcher.llm = self.runtime.llm
 
     def reload(self, bits: int) -> None:
         """Load the language model again at another precision (GPU thread). The
         caller makes sure nobody is talking; new callers are told it is starting."""
-        import gc
-
-        import torch
-
         self.runtime = None
         if self.batcher is not None:
             self.batcher.llm = None
         gc.collect()
-        torch.cuda.empty_cache()
+        if self.runtime_factory is load_runtime:
+            release_runtime()
         self.cfg = self.cfg.model_copy(update={"bits": bits})
         self.load()
-
-    def capacity(self) -> int:
-        """Conversations at once: as configured with our sound stage; one with the
-        original (it has a single global stream)."""
-        if self.runtime is not None and not hasattr(self.runtime.vocoder, "fork"):
-            return 1
-        return max(1, int(self.cfg.max_conversations))
-
-    def admission(self) -> tuple[bool, str]:
-        """May another conversation start? (ok, reason). A fixed ceiling
-        (max_conversations: memory) and a check on measured load (compute): the
-        GPU's busy share over the last 10 s, scaled by (n + 1) / n, must stay under
-        admit_busy_max, and no second of audio may have waited more than
-        admit_wait_max for the GPU in the last minute; and the recent memory peak
-        plus one more conversation must fit what this process can use (other
-        programs on the GPU subtracted). The load check does not apply to the
-        first conversation. All measured, so the same settings hold on any GPU,
-        precision or batching choice."""
-        n = len(self.active)
-        if self.runtime is None or getattr(self, "reloading", False):
-            return False, "starting"
-        if n >= self.capacity():
-            return False, "full"
-        # Memory, for every caller including the first: the GPU may be shared with other
-        # programs that can allocate memory between calls.
-        memory = self.memory_figure()
-        margin = self.cfg.admit_memory_margin_gib
-        if margin is not None and memory and memory["peak_gib"] + memory["per_conversation_gib"] > memory["total_gib"] - margin:
-            return False, "memory"
-        if n == 0:
-            return True, ""
-        figure = self.load_figure()
-        busy_max, wait_max = self.cfg.admit_busy_max, self.cfg.admit_wait_max
-        if busy_max is not None and figure["busy"] * (n + 1) / n > busy_max:
-            return False, "loaded"
-        if wait_max is not None and figure["worst_wait_s"] > wait_max:
-            return False, "loaded"
-        return True, ""
-
-    def memory_figure(self) -> dict:
-        """GPU memory for admission: the peak allocated over the last 1-2 minutes
-        (the batched rounds' working memory included), what one conversation
-        holds (measured: allocated now minus allocated with none, per
-        conversation; the configured figure until then), and the card's total."""
-        import torch
-
-        if self.runtime is None or not torch.cuda.is_available():
-            return {}
-        now = time.monotonic()
-        allocated = torch.cuda.memory_allocated()
-        if not hasattr(self, "base_allocated") or not self.active:
-            self.base_allocated = min(getattr(self, "base_allocated", allocated), allocated) if self.active else allocated
-        n = len(self.active)
-        # The peak describes the conversations running now: start it again whenever their
-        # number changes (a finished call's peak, counted plus one more conversation, turned
-        # the next caller away for minutes, 21 Dec on the 4090).
-        key = (n, self.served)                       # (calls come and go between looks: count starts too)
-        if key != getattr(self, "peak_key", None):
-            torch.cuda.reset_peak_memory_stats()
-            self.peak_previous, self.peak_reset_at, self.peak_key = 0, now, key
-        peak = torch.cuda.max_memory_allocated()
-        if now - getattr(self, "peak_reset_at", 0.0) > 60.0:
-            self.peak_previous = peak
-            torch.cuda.reset_peak_memory_stats()
-            self.peak_reset_at = now
-        measured = (allocated - self.base_allocated) / n / 2**30 if n else 0.0
-        per = max(float(self.cfg.conversation_gib or 0.0), measured)
-        if n == 0:
-            # the first conversation also brings the working memory of its steps
-            per = max(per, float(self.cfg.first_conversation_gib or 0.0))
-        # Other programs on the same GPU (e.g. an embedding server next to us on a 4090) hold
-        # memory we cannot use: count only what is left for this process.
-        free, total = torch.cuda.mem_get_info()
-        others = max(0, total - free - torch.cuda.memory_reserved())
-        return dict(peak_gib=max(peak, getattr(self, "peak_previous", 0)) / 2**30, per_conversation_gib=per,
-                    total_gib=(total - others) / 2**30, others_gib=others / 2**30)
-
-    def _busy_add(self, start: float, end: float) -> None:
-        self.busy.append((start, end))
-        if len(self.busy) > 4000:
-            del self.busy[:2000]
 
     async def run_step(self, make_generator):
         """One conversation-second through the batcher (batching on)."""
@@ -217,32 +126,13 @@ class Service:
             try:
                 return fn(*args, **kwargs)
             finally:
-                end = time.monotonic()
-                self.busy.append((start, end))
-                if len(self.busy) > 4000:
-                    del self.busy[:2000]
+                self._busy_add(start, time.monotonic())
 
         return await asyncio.get_running_loop().run_in_executor(self.gpu, timed)
 
-    def note_wait(self, seconds: float) -> None:
-        now = time.monotonic()
-        if seconds >= self.worst_wait or now - self.worst_wait_at > 60:
-            self.worst_wait, self.worst_wait_at = seconds, now
-
-    def load_figure(self) -> dict:
-        """How hard the GPU is working: share of the last 10 s spent on model calls
-        (1.0 = saturated: seconds of audio start to queue), worst wait, memory."""
-        import torch
-
-        now = time.monotonic()
-        busy = sum(max(0.0, min(e, now) - max(s, now - 10.0)) for s, e in self.busy if e > now - 10.0) / 10.0
-        memory = dict(reserved_gib=round(torch.cuda.memory_reserved() / 2**30, 2),
-                      total_gib=round(torch.cuda.get_device_properties(0).total_memory / 2**30, 2)) if self.runtime is not None else {}
-        return dict(busy=round(busy, 3), worst_wait_s=round(self.worst_wait if now - self.worst_wait_at <= 60 else 0.0, 3), **memory)
-
     async def health(self) -> dict:
         admit, why = self.admission()
-        return dict(ready=self.runtime is not None, busy=not admit and self.runtime is not None, busy_reason=why or None, reloading=bool(getattr(self, "reloading", False)),
+        result = dict(ready=self.runtime is not None, busy=not admit and self.runtime is not None, busy_reason=why or None, reloading=self.reloading,
                     memory={k: round(v, 2) for k, v in self.memory_figure().items()}, precision_switch=bool(self.cfg.precision_switch), conversations=len(self.active), max_conversations=self.capacity(), name=self.cfg.name,
                     runtime=self.runtime.details if self.runtime else None, camera=bool(self.cfg.vision),
                     backend=self.reference.describe() if self.reference else None,
@@ -252,20 +142,30 @@ class Service:
                     voices=sorted(self.voices), voice=self.default_voice, load=self.load_figure(), transcribes_listener=bool(self.reference and self.reference.stt),
                     supervisor=bool(self.reference), assist_bias=self.cfg.assist_bias, tail=self.cfg.tail,
                     served=self.served, up_seconds=round(time.time() - self.started), token_required=bool(self.cfg.token))
+        result["worker"] = self._snapshot(admit, result["load"]).as_dict()
+        return result
+
+    def snapshot(self) -> WorkerSnapshot:
+        return self._snapshot(self.admission()[0], self.load_figure())
+
+    def _snapshot(self, accepting, load):
+        from .realtime import MODEL, capabilities
+
+        total, reserved = self.capacity(), len(self.active)
+        runtime = self.runtime
+        bits = runtime.details.get("language_model_bits", self.cfg.bits) if runtime is not None else self.cfg.bits
+        return WorkerSnapshot(
+            worker_id=self.worker_id, protocol=PROTOCOL, capabilities=tuple(capabilities(self)),
+            seats_total=total, seats_reserved=reserved, seats_free=total - reserved,
+            load=MappingProxyType(dict(load)), model=MODEL, precision=bits, accepting=accepting,
+        )
 
 
-@contextmanager
 def reservation(service, slot):
-    """Check and reserve without yielding the event loop to another caller or reload."""
-    admit, why = service.admission()
-    if not admit:
-        yield admit, why
-        return
-    service.active.add(slot)
-    try:
-        yield admit, why
-    finally:
-        service.active.discard(slot)
+    """Use the worker API, retaining the admission/active hooks of embedded services."""
+    if hasattr(service, "reservation"):
+        return service.reservation(slot)
+    return Admission.reservation(service, slot)
 
 
 def _gone(error: BaseException) -> bool:
@@ -516,8 +416,8 @@ class SessionDriver:
 
         link = LocalLink(self.receive_local)
         demo = not self.transport.realtime
-        self.local_events = LocalEvents(link, self.s, self.id, self.session_config.voice, 16000 if demo else 24000)
-        make_hosted = self.hosted_factory or Hosted
+        self.local_events = LocalEvents(link, self.s, self.id, self.session_config.voice, self.capture_rate)
+        make_hosted = self.hosted_factory or getattr(self.s, "hosted_factory", None) or Hosted
         self.hosted = make_hosted(
             self.reference, link, self.display, clock=self.clock, uuid_factory=self.uuid_factory,
             demo=demo, camera=self.session_config.camera, names=names, supervised=self.session_config.supervised,
@@ -991,17 +891,15 @@ def create_app(cfg: ProcessConfig | dict, *, service_factory=None, session_facto
     async def lifespan(app):
         await service.on_gpu(service.load)
 
-        async def sweeper():
-            while True:
-                removed = await asyncio.to_thread(service.store.sweep)
-                if removed:
-                    print(f"expired {len(removed)} recorded session(s)", flush=True)
-                await asyncio.sleep(3600)
-
-        task = asyncio.create_task(sweeper())
-        print("ready:", json.dumps(service.runtime.details), flush=True)
-        yield
-        task.cancel()
+        sweep = getattr(service, "sweeper_factory", sweep_sessions)
+        task = asyncio.create_task(sweep(service.store)) if sweep is not None else None
+        try:
+            print("ready:", json.dumps(service.runtime.details), flush=True)
+            yield
+        finally:
+            if task is not None:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.service = service
@@ -1109,7 +1007,8 @@ def main() -> None:
         raise SystemExit(f"invalid service config: {error}") from None
     app = create_app(cfg)
     import signal
-    signal.signal(signal.SIGUSR1, lambda *_: dump_gpu_holders())   # diagnostics: kill -USR1 <pid>
+    if hasattr(signal, "SIGUSR1"):
+        signal.signal(signal.SIGUSR1, lambda *_: dump_gpu_holders())   # diagnostics: kill -USR1 <pid>
     uds = args.uds or cfg.uds
     if uds:
         Path(uds).unlink(missing_ok=True)

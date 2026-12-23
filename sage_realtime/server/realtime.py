@@ -16,6 +16,7 @@ from ..config import ProcessConfig, query_options
 from .app import SessionDriver, command, reservation
 from .auth import accept_socket, access_token
 
+MODEL = "sage-interaction"
 IN_RATE = 24000          # Realtime audio, both directions
 MODEL_RATE = 16000
 MAX_RESULT_CHARS = 700
@@ -25,16 +26,20 @@ def _event(kind: str, /, **fields) -> str:
     return json.dumps(dict(type=kind, **fields), ensure_ascii=False)
 
 
-def _sage_view(service, max_seconds: int | None = None) -> dict:
-    capabilities = CAPABILITIES + ([HOSTED_CAPABILITY] if getattr(service, "reference", None) else [])
+def capabilities(service) -> list[str]:
+    supported = CAPABILITIES + ([HOSTED_CAPABILITY] if getattr(service, "reference", None) else [])
     if echo.available():
-        capabilities.extend(ECHO_CAPABILITIES)
+        supported.extend(ECHO_CAPABILITIES)
+    return supported
+
+
+def _sage_view(service, max_seconds: int | None = None) -> dict:
     cfg = ProcessConfig.model_validate(service.cfg)
-    return dict(protocol=PROTOCOL, assists=["server", "client"], capabilities=capabilities, max_session_seconds=max_seconds or cfg.max_session_seconds, idle_seconds=cfg.idle_seconds)
+    return dict(protocol=PROTOCOL, assists=["server", "client"], capabilities=capabilities(service), max_session_seconds=max_seconds or cfg.max_session_seconds, idle_seconds=cfg.idle_seconds)
 
 
 def _created(service):
-    return dict(type="realtime", object="realtime.session", model="sage-interaction", sage=_sage_view(service))
+    return dict(type="realtime", object="realtime.session", model=MODEL, sage=_sage_view(service))
 
 
 def _settings(session: dict) -> dict:
@@ -91,7 +96,7 @@ class RealtimeEvents:
         return f"{prefix}_{self.session_id}_{self.counter}"
 
     def _session_view(self, sage):
-        return dict(type="realtime", object="realtime.session", id=self.session_id, model="sage-interaction", sage=sage,
+        return dict(type="realtime", object="realtime.session", id=self.session_id, model=MODEL, sage=sage,
                     output_modalities=["audio"], audio=dict(input=dict(format=dict(type="audio/pcm", rate=self.rate), turn_detection=dict(
                         type="server_vad", interrupt_response=sage.get("interrupt_response", True))),
                                                             output=dict(format=dict(type="audio/pcm", rate=IN_RATE), voice=self.voice)),
