@@ -185,6 +185,15 @@ def _put(mapping, key, value):
         del mapping[next(iter(mapping))]
 
 
+
+def _opener_is_echo(words, i, reply, j):
+    """A seam opener (and, so, ...) matching reply[j] is echo only if the reply ends there or the line continues it."""
+    if words[i] not in OPENERS:
+        return True
+    if j + 1 >= len(reply):
+        return True
+    return i + 1 < len(words) and _seam_match(words[i + 1], reply[j + 1], anchored=True)
+
 class SelfSpeechFilter:
     def __init__(self, rate=24000):
         self.rate = rate
@@ -250,8 +259,9 @@ class SelfSpeechFilter:
 
         # A new sentence can begin with the very conjunction that
         # continues the reply. Require following anchors to remove it.
+        # A capitalised opener mid-line also starts the user's sentence (speech-to-text often omits the period).
         boundaries = {i for i, (a, _) in enumerate(spans) if a and words[i] in OPENERS
-                      and tokens[a - 1].group().endswith((".", "!", "?"))}
+                      and (tokens[a - 1].group().endswith((".", "!", "?")) or tokens[i].group()[:1].isupper())}
         remove = set()
         seams = set()
         for rid, units in replies.items():
@@ -265,10 +275,13 @@ class SelfSpeechFilter:
                 if left and first and _seam_match(words[left - 1], reply[first - 1], anchored=True):
                     seams.add(left - 1)
                 if (right not in boundaries and right < len(words) and last < len(reply)
-                        and _seam_match(words[right], reply[last], anchored=True)):
+                        and _seam_match(words[right], reply[last], anchored=True)
+                        and _opener_is_echo(words, right, reply, last)):
                     seams.add(right)
             if not require_prefix and any(_seam_match(words[0], w, anchored=False) for w in onset_words):
-                seams.add(0)
+                # An opener at the line start is echo only if the reply was ending on it, not continuing past it.
+                if words[0] not in OPENERS or (onset_words and _word(onset_words[-1]) == words[0]):
+                    seams.add(0)
 
         # Require a distinct continuation. Do not grow a seam recursively
         # or let removing one word turn a short line into a full drop.

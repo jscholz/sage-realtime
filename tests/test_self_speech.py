@@ -146,6 +146,10 @@ def test_numbers_and_openers():
     user = "And what about gluten free flour?"
     f.observe(dict(UNIT, text="A bicycle uses chainrings at the front and a cassette"))
     assert f.clean("bicycle uses chainrings in the front. " + user, 2, 2) == user
+    # Bench shapes that lost the opener: no period before a capitalised "And", and "And" alone at line start.
+    f.observe(dict(UNIT, text="A bicycle has chain rings at the front and a cassette at the back"))
+    assert f.clean("bicycle has chain rings at the front " + user, 2, 2) == user
+    assert f.clean(user, 2, 2) == user
     user = "Can you repeat the first step?"
     for forms in [
         ("eighteen seventy six", "1876", "'18 '76", "18 76", "one thousand eight hundred and seventy-six"),
