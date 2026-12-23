@@ -3,21 +3,45 @@ import os
 import warnings
 from dataclasses import field
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Literal, get_args
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationError, field_validator, model_validator
 from pydantic.dataclasses import dataclass
 
 from sage_protocol import Profile
 
-Level = Annotated[float, Field(ge=0)]
-Probability = Annotated[float, Field(ge=0, le=1)]
-Count = Annotated[int, Field(ge=0)]
+
+def json_number(value):
+    """Allow numeric conversions without accepting booleans or strings."""
+    if type(value) not in (int, float):
+        raise ValueError("expected a number")
+    return value
+
+
+Number = Annotated[float, Field(strict=False), BeforeValidator(json_number)]
+Level = Annotated[Number, Field(ge=0)]
+Probability = Annotated[Number, Field(ge=0, le=1)]
+Integer = Annotated[int, Field(strict=False), BeforeValidator(json_number)]
+Count = Annotated[Integer, Field(ge=0)]
 Array = BeforeValidator(lambda v: tuple(v) if isinstance(v, list) else v)
 
 
 class Settings(BaseModel):
     model_config = ConfigDict(strict=True, frozen=True, extra="forbid", allow_inf_nan=False)
+
+    @model_validator(mode="before")
+    @classmethod
+    def optional_defaults(cls, data):
+        # Preserve explicit null where it has meaning (e.g. unlimited frame memory).
+        if not isinstance(data, dict):
+            return data
+        values = data.copy()
+        for key, value in data.items():
+            field = cls.model_fields.get(key)
+            if (value is None and field is not None and not field.is_required()
+                    and type(None) not in get_args(field.annotation)):
+                del values[key]
+        return values
 
 
 class Policy(Settings):
@@ -33,10 +57,10 @@ class Policy(Settings):
     near_min_rms: Level = .006
     near_clear_rms: Level = .02
     near_loud_rms: Level = .04
-    near_start_db: float = 4
-    near_clear_db: float = 7
-    near_min_db: float = 10
-    near_coherent_db: float = 15
+    near_start_db: Number = 4
+    near_clear_db: Number = 7
+    near_min_db: Number = 10
+    near_coherent_db: Number = 15
     near_low_coherence: Probability = .45
     near_high_coherence: Probability = .70
     near_max_coherence: Probability = .75
@@ -48,7 +72,23 @@ class Policy(Settings):
     near_band_rms: Level = .004
     near_continuity_ratio: Level = .5
     near_prior_power: Level = .25
+    near_quiet_clean_rms: Level = .02
+    near_quiet_db: Number = 10
+    near_pass_rms: Level = .04
+    near_pass_db: Number = 4
+    near_pass_trained_db: Number = 7
+    near_weak_raw_rms: Level = .04
+    near_coherent_rms: Level = .006
+    near_cold_db: Number = 7
+    near_trained_rms: Level = .006
+    near_unknown_power: Level = .25
+    near_continuity_rms: Level = .02
+    near_cold_train_coherence: Probability = .70
+    near_train_rms: Level = .002
+    aec_search_rms: Level = .006
     aec_delay_ms: Count = 180
+    tail_closing_probability: Probability = .9
+    tail_overlap_probability: Probability = .98
     tail_interrupt_rms: Level = .01
     tail_min_remaining_s: Level = 0.
     tail_min_clean: Level = .02
@@ -65,25 +105,29 @@ class Policy(Settings):
     playback_grace_s: Level = .5
     playback_lead_s: Level = .2
     max_pending_requests: Count = 4
-    queue_limit: int = Field(16, ge=1)
-    history_limit: int = Field(500, ge=1)
+    queue_limit: Integer = Field(16, ge=1)
+    history_limit: Integer = Field(500, ge=1)
 
 
 class Decision(Settings):
     decode: Literal["greedy", "sampling"] = "greedy"
-    temperature: float = .7
-    top_k: int = 100
+    temperature: Number = .7
+    top_k: Integer = 100
     top_p: Probability = .8
-    listen_scale: float = 1.
-    listen_top_k: int | None = None
+    listen_scale: Number = 1.
+    listen_top_k: Integer | None = None
 
 
-class LLM(Settings):
-    base_url: str
+class HostedLLM(Settings):
+    base_url: str | None = None
     model: str
     api_key: str | None = Field(None, repr=False)
     api_key_env: str | None = None
     extra: dict | None = None  # opaque provider extension
+
+
+class LLM(HostedLLM):
+    base_url: str
 
 
 class Whisper(Settings):
@@ -93,35 +137,17 @@ class Whisper(Settings):
     language: str | None = "en"
 
 
-class Template(Settings):
-    enable_thinking: bool | None = None
-
-
-class Options(Settings):
-    temperature: float | None = None
-    reasoning_effort: str | None = None
-    chat_template_kwargs: Template | None = None
-    max_tokens: int | None = None
-    max_completion_tokens: int | None = None
-    top_p: Probability | None = None
-    top_k: int | None = None
-    seed: int | None = None
-    stop: str | Annotated[tuple[str, ...], Array] | None = None
-    frequency_penalty: float | None = None
-    presence_penalty: float | None = None
-
-
 class Auditor(Settings):
     llm: LLM | None = None
-    options: Options | None = None
+    options: dict | None = None
 
 
 class HostedConfig(Settings):
-    llm: LLM | None = None  # injected reference factories can supply their own model
+    llm: HostedLLM | None = None  # injected reference factories can supply their own model
     whisper: Whisper | None = None
-    supervisor: Options | None = None
+    supervisor: dict | None = None
     auditor: Auditor | None = None
-    fast_check: Options | None = None
+    fast_check: dict | None = None
     names: Annotated[tuple[str, ...], Array] = ()
     audit: Literal["separate", "merged", "shadow"] = "separate"
     check_thinking: bool = True
@@ -129,6 +155,15 @@ class HostedConfig(Settings):
     judged_address: bool = False
     attention_s: Level = 20.
     plain_grant_delay_s: Level = 1.
+
+    @model_validator(mode="before")
+    @classmethod
+    def warn_unknown(cls, data):
+        if isinstance(data, dict):
+            for key in data.keys() - cls.model_fields.keys():
+                warnings.warn(f"ignoring unknown setting assist.{key}", FutureWarning, stacklevel=2)
+            return {k: v for k, v in data.items() if k in cls.model_fields and v is not None}
+        return data
 
 
 class ProcessConfig(Policy):
@@ -141,11 +176,11 @@ class ProcessConfig(Policy):
     voice: str | None = None
     voices: dict[str, str] = {}
     vad_model: str | None = None
-    bits: int = 16
+    bits: Integer = 16
     vision: bool = True
     tail: Literal["spread", "oneshot"] = "spread"
     store: str = "runs"
-    ttl_days: int | float = 7
+    ttl_days: Integer | Number = 7
     also_sweep: Annotated[tuple[str, ...], Array] = ()
     keep_frames: bool = True
     record_default: bool = False
@@ -156,22 +191,27 @@ class ProcessConfig(Policy):
     decision: Decision | None = None
     context_window: Annotated[tuple[Count, Count], Array] = (8000, 5000)
     frame_memory: Count | None = 30
-    assist_bias: float = 3.
+    assist_bias: Number = 3.
     assist_units: Count = 3
     assist_after: Count = 1
     assist_min_speech_ms: Count = 300
     barge_in: bool = True
     batching: bool = False
     precision_switch: bool = False
-    max_conversations: int = Field(2, ge=1)
-    admit_busy_max: float | None = .9
-    admit_wait_max: float | None = .5
-    admit_memory_margin_gib: float | None = 1.
-    conversation_gib: float | None = 2.2
-    first_conversation_gib: float | None = 4.5
+    max_conversations: Integer = Field(2, ge=1)
+    admit_busy_max: Number | None = .9
+    admit_wait_max: Number | None = .5
+    admit_memory_margin_gib: Number | None = 1.
+    conversation_gib: Number | None = 2.2
+    first_conversation_gib: Number | None = 4.5
     uds: str | None = None
     host: str = "127.0.0.1"
-    port: int = Field(18080, ge=0, le=65535)
+    port: Integer = Field(18080, ge=0, le=65535)
+
+    @field_validator("assist")
+    @classmethod
+    def empty_assist(cls, value):
+        return None if value is not None and not value.model_fields_set else value
 
     @field_validator("bits")
     @classmethod
@@ -208,9 +248,9 @@ def translate(data):
             raise ValueError(f"retired setting {note}")
         target = values
         if path.startswith("assist."):
-            if not isinstance(values.get("assist", {}), dict):
+            if values.get("assist") is not None and not isinstance(values["assist"], dict):
                 raise ValueError("assist must be an object")
-            target = values["assist"] = values.get("assist", {}).copy()
+            target = values["assist"] = (values.get("assist") or {}).copy()
         field = path.split(".")[-1]
         if field in target:
             raise ValueError(f"conflicting settings {note}")
@@ -226,6 +266,8 @@ def resolve(data, environ=None):
         cfg = ProcessConfig.model_validate(translate(data))
         if cfg.assist and not cfg.assist.llm:
             raise ValueError("assist.llm is required")
+        if cfg.assist and cfg.assist.llm.base_url is None:
+            raise ValueError("assist.llm.base_url is required")
         overrides = {}
         for key in ("bits", "max_conversations"):
             value = env.get("SAGE_" + key.upper(), "").strip()
@@ -287,19 +329,19 @@ class SessionConfig:
     policy: Policy = field(default_factory=Policy)
     echo_guard: bool = True
     barge_in: bool = True
-    assist_bias: float = ProcessConfig().assist_bias
+    assist_bias: Number = ProcessConfig().assist_bias
     tail: Literal["spread", "oneshot"] = "spread"
     camera: bool = False
     supervised: bool = False
     voice: str = "default"
     record: bool = False
-    max_seconds: int = ProcessConfig().max_session_seconds
+    max_seconds: Integer = ProcessConfig().max_session_seconds
     check_thinking: bool = True
     owner: Literal["server", "client"] = "server"
     capture_mode: Literal["cancelled", "raw"] = "cancelled"
     cleaned_audio: bool | Literal["linear", "aec3"] | None = None
     interrupt_response: bool = True
-    attention_s: Level | None = None
+    attention_s: Count | Level | None = None
     profile: Profile | None = None
     units: bool = False
     names: tuple[str, ...] = ()

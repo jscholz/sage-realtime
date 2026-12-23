@@ -86,7 +86,7 @@ class Service:
         if cfg.assist:
             from .hosted import Reference
 
-            self.reference = (reference_factory or Reference)(cfg.assist)
+            self.reference = (reference_factory or Reference)(source if source is not None else cfg.assist)
         self.prompt = Path(cfg.frontend_prompt).read_text()
         # Voices a caller may choose by name; "voice" (a file) is the default and is always offered.
         self.voices = {str(k): str(v) for k, v in (cfg.voices or {}).items()}
@@ -512,7 +512,7 @@ class SessionDriver:
         if self.hosted:
             self.hosted.assist.names = tuple(names)
             return
-        from .hosted import Hosted, LocalLink
+        from .hosted import Hosted, LocalLink, reference_options
         from .realtime import LocalEvents
 
         link = LocalLink(self.receive_local)
@@ -522,7 +522,7 @@ class SessionDriver:
         self.hosted = make_hosted(
             self.reference, link, self.display, clock=self.clock, uuid_factory=self.uuid_factory,
             demo=demo, camera=self.session_config.camera, names=names, supervised=self.session_config.supervised,
-            careful=self.session_config.check_thinking, fast_options=self.cfg.assist.fast_check if self.cfg.assist else None)
+            careful=self.session_config.check_thinking, fast_options=reference_options(self.reference.config).get("fast_check"))
 
     def _waited(self, received: float) -> float:
         waited = self.clock() - received

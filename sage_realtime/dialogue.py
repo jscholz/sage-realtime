@@ -677,7 +677,7 @@ class Dialogue:
         # before deciding how much playback a cut would save.
         closing = (self.reply is not None and unit.action == "speak" and unit.end_of_turn
                    and unit.speech_done and options.get("near_end") is True
-                   and evidence["plain_probability"] >= self.policy.barge_probability)
+                   and evidence["plain_probability"] >= self.policy.tail_closing_probability)
         if closing and unit.audio is not None:
             remaining += unit.audio.size / 24000
         clear = not levels.get("aec") or float(levels.get("clean_rms") or 0) >= self.tail_min_clean
@@ -685,7 +685,7 @@ class Dialogue:
         # the tail by the time this second is evaluated. Count that overlap
         # only for strong double talk with confirmed playback still pending.
         if (self.reported_remaining and unit.action == "listen" and options.get("near_end") is True
-                and evidence["plain_probability"] >= self.policy.barge_strong_probability
+                and evidence["plain_probability"] >= self.policy.tail_overlap_probability
                 and evidence["plain_ms"] >= self.policy.tail_overlap_ms
                 and (levels.get("clean_rms") or 0) >= self.policy.tail_overlap_rms):
             remaining += evidence["plain_ms"] / 1000

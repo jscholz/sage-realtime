@@ -450,7 +450,9 @@ def test_final_audio_interrupt():
             patch.object(EchoCanceller, "process", Playback.process),
         ):
             events = replay(Scenario([first, last], assists="client"), "/v1/realtime", session_factory=ScoredSession,
-                            cfg=dict(Service.cfg, tail_min_remaining_s=minimum))
+                            # Engine onset probabilities must not change either tail rule.
+                            cfg=dict(Service.cfg, tail_min_remaining_s=minimum,
+                                     barge_probability=1., barge_strong_probability=0.))
         created, = [e for e in events if e["type"] == "response.created"]
         done, = [e for e in events if e["type"] == "sage.reply.done"]
         cuts = [e for e in events if e["type"] == "output_audio_buffer.cleared"]

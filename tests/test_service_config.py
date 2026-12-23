@@ -34,12 +34,11 @@ class ConfigTests(unittest.TestCase):
         for path, value in [
             ("typo", 1), ("bits", "8"), ("bits", 12), ("batching", 1), ("port", True),
             ("context_window", [8000, "5000"]), ("decision.decode", "other"),
-            ("assist", []), ("assist.unknown", False), ("assist.names", ["ok", 1]),
+            ("assist", []), ("assist.names", ["ok", 1]),
             ("assist.llm.moodel", "model"), ("assist.llm.api_key", 42),
             ("assist.whisper.device", 1), ("assist.whisper.typo", 0),
-            ("assist.supervisor.temperature", True), ("assist.supervisor.reasoning_effort", 1),
-            ("assist.fast_check.chat_template_kwargs.enable_thinking", "false"),
-            ("assist.auditor.llm.base_url", 1), ("assist.auditor.options.typo", 2),
+            ("assist.supervisor", 1), ("assist.fast_check", []), ("assist.auditor.options", False),
+            ("assist.auditor.llm.base_url", 1),
             ("assist.audit", "off"), ("assist.judged_address", 1), ("assist.attention_s", -1),
             ("barge_probability", 2), ("grant_ttl_s", float("nan")),
         ]:
@@ -53,6 +52,63 @@ class ConfigTests(unittest.TestCase):
                 resolve(data, {})
             self.assertIn(path, str(caught.exception))
 
+    def test_optional_and_numeric_settings(self):
+        from sage_realtime.config import resolve
+
+        data = dict(weights="weights", voice="voice", voices=None, tail_min_remaining_s=None,
+                    frame_memory=None, idle_seconds=300., port=9000., decision=dict(top_k=20., temperature=1))
+        for empty in (None, {}):
+            cfg = resolve(dict(data, assist=empty), {})
+            self.assertIsNone(cfg.assist)
+            self.assertIsNone(cfg.frame_memory)
+            self.assertEqual((cfg.voices, cfg.tail_min_remaining_s), ({}, 0.))
+            self.assertEqual((cfg.idle_seconds, cfg.port, cfg.decision.top_k), (300, 9000, 20))
+            self.assertIsInstance(cfg.decision.temperature, float)
+        with self.assertRaisesRegex(ValueError, "idle_seconds"):
+            resolve(dict(data, idle_seconds=300.1), {})
+        llm = dict(model="fake", base_url="http://unused")
+        with self.assertRaisesRegex(ValueError, "assist.llm.base_url"):
+            resolve(dict(data, assist=dict(llm=dict(model="fake"))), {})
+        with self.assertWarnsRegex(FutureWarning, "assist.old_option"):
+            cfg = resolve(dict(data, assist=dict(llm=llm, names=None, old_option=True)), {})
+        self.assertEqual(cfg.assist.names, ())
+        self.assertNotIn("old_option", cfg.assist.model_dump())
+
+    def test_embedded_options(self):
+        from sage_realtime.config import HostedConfig
+        from sage_realtime.server.app import Service, SessionDriver
+        from sage_realtime.server.hosted import Reference
+
+        async def exercise(typed):
+            options = dict(extra_body={"provider": None}, min_p=.1, repetition_penalty=1,
+                           chat_template_kwargs={"vendor": [True, "x"]}, stop=["end"])
+            source = dict(llm=dict(model="fake"), supervisor=options, audit="merged",
+                          auditor=dict(options=options), check_thinking=False, fast_check={"seed": 1})
+            decider = Mock()
+
+            def factory(config):
+                self.assertIs(config, source)
+                updated = dict(config, fast_check=options)
+                return Reference(HostedConfig(**updated) if typed else updated, decider_factory=decider)
+
+            service = Service(dict(voice="voice", assist=source), runtime=Mock(details={}),
+                              store_factory=Mock(), reference_factory=factory)
+            driver = SessionDriver(service, AsyncMock(realtime=True), {}, "test")
+            try:
+                decider.assert_called_once_with(model="fake")
+                await driver.set_hosted(True, ())
+                assist = driver.hosted.assist
+                for actual in (assist.supervisor_options, assist.audit_options, assist.check_options):
+                    self.assertEqual(actual, options)
+                    self.assertIsInstance(actual["repetition_penalty"], int)
+            finally:
+                if driver.hosted:
+                    await driver.hosted.close()
+                service.gpu.shutdown()
+
+        for typed in (True, False):
+            asyncio.run(exercise(typed))
+
     def test_legacy(self):
         from sage_realtime.config import resolve
 
@@ -63,8 +119,8 @@ class ConfigTests(unittest.TestCase):
             cfg = resolve(data, {})
         self.assertEqual(cfg.assist.llm.model, "model")
         self.assertFalse(cfg.assist.check_thinking)
-        self.assertEqual(cfg.assist.supervisor.temperature, 0)
-        self.assertEqual(cfg.assist.fast_check.reasoning_effort, "low")
+        self.assertEqual(cfg.assist.supervisor["temperature"], 0)
+        self.assertEqual(cfg.assist.fast_check["reasoning_effort"], "low")
         self.assertEqual(cfg.echo_guard_rms, .01)
         with self.assertRaisesRegex(ValueError, "conflicting"):
             resolve(dict(data, assist=dict(llm=data["backend"])), {})
@@ -105,6 +161,11 @@ class ConfigTests(unittest.TestCase):
             near_low_coherence=.45, near_high_coherence=.70, near_max_coherence=.75, near_train_coherence=.80,
             near_pass_ratio=.8, near_weak_peak=.07, near_quiet_rms=.01, near_prediction_rms=.002,
             near_band_rms=.004, near_continuity_ratio=.5, near_prior_power=.25, tail_interrupt_rms=.01,
+            near_quiet_clean_rms=.02, near_quiet_db=10, near_pass_rms=.04, near_pass_db=4,
+            near_pass_trained_db=7, near_weak_raw_rms=.04, near_coherent_rms=.006, near_cold_db=7,
+            near_trained_rms=.006, near_unknown_power=.25, near_continuity_rms=.02,
+            near_cold_train_coherence=.70, near_train_rms=.002, aec_search_rms=.006,
+            tail_closing_probability=.9, tail_overlap_probability=.98,
             tail_min_remaining_s=0., tail_min_clean=.02, tail_queued_s=.05, tail_overlap_ms=400,
             tail_overlap_rms=.08, grant_ttl_s=8., held_ttl_s=20., wanted_ttl_s=12., call_timeout_s=120.,
             result_authorization_s=60., correction_grant_s=60., result_playback_slack=.5,
@@ -131,6 +192,10 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(SessionOperations(None, None, policy=opts.policy).echo_guard_rms, .1)
         self.assertEqual(SessionOperations(None, None, policy=opts.policy, echo_guard=False).echo_guard_rms, 0)
         self.assertFalse(_near_end(.1, .02, 20, quiet=False, cold=False, policy=opts.policy))
+        # Raising the low-coherence floor leaves trained and coherent detection alone.
+        for coherence in (.55, .72):
+            self.assertTrue(_near_end(coherence, .01, 20, quiet=False, cold=False, policy=opts.policy))
+        self.assertEqual(opts.policy.aec_search_rms, .006)
         self.assertEqual(Dialogue(None, policy=opts.policy).grant_ttl, 2.)
 
     def test_hosted_precedence(self):

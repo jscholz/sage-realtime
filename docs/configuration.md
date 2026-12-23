@@ -4,7 +4,10 @@ The service reads a JSON object at startup. [The configuration model](../sage_re
 defines the accepted keys. Errors identify the field, including nested paths such as
 `assist.auditor.llm.model`. Use JSON numbers and booleans. The server validates the
 file before applying `SAGE_BITS` and `SAGE_MAX_CONVERSATIONS`. Explicit paths take
-precedence over paths derived from `weights`.
+precedence over paths derived from `weights`. Integer settings accept whole-valued
+numbers such as `300.0`. A null `voices`, `assist.names` or `tail_min_remaining_s`
+uses the default. Unknown top-level keys are errors. For this release, unknown
+keys directly under `assist` produce a warning and are ignored.
 
 - **Process** — `ProcessConfig` holds model paths, admission limits, storage, network
   settings and defaults. It supplies a separate `Policy` to each session.
@@ -12,11 +15,13 @@ precedence over paths derived from `weights`.
   `session.update` requests. Query `assist=0|3|5` selects a bias preset.
   `barge=0` disables voice interruption even if the session requests it.
 - **Hosted Assist** — `assist` configures the server's reference client.
+  Omit it or use `null` or `{}` to disable hosted assistance.
   Supply `llm.base_url` and `llm.model`. Optional settings include credentials,
   `whisper`, `names`, `supervisor`, `fast_check`, `audit` (separate, merged or shadow),
   `auditor.llm`, `auditor.options`, `check_thinking`, `early_handoff` and
-  `judged_address`. The provider request payload in `llm.extra` accepts arbitrary
-  JSON fields. Keep secrets in environment variables named by `api_key_env`.
+  `judged_address`. The request dictionaries in `supervisor`, `fast_check`,
+  `auditor.options` and `llm.extra` pass provider fields through unchanged,
+  including nested options such as `chat_template_kwargs`. Keep secrets in environment variables named by `api_key_env`.
 
 ## Echo guard and capture mode
 
@@ -36,14 +41,20 @@ except `result_playback_slack` which is in seconds.
 | Former location | Keys and defaults | Purpose |
 | --- | --- | --- |
 | server/app.py and engine.py | `echo_guard_rms=.015`, `speaking_rms=.002` | Guard cutoff and speech floor after gating. Session can disable the guard. |
-| engine.py and dialogue.py | `barge_rms=.02`, `barge_probability=.9`, `barge_plain_ms=200` | Ordinary interruption without near-end evidence. Probability also gates a closing tail cut. |
-| engine.py and dialogue.py | `barge_near_rms=.025`, `barge_near_ms=96`, `barge_strong_probability=.98`, `barge_strong_ms=64` | Shorter onsets during double talk. Strong probability also gates tail overlap. |
-| echo.py and server/app.py | `aec_delay_ms=180`, `near_quiet_rms=.01` | Initial cancellation delay and quiet render threshold. |
-| echo.py | `near_min_rms=.006`, `near_clear_rms=.02`, `near_loud_rms=.04` | Residual floors for near-end speech. |
-| echo.py | `near_start_db=4`, `near_clear_db=7`, `near_min_db=10`, `near_coherent_db=15` | Required excess over predicted echo for startup, clear, faint and coherent speech. |
-| echo.py | `near_low_coherence=.45`, `near_high_coherence=.70`, `near_max_coherence=.75`, `near_train_coherence=.80` | Choose detection rules and when to learn echo loss. |
-| echo.py | `near_pass_ratio=.8`, `near_weak_peak=.07`, `near_continuity_ratio=.5` | Identify pass-through, weak echo and continuing speech. |
-| echo.py | `near_prior_power=.25`, `near_prediction_rms=.002`, `near_band_rms=.004` | Startup power estimate, prediction floor and band selection. |
+| engine.py | `barge_rms=.02`, `barge_probability=.9`, `barge_plain_ms=200` | Ordinary interruption without near-end evidence. |
+| engine.py | `barge_near_rms=.025`, `barge_near_ms=96`, `barge_strong_probability=.98`, `barge_strong_ms=64` | Shorter onsets during double talk. |
+| echo.py and server/app.py | `aec_delay_ms=180`, `aec_search_rms=.006` | Initial cancellation delay and loudness floor for delay search. |
+| echo.py | `near_quiet_rms=.01`, `near_quiet_clean_rms=.02`, `near_quiet_db=10` | Quiet render threshold and required residual level and margin during quiet playback. |
+| echo.py | `near_low_coherence=.45`, `near_min_rms=.006`, `near_start_db=4` | Low-coherence cutoff, residual floor and margin after cancellation. |
+| echo.py | `near_pass_ratio=.8`, `near_pass_rms=.04`, `near_pass_db=4`, `near_pass_trained_db=7` | Identify pass-through and test for a loud residual or excess over learned echo loss. |
+| echo.py | `near_weak_raw_rms=.04`, `near_weak_peak=.07` | Loud microphone with weak echo correlation before training. |
+| echo.py | `near_high_coherence=.70`, `near_max_coherence=.75`, `near_coherent_rms=.006`, `near_coherent_db=15` | Coherence range, residual floor and margin for highly coherent speech. |
+| echo.py | `near_loud_rms=.04`, `near_cold_db=7` | Moderate coherence before training. |
+| echo.py | `near_trained_rms=.006`, `near_min_db=10`, `near_clear_rms=.02`, `near_clear_db=7` | Moderate coherence after training, with separate level and margin pairs for faint and clear speech. |
+| echo.py | `near_continuity_rms=.02`, `near_continuity_ratio=.5` | Absolute and relative floors for continuing speech. |
+| echo.py | `near_prior_power=.25`, `near_unknown_power=.25`, `near_prediction_rms=.002`, `near_band_rms=.004` | Startup prediction, cap for unknown playback, prediction floor and band selection. |
+| echo.py | `near_cold_train_coherence=.70`, `near_train_coherence=.80`, `near_train_rms=.002` | Initial and subsequent coherence thresholds and render floor for learning echo loss. |
+| dialogue.py | `tail_closing_probability=.9`, `tail_overlap_probability=.98` | Speech probabilities for cutting the final generated audio and counting overlap with queued audio. |
 | server/app.py and dialogue.py | `tail_interrupt_rms=.01`, `tail_min_remaining_s=0`, `tail_min_clean=.02`, `tail_queued_s=.05` | Tail cut level, playback saved, cleaned level and estimated queue floor. |
 | dialogue.py | `tail_overlap_ms=400`, `tail_overlap_rms=.08` | Count sustained double talk overlapping a reported tail. |
 | dialogue.py | `playback_grace_s=.5`, `playback_lead_s=.2`, `result_playback_slack=.5` | Estimated playback end, initial buffering and result release. |

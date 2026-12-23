@@ -273,6 +273,12 @@ class DialogueTests(unittest.TestCase):
             if action == "timeout":
                 self.step("error_result", end_of_turn=True)
 
+    def test_all_outcomes_pending(self):
+        limit = self.driver.session_config.policy.history_limit
+        self.driver.outcomes = {str(i): dict(status="queued") for i in range(limit)}
+        asyncio.run(self.driver.send(dict(type="sage.command", id="new", status="queued")))
+        self.assertEqual(len(self.driver.outcomes), limit + 1)
+
     def test_bounds(self):
         for kind, ttl in (("inject", "expires_ms"), ("handover", "ttl_ms")):
             self.assertEqual(self.command(kind, kind, query="q", content="a", **{ttl: 600001}), "rejected")

@@ -130,10 +130,12 @@ def test_settings():
 
     agent = dict(name=uuid4().hex)
     changes = (update(profile=dict(agent=agent, attention_s=7)), update(attention_s=0),
-               update(profile=dict(agent=agent, attention_s=10)), update(attention_s=-1))
+               update(profile=dict(agent=agent, attention_s=10)), update(attention_s=-1),
+               update(attention_s=20), update(attention_s=20.0))
     events = replay(Scenario([Second(), Second(controls=changes)], assists="client"), "/v1/realtime")
-    assert [e["session"]["sage"].get("attention_s") for e in events
-            if e["type"] == "session.updated"] == [None, 7, 0, 0]
+    values = [e["session"]["sage"].get("attention_s") for e in events if e["type"] == "session.updated"]
+    assert values == [None, 7, 0, 0, 20, 20.0]
+    assert type(values[-2]) is int and type(values[-1]) is float
     assert [e["error"]["code"] for e in events if e["type"] == "error"] == ["unsupported_sage_setting"]
 
 

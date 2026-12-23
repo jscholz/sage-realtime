@@ -78,7 +78,7 @@ def double_talk(clean, raw, reference, rate):
 def _near_end(coherence, clean_rms, margin_db, *, quiet, cold, unknown=False, raw_rms=0., peak=1., policy=Policy()):
     p = policy
     if quiet:
-        return clean_rms > p.near_clear_rms and margin_db > p.near_min_db
+        return clean_rms > p.near_quiet_clean_rms and margin_db > p.near_quiet_db
     if coherence < p.near_low_coherence and not unknown:
         # With <2 dB cancellation, even pure echo clears the 4 dB
         # startup margin (the prior is half the mic amplitude). Weak
@@ -87,23 +87,23 @@ def _near_end(coherence, clean_rms, margin_db, *, quiet, cold, unknown=False, ra
         if clean_rms < p.near_min_rms:
             return False
         if clean_rms >= p.near_pass_ratio * raw_rms:
-            return (clean_rms > p.near_loud_rms and margin_db > p.near_start_db) or (not cold and margin_db > p.near_clear_db)
+            return (clean_rms > p.near_pass_rms and margin_db > p.near_pass_db) or (not cold and margin_db > p.near_pass_trained_db)
         # Before training, the mic prior counts the speaker as echo too.
         # A loud mic with little phase correlation can be double talk even
         # when AEC heavily attenuates the onset. Keep the clean floor.
-        weak_echo = cold and raw_rms >= p.near_loud_rms and peak < p.near_weak_peak
+        weak_echo = cold and raw_rms >= p.near_weak_raw_rms and peak < p.near_weak_peak
         return margin_db > p.near_start_db or weak_echo
     if coherence >= p.near_high_coherence:
         # A quieter second speaker can leave high coherence. Require a
         # large excess over the trained residual in this narrow range.
-        return not cold and coherence < p.near_max_coherence and clean_rms > p.near_min_rms and margin_db > p.near_coherent_db
+        return not cold and coherence < p.near_max_coherence and clean_rms > p.near_coherent_rms and margin_db > p.near_coherent_db
     # The startup mic prior gives uncancelled speech about 6 dB
     # of headroom. A trained model can demand a larger excess.
     if cold:
         # Moderately coherent and nothing learned yet: mostly unconverged echo (GPU meeting run: clean .031,
         # coherence .66, margin 5.5, nobody talking). Real early barge-ins measured coherence < .45.
-        return clean_rms > p.near_loud_rms and margin_db > p.near_clear_db
-    return (clean_rms >= p.near_min_rms and margin_db > p.near_min_db) or (clean_rms > p.near_clear_rms and margin_db > p.near_clear_db)
+        return clean_rms > p.near_loud_rms and margin_db > p.near_cold_db
+    return (clean_rms >= p.near_trained_rms and margin_db > p.near_min_db) or (clean_rms > p.near_clear_rms and margin_db > p.near_clear_db)
 
 
 class DoubleTalk:
@@ -126,7 +126,7 @@ class DoubleTalk:
         if cold and unknown_power is not None:
             # Cap the startup mic prior by ALL available render energy.
             # This still allows a loud independent voice to clear 7 dB.
-            predicted[0] = min(predicted[0], p.near_prior_power * unknown_power)
+            predicted[0] = min(predicted[0], p.near_unknown_power * unknown_power)
         self.tail = next_tail
         predicted = np.maximum(predicted, p.near_prediction_rms**2)
         margins = 10 * np.log10(np.maximum(residual, 1e-12) / predicted)
@@ -136,11 +136,11 @@ class DoubleTalk:
         clean = float(np.sqrt(residual[0]))
         # Continuity: speech that was near-end last second and goes on at a similar level is still near-end, even
         # when the reference changes state under it (a reply ending switched the rule and split a question in two).
-        if not near and self.speech_level and clean >= max(p.near_clear_rms, p.near_continuity_ratio * self.speech_level):
+        if not near and self.speech_level and clean >= max(p.near_continuity_rms, p.near_continuity_ratio * self.speech_level):
             near = True
         self.speech_level = clean if near else 0.
-        if not quiet and unknown_power is None and coherence >= (p.near_high_coherence if cold else p.near_train_coherence):
-            observed = residual / np.maximum(render, p.near_prediction_rms**2)
+        if not quiet and unknown_power is None and coherence >= (p.near_cold_train_coherence if cold else p.near_train_coherence):
+            observed = residual / np.maximum(render, p.near_train_rms**2)
             self.loss = observed if cold else .7 * self.loss + .3 * observed
         return dict(coherence=round(coherence, 4), echo_fraction=round(coherence, 4),
                     phase_peak=round(peak, 4), near_end=bool(near),
@@ -445,7 +445,7 @@ class EchoCanceller(Playback):
         base = levels(clean, raw)
         detector = self.detector
         energy = float(np.sum(wide**2))
-        loud = energy >= len(wide) * self.policy.near_min_rms**2
+        loud = energy >= len(wide) * self.policy.aec_search_rms**2
         now = self.cursor - len(self.pending) - remaining
         if loud and now - self.last_search >= self.rate:
             self.last_search = now
