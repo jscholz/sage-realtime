@@ -84,6 +84,56 @@ def reviewable(reply):
                  or (reply.get("reason") in ("interrupted", "cancelled") and bool(reply["text"].strip()))))
 
 
+@dataclass(frozen=True)
+class Consultation:
+    decision: Decision
+    reason: str
+    text: str
+    promised: dict | None
+    cut: bool | None
+
+
+@dataclass(frozen=True)
+class AuditResult:
+    decision: Decision
+    context: dict
+    revision: int
+    rid: str | None
+    elapsed: float
+    error: str | None
+
+
+@dataclass(frozen=True)
+class CheckResult:
+    reply: dict
+    query: str
+    confirmed: bool
+    correction: str
+    fields: dict
+
+
+@dataclass(frozen=True)
+class Grant:
+    key: str
+    reason: str | None = None  # Result offers need no wake decision.
+
+
+@dataclass(frozen=True)
+class AgentCall:
+    cid: str
+    uid: str | None
+    query: str
+    event: dict
+
+
+class _SessionSnapshot(dict):
+    """Envelope for an unmodified wire value, including malformed inputs."""
+
+
+class HostedSettings(dict):
+    """Local metadata, distinct from untrusted wire and patch keys."""
+
+
 class Assist:
     """Consume one link. Slow calls run alongside the event reader."""
 
@@ -102,7 +152,7 @@ class Assist:
         try:
             assist = cls(link, transcriber, decider, names=names, profile=profile, **options)
             if assist._follow_attention_settings and "attention_s" in settings:
-                assist._set_attention(settings["attention_s"])
+                await assist.observe_settings(dict(attention_s=settings["attention_s"]))
             return assist
         except BaseException:
             await link.aclose()
@@ -171,6 +221,10 @@ class Assist:
         self.calls = {}
         self.grants = {}
 
+    def observe_grant_delay(self, seconds):
+        """Configure the plain grant timer before starting the event reader."""
+        self.plain_grant_delay = seconds
+
     @property
     def attention_s(self):
         return self._attention_s
@@ -213,7 +267,8 @@ class Assist:
         key = wire.error_id(event)
         if not key:
             # Do not treat a queued handshake or unrelated settings as confirmation.
-            if getattr(self.link, "profile_receipts", False):
+            # Legacy duck-typed links can predate the capability.
+            if getattr(self.link, "profile_receipts", SageLink.profile_receipts):
                 return
             # Links without request ids deliver settings responses in send order.
             if event["type"] == "error":
@@ -391,20 +446,30 @@ class Assist:
             self.log(dict(type="assist.error", error=str(error)))
 
     async def observe_settings(self, settings: dict, *, profile=None, names=None, wake_enabled=None):
-        """Apply a client patch, preserving omitted fields."""
+        """Apply a patch, an ordered wire snapshot, or hosted-only metadata."""
         if profile is not None:
             self.observe_profile(profile)
         if names is not None:
             self.names = tuple(names)
         if wake_enabled is not None:
             self.wake_enabled = wake_enabled
-        if "echo" in settings.get("input", {}):
-            self.raw = settings["input"].get("echo") == "raw"
-        self.muted = settings.get("mute", self.muted)
-        self.quiet = settings.get("quiet", self.quiet)
-        await self._apply_settings(settings)
-
-    async def _apply_settings(self, settings):
+        if isinstance(settings, HostedSettings):
+            # The driver needs profile metadata before changing permissions.
+            # LocalLink delivers effective attention later, with mute and speak.
+            if "profile" in settings:
+                self.profile = settings["profile"]
+            return
+        if isinstance(settings, _SessionSnapshot):
+            settings = settings["sage"]
+            if "input" in settings:
+                self.raw = settings["input"].get("echo") == "raw"
+            self.muted = settings.get("mute", False)
+            self.quiet = settings.get("quiet", False)
+        else:
+            if "echo" in settings.get("input", {}):
+                self.raw = settings["input"].get("echo") == "raw"
+            self.muted = settings.get("mute", self.muted)
+            self.quiet = settings.get("quiet", self.quiet)
         previous = self.speak
         self.speak = settings.get("speak", self.speak)
         if self.muted or (previous != self.speak and self.speak != "always"):
@@ -445,11 +510,7 @@ class Assist:
             self._profile_response(event)
         if kind == "session.updated":
             settings = event.get("session", {}).get("sage", {})
-            if "input" in settings:
-                self.raw = settings["input"].get("echo") == "raw"
-            self.muted = settings.get("mute", False)
-            self.quiet = settings.get("quiet", False)
-            await self._apply_settings(settings)
+            await self.observe_settings(_SessionSnapshot(sage=settings))
         elif kind == "sage.utterance":
             if not turn:
                 self.current = uid
@@ -500,12 +561,10 @@ class Assist:
                 turn.offers[held] = call
                 # A fallback must not renew a grant that the server let expire.
                 now = self.clock()
-                if (turn.granted and turn.pending_call == call and held not in self.grants
+                if (turn.granted and turn.pending_call == call
                         and (turn.call_deadline is None or now < turn.call_deadline)
-                        and (turn.granted_at is None or now < turn.granted_at + turn.handover_ttl + 120)
-                        and not self.muted and not self.quiet):
-                    remember(self.grants, held, True)
-                    await self._send("response.create", sage=dict(held_id=held))
+                        and (turn.granted_at is None or now < turn.granted_at + turn.handover_ttl + 120)):
+                    await self._execute(turn, Grant(held))
             else:
                 turn.offers[held] = None
                 turn.held = held
@@ -610,23 +669,7 @@ class Assist:
                 self.log(dict(type="assist.error", call_id=cid, error=str(error)))
                 await self._output(cid, dict(error="Invalid ask_agent request"))
                 return
-            if turn:
-                if self.audit == "merged" and turn.dispatched:
-                    await self._output(cid, dict(error="Already requested for this utterance"))
-                    return
-                turn.dispatched = turn.asked = True
-                if self.audit == "merged":
-                    turn.waiting_handover = None
-                    self._drop_say(turn, "dispatched")
-            self.lines.append((None, f"[asked backend: {query}]"))
-            if self.agent:
-                form = turn.decision.form if turn and turn.decision else "short"
-                early = turn.early if turn else None
-                wrapped = turn and turn.handed_over and (event.get("sage") or {}).get("origin") == "handover"
-                request = Request(cid, query, uid, form, self._frames(turn), self.profile)
-                if turn:
-                    turn.early = None
-                self._start(self._respond(request, early, turn, wrapped))
+            await self._execute(turn, AgentCall(cid, uid, query, event))
 
     async def _listen(self, turn: Turn, audio: AudioChunk, previous):
         if previous:
@@ -754,24 +797,7 @@ class Assist:
                         await self._wake(turn, plain=True)
                     self._start(later())
                 return
-            if self.attention_s:
-                self._attention_turn = turn.uid
-                self._attention_overlap = 0
-                self._attention_end = turn.end if turn.end is not None else turn.start
-            remember(self.grants, key, True)
-            turn.grant_sent = True
-            self._decision(turn, "grant", reason)
-            abilities = self.profile.abilities if self.profile else ""
-            if (not turn.asked and turn.waiting_handover is None and self.personal_handover
-                    and personal_request(turn.text, abilities)):
-                # A lookup of the owner's own data: hand over BEFORE granting, so the voice model delegates
-                # instead of answering from its own head (the LLM decision arrives ~1-2 s after it starts talking).
-                turn.decision = Decision("delegate", turn.text)
-                self._decision(turn, "delegate", "personal-request", turn.text)
-                await self._handover(turn, granted=True)
-            # Without a held reply (the voice did not want to speak) a plain grant lets it answer at its next free second.
-            await self._send("response.create", sage=dict(held_id=turn.held) if turn.held else {})
-            await self._release_handover(turn)
+            await self._execute(turn, Grant(key, reason))
 
     def _log_say_drop(self, turn, rid, reason):
         self.log(dict(type="assist.dropped", utterance_id=turn.uid, reply_id=rid,
@@ -839,40 +865,7 @@ class Assist:
             decision = await consult(self.decider, context, self.supervisor_options, profile=self.profile)
         if promised and decision.decision == "leave":
             decision = Decision("delegate", text)
-        if promised and not cut and turn.uid != self.current:
-            return
-        latest = turn.text or (promised and promised["text"])
-        if self.muted or text != latest or turn.asked:
-            return
-        kind = decision.decision
-        self._decision(turn, kind, reason, decision.query)
-        if turn.uid == self.current and (kind in ("quiet", "resume") or (kind == "delegate" and self.quiet)):
-            self.quiet = kind == "quiet"
-            if self.quiet:
-                self._attention_turn = None
-            await self._send("sage.quiet", on=self.quiet)
-            await self._wake(turn)
-        if not promised and kind in ("delegate", "answer"):
-            turn.decision = decision
-            await self._wake(turn)
-        if kind == "delegate":
-            if turn.asked or self.muted or (promised and not cut and turn.uid != self.current):
-                return
-            if text != (turn.text or (promised and promised["text"])):
-                return
-            if promised:
-                if promised["reply_id"] in turn.handled:
-                    return
-                turn.handled.add(promised["reply_id"])
-            turn.decision = decision
-            if turn.replies and not promised and turn.granted and self.speak != "always":
-                rid = next(reversed(turn.replies))
-                turn.asked = True
-                await self._covered_reply(turn, turn.replies[rid])
-            else:
-                await self._handover(turn, next(reversed(turn.replies)) if promised else None)
-        elif kind == "leave" and not promised and turn.waiting_handover is None:
-            turn.decision = decision
+        await self._execute(turn, Consultation(decision, reason, text, promised, cut))
 
     async def _handover(self, turn, after=None, granted=False):
         if self.turns.get(turn.uid) is not turn or (turn.asked and not after):
@@ -995,15 +988,7 @@ class Assist:
             raise
         if correction and self.result_filter:
             correction = await self._filter_result(correction)
-        self.log(dict(type="assist.check", confirmed=confirmed, correction=correction, **fields))
-        if confirmed:
-            self._decision(turn, "confirmed", "answer_check", query)
-            self.lines.append((None, "[backend confirmed the model's answer]"))
-        if correction and not self.muted:
-            self._decision(turn, "inject", "correction", query)
-            self.lines.append((None, f"[backend corrected: {correction}]"))
-            await self._send("sage.inject", query=query, content=correction, utterance_id=turn.uid,
-                             correction_of=reply["reply_id"])
+        await self._execute(turn, CheckResult(reply, query, confirmed, correction, fields))
 
     def _early(self, turn):
         if (self.early_handoff and self.agent and turn.text and not turn.asked and not turn.early
@@ -1072,10 +1057,16 @@ class Assist:
             error = type(exc).__name__
             decision = Decision("leave")
         elapsed = (self.clock() - started) * 1000
+        await self._execute(turn, AuditResult(decision, context, revision, rid, elapsed, error))
+
+    async def _audit_decision(self, turn, result):
+        decision, context = result.decision, result.context
+        revision, rid = result.revision, result.rid
+        elapsed, error = result.elapsed, result.error
         self.log(dict(type="assist.audit", utterance_id=turn.uid, reply_id=rid,
                       outcome=decision.decision, latency_ms=elapsed, error=error))
         if not self._valid(turn, revision, rid):
-            return
+            return None
         if self.audit == "shadow":
             # Observe real work, including any checker already scheduled. Never
             # make the current path wait for the experimental endpoint.
@@ -1088,44 +1079,101 @@ class Assist:
                                   revision=revision, reply_id=rid,
                                   separate=turn.separate_outcome, merged=decision.decision,
                                   separate_ms=turn.separate_ms or 0, merged_ms=elapsed, error=error))
-            return
+            return None
         if turn.asked or turn.speaking:
-            return
+            return None
         text = context["latest"]
-        kind = decision.decision
-        if kind == "leave":
+        if decision.decision == "leave":
             personal = self.personal_handover and personal_request(text, context["profile"]["abilities"])
             if error and personal and (self.speak == "always" or context["granted"] or addressed(text, self.names)):
-                kind, decision = "tool", Decision("tool", text)
+                decision = Decision("tool", text)
             elif (not error and rid and self.promises
                   and self._classify(turn, turn.replies[rid], covered=follow_up(text)) in (
                       "promise", "decline-or-deflect")):
                 if turn.replies[rid]["reason"] == "completed":
                     await asyncio.sleep(self.promise_delay)
                     if turn.asked or not self._valid(turn, revision, rid):
-                        return
-                kind, decision = "tool", Decision("tool", text)
-        self._decision(turn, kind, "audit_error" if error else "audit", decision.query)
-        granted = turn.granted or turn.held in self.grants
-        if kind == "leave" or (turn.uid != self.current and (kind != "tool" or not granted or self.quiet)):
-            return
-        if kind in ("quiet", "resume") or self.quiet:
+                        return None
+                decision = Decision("tool", text)
+        return decision
+
+    def _consult_current(self, turn, result):
+        # Separate consultations historically follow the words, including a
+        # revision back to the same text. A cut promise can outlive its turn.
+        promised = result.promised
+        if promised and not result.cut and turn.uid != self.current:
+            return False
+        latest = turn.text or (promised and promised["text"])
+        return not self.muted and result.text == latest and not turn.asked
+
+    async def _execute(self, turn, result: Consultation | AuditResult | CheckResult | Grant | AgentCall):
+        """Apply one outcome inline, retaining the freshness contract of its source."""
+        if isinstance(result, Grant):
+            return await self._grant(turn, result)
+        if isinstance(result, AgentCall):
+            return await self._dispatch(turn, result)
+        if isinstance(result, CheckResult):
+            return await self._apply_check(turn, result)
+
+        merged = isinstance(result, AuditResult)
+        if merged:
+            if result.decision.decision not in ("leave", "say", "tool", "quiet", "resume"):
+                return
+            decision = await self._audit_decision(turn, result)
+            if decision is None:  # Stale or shadow.
+                return
+            reason = "audit_error" if result.error else "audit"
+            rid, revision = result.rid, result.revision
+            promised = None
+        else:
+            if result.decision.decision not in ("leave", "answer", "delegate", "quiet", "resume"):
+                return
+            if not self._consult_current(turn, result):
+                return
+            decision, reason, promised = result.decision, result.reason, result.promised
+
+        kind = decision.decision
+        self._decision(turn, kind, reason, decision.query)
+        if merged:
+            granted = turn.granted or turn.held in self.grants
+            if kind == "leave" or (turn.uid != self.current and (kind != "tool" or not granted or self.quiet)):
+                return
+        change_quiet = kind in ("quiet", "resume") or (self.quiet and (merged or kind == "delegate"))
+        if turn.uid == self.current and change_quiet:
             self.quiet = kind == "quiet"
             if self.quiet:
                 self._attention_turn = None
             await self._send("sage.quiet", on=self.quiet)
             await self._wake(turn)
-        if turn.asked or not self._valid(turn, revision, rid):
-            return
-        if kind == "tool":
-            if rid:
-                # Coverage and the completion audit can race to retry the same promise.
-                if rid in turn.handled:
-                    return
-                turn.handled.add(rid)
-            turn.decision = Decision("delegate", decision.query)
-            await self._handover(turn, rid)
+
+        # Separate decisions may grant before handing over. Merged tools
+        # reserve their handover first, then wake to release it.
+        if merged:
+            if turn.asked or not self._valid(turn, revision, rid):
+                return
+        elif not promised and kind in ("delegate", "answer"):
+            turn.decision = decision
             await self._wake(turn)
+
+        if kind in ("delegate", "tool"):
+            if not merged and not self._consult_current(turn, result):
+                return
+            if promised or (merged and rid):
+                reply_id = promised["reply_id"] if promised else rid
+                if reply_id in turn.handled:
+                    return
+                turn.handled.add(reply_id)
+            turn.decision = Decision("delegate", decision.query) if merged else decision
+            if merged:
+                await self._handover(turn, rid)
+                await self._wake(turn)
+            elif turn.replies and not promised and turn.granted and self.speak != "always":
+                turn.asked = True
+                await self._covered_reply(turn, next(reversed(turn.replies.values())))
+            else:
+                await self._handover(turn, next(reversed(turn.replies)) if promised else None)
+        elif kind == "leave" and not promised and turn.waiting_handover is None:
+            turn.decision = decision
         elif kind == "say":
             turn.decision = Decision("answer", decision.query)
             await self._wake(turn)
@@ -1137,6 +1185,68 @@ class Assist:
                 turn.waiting_say = (decision, rid)
             else:
                 await self._say(turn, decision, revision, rid)
+
+    async def _grant(self, turn, result):
+        key, reason = result.key, result.reason
+        if self.muted or self.quiet or key in self.grants:
+            return
+        if reason is None:
+            remember(self.grants, key, True)
+            await self._send("response.create", sage=dict(held_id=key))
+            return
+        if self.attention_s:
+            self._attention_turn = turn.uid
+            self._attention_overlap = 0
+            self._attention_end = turn.end if turn.end is not None else turn.start
+        remember(self.grants, key, True)
+        turn.grant_sent = True
+        self._decision(turn, "grant", reason)
+        abilities = self.profile.abilities if self.profile else ""
+        if (not turn.asked and turn.waiting_handover is None and self.personal_handover
+                and personal_request(turn.text, abilities)):
+            # A lookup of the owner's own data: hand over BEFORE granting, so the voice model delegates
+            # instead of answering from its own head (the LLM decision arrives ~1-2 s after it starts talking).
+            turn.decision = Decision("delegate", turn.text)
+            self._decision(turn, "delegate", "personal-request", turn.text)
+            await self._handover(turn, granted=True)
+        # Without a held reply (the voice did not want to speak) a plain grant lets it answer at its next free second.
+        await self._send("response.create", sage=dict(held_id=turn.held) if turn.held else {})
+        await self._release_handover(turn)
+
+    async def _dispatch(self, turn, result):
+        # Only merged mode rejects distinct call IDs for the same turn.
+        cid, uid, query, event = result.cid, result.uid, result.query, result.event
+        if turn:
+            if self.audit == "merged" and turn.dispatched:
+                await self._output(cid, dict(error="Already requested for this utterance"))
+                return
+            turn.dispatched = turn.asked = True
+            if self.audit == "merged":
+                turn.waiting_handover = None
+                self._drop_say(turn, "dispatched")
+        self.lines.append((None, f"[asked backend: {query}]"))
+        if self.agent:
+            form = turn.decision.form if turn and turn.decision else "short"
+            early = turn.early if turn else None
+            wrapped = turn and turn.handed_over and (event.get("sage") or {}).get("origin") == "handover"
+            request = Request(cid, query, uid, form, self._frames(turn), self.profile)
+            if turn:
+                turn.early = None
+            self._start(self._respond(request, early, turn, wrapped))
+
+    async def _apply_check(self, turn, result):
+        # Checks belong to the original reply even after a transcript revision.
+        reply, query = result.reply, result.query
+        confirmed, correction, fields = result.confirmed, result.correction, result.fields
+        self.log(dict(type="assist.check", confirmed=confirmed, correction=correction, **fields))
+        if confirmed:
+            self._decision(turn, "confirmed", "answer_check", query)
+            self.lines.append((None, "[backend confirmed the model's answer]"))
+        if correction and not self.muted:
+            self._decision(turn, "inject", "correction", query)
+            self.lines.append((None, f"[backend corrected: {correction}]"))
+            await self._send("sage.inject", query=query, content=correction, utterance_id=turn.uid,
+                             correction_of=reply["reply_id"])
 
     async def _say(self, turn, decision, revision, rid):
         content = await self._filter_result(decision.query) if self.result_filter else decision.query

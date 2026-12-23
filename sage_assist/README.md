@@ -399,6 +399,14 @@ optional `profile`, `names` and
 `wake_enabled` overrides. `observe_profile(profile)` applies a confirmed
 replacement locally. Use `await assist.update_profile(profile)` to request one.
 
+Set `SageLink.profile_receipts` to true when the link correlates profile
+responses by event ID. Both built-in links do this. Links without the
+capability continue to deliver profile responses in request order.
+
+Hosted sessions supply names, wake policy and profile metadata before
+permissions change. The ordered `session.updated` event applies effective
+attention, mute, quiet and speaking policy once for both links.
+
 ## Voice audit modes
 
 Set `audit` on `Assist` or `Assist.connect`, or set `assist.audit` in the
@@ -421,6 +429,12 @@ hosted service config. Start with `shadow` to compare decisions.
   A malformed decision or 12-second timeout is logged. Addressed personal
   requests fall back to plain hand-over. Other failures leave the voice
   alone, subject to the existing promise and grant safeguards.
+
+The executor checks the transcript text for a separate consultation and
+the revision and latest reply for a merged decision. A separate answer
+check stays attached to the reply it reviewed. Muting suppresses a pending
+correction. All modes deduplicate agent call IDs. Merged mode also rejects
+a second distinct agent call for the same utterance.
 
 Both experimental modes disable speculative hand-off. Set `supervisor=False`
 to skip the merged calls. Use `assists: "none"` to remove hosted assistance.

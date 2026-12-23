@@ -6,6 +6,7 @@ import time
 from uuid import uuid4
 
 from ..config import HostedConfig
+from sage_assist.assist import HostedSettings
 from sage_assist import Assist, OpenAICompatibleDecider, Transcript, WhisperTranscriber, reference_agent
 
 
@@ -83,10 +84,13 @@ class Hosted:
                              judged_address=cfg.get("judged_address", False),
                              check_options=None if careful else fast_options,
                              on_event=self.observe, log=self.log)
-        self.assist.plain_grant_delay = cfg.get("plain_grant_delay_s", 1.)
+        self.assist.observe_grant_delay(cfg.get("plain_grant_delay_s", 1.))
         self.start_reader()
         self.writer = asyncio.create_task(self.write())
         self.writer.add_done_callback(self.finished)
+
+    async def settings(self, *, names=None, wake_enabled=None, **metadata):
+        await self.assist.observe_settings(HostedSettings(metadata), names=names, wake_enabled=wake_enabled)
 
     def start_reader(self):
         self.reader = asyncio.create_task(self.assist.run())
