@@ -132,7 +132,66 @@ class Observations(unittest.IsolatedAsyncioTestCase):
             await assist.playback("r", float("nan"), 9)
             await assist.playback("r", float("nan"), 10)
         self.assertEqual(len(logs.records), 1)
-        self.assertEqual(len(link.sent), 2)
+        self.assertEqual(len(link.sent), 4)
+        self.assertEqual(assist.self_speech.reports["r"]["played_ms"], 5)
+
+    async def test_wire_values_and_local_filter(self):
+        link = Link()
+        assist = Assist(link)
+        invalid = [("r", 1, at) for at in (-1, float("nan"), True, 10**100)]
+        invalid.extend([("", 1, 2), ("r", 10**100, 2)])
+        with self.assertLogs("sage_assist.self_speech", "WARNING") as logs:
+            for args in invalid:
+                await assist.playback(*args)
+        self.assertEqual(len(logs.records), 1)
+        self.assertFalse(assist.self_speech.reports)
+        self.assertEqual(json.dumps([(r["reply_id"], r["played_ms"], r["at_sample"]) for r in link.sent]),
+                         json.dumps(invalid))
+        await assist.playback("r", 2, 5.75)
+        self.assertEqual(link.sent[-1]["at_sample"], 5.75)
+        self.assertFalse(assist.observe_playback(dict(reply_id="r", played_ms=3, at_sample=5.5)))
+        self.assertEqual(assist.self_speech.reports["r"]["at_sample"], 5.75)
+
+    def test_playback_independent_of_append_cursor(self):
+        assist = Assist(Link())
+        report = dict(reply_id="r", played_ms=1, at_sample=5)
+        with patch.object(assist.self_speech, "note_playback") as note:
+            assist.observe_playback(report)
+            note.assert_called_once_with(report)
+
+    async def test_settings_snapshot_and_patch(self):
+        assist = Assist(Link())
+        await assist.observe_settings(dict(mute=True, quiet=True))
+        await assist.observe_settings(dict(input={}))
+        self.assertTrue(assist.muted and assist.quiet and assist.raw)
+        await assist.handle(dict(type="session.updated", session=dict(sage=dict(input={}))))
+        self.assertEqual((assist.muted, assist.quiet, assist.raw), (False, False, False))
+
+    async def test_observations_wait_for_handler(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def hook(event):
+            await assist.observe_settings(dict(attention_s=3))
+            entered.set()
+            await release.wait()
+
+        assist = Assist(Link(), on_event=hook)
+        async with asyncio.timeout(2):
+            handler = asyncio.create_task(assist.handle(dict(type="session.updated")))
+            await entered.wait()
+            assist.observe_audio(bytes(4))
+            assist.observe_context([("user", "hello")])
+            assist.observe_playback(dict(reply_id="r", played_ms=2, at_sample=1))
+            patch_task = asyncio.create_task(assist.observe_settings(dict(mute=True)))
+            await asyncio.sleep(0)
+            self.assertFalse(patch_task.done())
+            self.assertFalse(assist.lines or assist._samples or assist.self_speech.reports or assist.muted)
+            release.set()
+            await asyncio.gather(handler, patch_task)
+        self.assertEqual(assist._samples, 2)
+        self.assertTrue(assist.lines and assist.muted)
+        self.assertIn("r", assist.self_speech.reports)
+        self.assertEqual(assist.attention_s, 3)
 
     async def test_address_policy_and_transport_compatibility(self):
         link = Link()
@@ -178,8 +237,30 @@ class Observations(unittest.IsolatedAsyncioTestCase):
             assist.observe_audio(memoryview(np.zeros(2, np.float32 if width == 4 else np.int16)))
             self.assertEqual(assist._samples, 7)
             with self.assertRaises(ValueError):
-                await assist.append(bytes(width // 2))
+                await assist.append(bytes(1))
             self.assertEqual(assist._samples, 7)
+
+    async def test_partial_audio(self):
+        assist = Assist(Link(), float32=True)
+        await assist.append(b"ab")
+        self.assertEqual(len(assist.link.sent), 1)
+        self.assertEqual(assist._samples, 0)
+        assist.observe_audio(b"c")
+        assist.observe_audio(b"d")
+        self.assertEqual(assist._samples, 1)
+        self.assertEqual(assist.cutter.buffer, b"abcd")
+        pcm = Assist(Link())
+        pcm.observe_audio(b"x")
+        pcm.observe_audio(b"y")
+        self.assertEqual(pcm._samples, 1)
+
+    def test_replay_equal_midpoints_sort_by_text(self):
+        path = Mock()
+        path.read_text.return_value = "\n".join(json.dumps(dict(start=0, end=1, text=t)) for t in ("z", "a"))
+        submitted = []
+        feed = timed_transcripts(path, submitted.append)
+        feed(dict(type="sage.utterance", utterance_id="u", ended_seq=2, client_samples=[RATE, 2*RATE]))
+        self.assertEqual(submitted, [Transcript("u", "a z")])
 
     def test_replay_capture_clock(self):
         path = Mock()

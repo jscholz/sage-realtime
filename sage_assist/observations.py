@@ -66,4 +66,7 @@ class TranscriptMatcher:
         def midpoint(line):
             return (line["start"] + line["end"]) * self.rate / 2
 
-        return sorted((line for line in lines if self.start <= midpoint(line) < boundary), key=midpoint)
+        matched = (line for line in lines if self.start <= midpoint(line) < boundary)
+        if self.replay:
+            return sorted(matched, key=lambda line: (midpoint(line), line["text"]))
+        return sorted(matched, key=midpoint)

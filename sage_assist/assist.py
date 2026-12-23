@@ -4,6 +4,7 @@ import base64
 from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field, replace
+from functools import partial, wraps
 from inspect import isawaitable, signature
 from time import monotonic
 from uuid import uuid4
@@ -14,7 +15,7 @@ from .audit import configure, evaluate
 from .agent import Agent, Request, answer
 from .decider import Decider
 from .link import RealtimeLink, SageLink
-from .playback import normalize_playback
+from .playback import wire_playback
 from .self_speech import SelfSpeechFilter
 from .profile import DEFAULT_USER_NAME, Profile
 from .supervisor import CHECK, HANDOFF, Decision, check_question, check_verdict, classify_reply, consult, personal_request
@@ -24,6 +25,39 @@ from .wake import addressed, dismissed, follow_up
 
 HISTORY = 256
 WAIT_SECONDS = 30
+
+
+def _serialized(method):
+    """Allow hooks on the owning task to observe state without deadlocking."""
+    @wraps(method)
+    async def run(self, *args, **kwargs):
+        task = asyncio.current_task()
+        if self._owner is task:
+            return await method(self, *args, **kwargs)
+        async with self._lock:
+            self._owner = task
+            try:
+                return await method(self, *args, **kwargs)
+            finally:
+                self._owner = None
+                while self._observations:
+                    observe = self._observations.popleft()
+                    try:
+                        observe()
+                    except Exception as error:
+                        self.log(dict(type="assist.error", error=str(error)))
+    return run
+
+
+def _observation(method):
+    """Synchronous calls cannot wait on a lock. Drain them before releasing it."""
+    @wraps(method)
+    def run(self, *args, **kwargs):
+        if self._lock.locked() and self._owner is not asyncio.current_task():
+            self._observations.append(partial(method, self, *args, **kwargs))
+            return
+        return method(self, *args, **kwargs)
+    return run
 
 
 def remember(mapping, key, value):
@@ -118,6 +152,9 @@ class Assist:
                  supervisor_options: dict | None = None, check_options: dict | None = None,
                  rate: int = 24000, float32: bool = False, on_event=None, on_utterance=None,
                  clock: Callable[[], float] = monotonic, log: Callable[[dict], None] = lambda event: None):
+        self._lock = asyncio.Lock()
+        self._owner = None
+        self._observations = deque()
         self.clock = clock
         self.link, self.transcriber, self.decider = link, transcriber, decider
         if audit not in ("separate", "merged", "shadow"):
@@ -132,7 +169,7 @@ class Assist:
         self.judged_address = judged_address
         self.plain_grant_delay = 1.0
         self.self_speech = SelfSpeechFilter(rate)
-        self._samples = 0
+        self._samples = self._partial_bytes = 0
         self._sample_bytes = 4 if float32 else 2
         self.self_speech_filter = self_speech_filter
         self.raw = (getattr(link, "settings", {}) or {}).get("input", {}).get("echo") == "raw"
@@ -230,6 +267,7 @@ class Assist:
         else:
             self.log(dict(type="assist.warning", error="Profile update rejected", event_id=key))
 
+    @_observation
     def observe_profile(self, profile: Profile):
         """Apply a confirmed profile while respecting explicit local overrides."""
         self.profile = profile
@@ -249,10 +287,12 @@ class Assist:
             await self._send(wire.CONVERSATION_ITEM_CREATE, item=dict(type="message", role=role, content=[part]))
             self.observe_context([(role, text)])
 
+    @_observation
     def observe_agent_answer(self, content: str):
         """Remember a function output supplied by the caller."""
         self.lines.append((None, f"[backend answered: {content}]"))
 
+    @_observation
     def observe_context(self, items):
         """Remember context items already sent by a caller."""
         for role, text in items:
@@ -268,17 +308,15 @@ class Assist:
     async def playback(self, reply_id: str, played_ms: float, at_sample: int, queued_ms=None):
         """Report actual speaker progress on the append sample clock."""
         report = wire.playback_event(reply_id, played_ms, at_sample, queued_ms)
-        report = normalize_playback(report)
-        if report is None:
-            self.self_speech.warn_playback("invalid")
-            return
-        await self.link.send(report)
+        await self.link.send(wire_playback(report))
         self.observe_playback(report)
 
-    def observe_playback(self, report: dict) -> bool:
-        """Record an already sent playback report without sending it again."""
-        return self.self_speech.note_playback(report, cursor=self._samples)
+    @_observation
+    def observe_playback(self, report: dict) -> bool | None:
+        """Return local acceptance, or None if queued behind an active handler."""
+        return self.self_speech.note_playback(report)
 
+    @_observation
     def observe_transcript(self, transcript: Transcript) -> None:
         """Queue an external final or revision, including before the final unit."""
         if not isinstance(self.transcriber, ExternalTranscripts):
@@ -296,17 +334,19 @@ class Assist:
 
     async def append(self, pcm: bytes) -> None:
         """Send mono little-endian samples in the configured PCM16 or float32 format."""
+        if memoryview(pcm).nbytes % 2:
+            raise ValueError("PCM16 needs whole samples")
         self.observe_audio(pcm)
         await self.link.send(wire.append_event(pcm))
 
+    @_observation
     def observe_audio(self, pcm: bytes):
         """Tee an append already sent by another client, in its original format."""
         pcm = memoryview(pcm).cast("B")
-        if len(pcm) % self._sample_bytes:
-            raise ValueError("Audio append needs whole samples")
         if self.cutter:
             self.cutter.append(pcm)
-        self._samples += len(pcm) // self._sample_bytes
+        samples, self._partial_bytes = divmod(self._partial_bytes + len(pcm), self._sample_bytes)
+        self._samples += samples
 
     async def frame(self, jpeg: bytes) -> None:
         """Send a camera frame. Enable camera to share it with the agent."""
@@ -314,6 +354,7 @@ class Assist:
         await self.link.send(dict(type=wire.CONVERSATION_ITEM_CREATE, item=dict(type="message", role="user", content=[part])))
         self.observe_frame(jpeg)
 
+    @_observation
     def observe_frame(self, jpeg: bytes):
         if self.camera:
             if self.frames and self.frames[-1][0] == self.second:
@@ -374,6 +415,7 @@ class Assist:
             self.pending.pop(event["event_id"], None)
             raise
 
+    @_serialized
     async def handle(self, event: dict) -> None:
         """Process one ordered server event."""
         try:
@@ -396,8 +438,9 @@ class Assist:
         except Exception as error:
             self.log(dict(type="assist.error", error=str(error)))
 
+    @_serialized
     async def observe_settings(self, settings: dict, *, profile=None, names=None, wake_enabled=None):
-        """Apply effective session.sage settings once, normally via session.updated."""
+        """Apply a client patch, preserving omitted fields."""
         if profile is not None:
             self.observe_profile(profile)
         if names is not None:
@@ -408,6 +451,9 @@ class Assist:
             self.raw = settings["input"].get("echo") == "raw"
         self.muted = settings.get("mute", self.muted)
         self.quiet = settings.get("quiet", self.quiet)
+        await self._apply_settings(settings)
+
+    async def _apply_settings(self, settings):
         previous = self.speak
         self.speak = settings.get("speak", self.speak)
         if self.muted or (previous != self.speak and self.speak != "always"):
@@ -448,7 +494,11 @@ class Assist:
             self._profile_response(event)
         if kind == "session.updated":
             settings = event.get("session", {}).get("sage", {})
-            await self.observe_settings(settings)
+            if "input" in settings:
+                self.raw = settings["input"].get("echo") == "raw"
+            self.muted = settings.get("mute", False)
+            self.quiet = settings.get("quiet", False)
+            await self._apply_settings(settings)
         elif kind == "sage.utterance":
             if not turn:
                 self.current = uid

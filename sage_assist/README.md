@@ -376,23 +376,26 @@ Use `await assist.append(pcm)` and `await assist.playback(...)` when Assist
 owns sending. If another component already sent them, call
 `assist.observe_audio(pcm)` and `assist.observe_playback(report)` instead.
 The latter accepts a playback dictionary and returns whether it updated local
-timing. Report an empty queue explicitly with `queued_ms=0` on flush.
+timing, or `None` if queued behind an active handler. Report an empty queue
+explicitly with `queued_ms=0` on flush. `playback` forwards JSON-compatible
+values unchanged even when the local filter ignores them.
 The filter ignores older sample positions and played-time regressions for
 the same reply, regardless of age. Use a new reply ID for a restart.
 Invalid and regressing reports each produce one warning per filter.
 The server checks reply ownership, generated duration and its own capture cursor.
 
-Call `observe_*` on the Assist reader task or serialize calls with `handle`
-through the same queue or lock. Synchronous observations run without yielding
-on the owning event loop. Use the configured audio format for both append
-paths (two bytes per PCM16 sample or four with `float32=True`).
-Partial settings updates preserve omitted fields.
+Call `observe_*` on the Assist event loop. `handle` and `observe_settings`
+share a lock. Hooks on the current task can observe immediately. Synchronous
+observations from other tasks queue until the handler finishes. Use two bytes
+per PCM16 sample or four with `float32=True`. The cutter carries incomplete
+samples across chunks.
 
 With `ExternalTranscripts()`, call `assist.observe_transcript(Transcript(uid, text))`
 for each final or revision. The reader waits for the final unit when necessary.
-`session.updated` already calls `await assist.observe_settings(sage)` with
-effective settings. Use this operation directly only if you handle settings
-outside the event stream. It accepts optional `profile`, `names` and
+A `session.updated` event resets omitted mute and quiet flags to false and
+clears raw mode if the supplied input settings omit echo. For client patches,
+`await assist.observe_settings(sage)` preserves omitted fields and accepts
+optional `profile`, `names` and
 `wake_enabled` overrides. `observe_profile(profile)` applies a confirmed
 replacement locally. Use `await assist.update_profile(profile)` to request one.
 

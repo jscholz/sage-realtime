@@ -1,4 +1,13 @@
 """Playback reports on the microphone sample clock."""
+from numbers import Integral, Number
+
+
+def wire_playback(report):
+    """Preserve wire values, converting only unsupported device scalars."""
+    for key, value in report.items():
+        if isinstance(value, Number) and not isinstance(value, (int, float)):
+            report[key] = int(value) if isinstance(value, Integral) else float(value)
+    return report
 
 
 def playback_samples(reply_id, played, at_sample, queued, rate=24000):
@@ -13,9 +22,10 @@ def normalize_playback(report):
         result = dict(report)
         if not isinstance(result["reply_id"], str) or not result["reply_id"]:
             return None
-        if isinstance(result["at_sample"], bool) or result["at_sample"] < 0:
+        at = result["at_sample"]
+        if isinstance(at, bool) or not 0 <= at < 2**63:
             return None
-        result["at_sample"] = int(result["at_sample"])
+        result["at_sample"] = int(at) if isinstance(at, Integral) else float(at)
         if result.get("queued_ms") is None:
             result.pop("queued_ms", None)
         else:

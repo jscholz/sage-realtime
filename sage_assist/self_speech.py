@@ -214,7 +214,7 @@ class SelfSpeechFilter:
             self._playback_warnings.add(reason)
             logging.getLogger(__name__).warning("Ignoring %s playback report", reason)
 
-    def note_playback(self, report, *, cursor=0):
+    def note_playback(self, report):
         """Both clocks are monotonic for the lifetime of a reply ID."""
         report = normalize_playback(report)
         if report is None:
