@@ -54,7 +54,9 @@ Copy a JSON file to customize it. All times are seconds except `jitter_ms`.
   Scripted checks return `CONFIRMED`. The transport emulates `when_addressed`
   using `never` plus the configured wake names. Native `when_addressed`
   requires hosted STT. At utterance start and end, the bench matches
-  overlapping clips on the `client_samples` clock. It schedules each match
+  overlapping clips on the `client_samples` clock. A clip that starts in
+  the first non-speaking unit and continues past it stays available for
+  the next utterance. The bench schedules each match
   for the last matched clip’s end plus `transcript_delay` (default 0.25 s,
   override with `--stt-delay`). If that time has passed, it submits
   immediately. No STT is needed.

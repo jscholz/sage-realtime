@@ -4,6 +4,7 @@ from uuid import uuid4
 
 from test_assist import Assist, Link, LLM, Transcript, settle
 from sage_assist import Profile
+from sage_assist.observations import TranscriptMatcher
 from sage_assist.wake import dismissed
 
 
@@ -122,6 +123,50 @@ def test_attention():
     asyncio.run(exercise())
 
 
+def test_followup_alignment():
+    async def replay():
+        link, decisions = Link(), []
+        assist = Assist(link, names=["assistant"], attention_s=12, decider=LLM(["leave", "delegate"]),
+                        on_decision=decisions.append)
+        await assist.handle(dict(type="session.updated", session=dict(sage=dict(speak="never"))))
+        await assist.handle(dict(type="sage.utterance", utterance_id="utt_1", started_seq=1, ended_seq=4))
+        await assist.handle(dict(type="sage.reply_held", utterance_id="utt_1", held_id="first"))
+        await assist.transcript(Transcript("utt_1", "Hey assistant, what is the capital of France?"))
+        await settle()
+
+        rate = 24000
+        matcher = TranscriptMatcher(rate, overlap=True)
+        pending, matched = [], []
+
+        async def edge(start, end=None):
+            seq = end or start
+            event = dict(type="sage.utterance", utterance_id=f"utt_{start}", started_seq=start,
+                         client_samples=[(seq-1)*rate, seq*rate])
+            if end:
+                event["ended_seq"] = end
+            await assist.handle(event)
+            for line in matcher.observe(event, pending):
+                pending.remove(line)
+                matched.append(Transcript(event["utterance_id"], line["text"]))
+
+        await edge(8)
+        await assist.handle(dict(type="sage.reply.done", utterance_id="utt_1", reply_id="r", last_seq=8,
+                                 text="Paris.", reason="completed", source=dict(kind="model")))
+        pending.append(dict(start=9.8, end=12.273, text="And what is the capital of Italy?"))
+        await edge(8, 10)
+        await edge(11)
+        await edge(11, 13)
+        await assist.handle(dict(type="sage.reply_held", utterance_id="utt_11", held_id="second"))
+        transcript, = matched
+        await assist.transcript(transcript)
+        await settle()
+        assert [(d["utterance_id"], d["decision"], d["reason"]) for d in decisions[-2:]] == [
+            ("utt_11", "delegate", "supervisor"), ("utt_11", "grant", "attention")], decisions
+        assert link.of("response.create")[-1]["sage"]["held_id"] == "second"
+
+    asyncio.run(replay())
+
+
 def test_settings():
     from trace_harness import Scenario, Second, replay
 
@@ -141,4 +186,5 @@ def test_settings():
 
 if __name__ == "__main__":
     test_attention()
+    test_followup_alignment()
     test_settings()
