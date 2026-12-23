@@ -4,6 +4,8 @@ from statistics import median
 
 import numpy as np
 
+from .config import Policy
+
 
 def levels(clean, raw=None):
     """Microphone levels before resampling and gating."""
@@ -73,69 +75,72 @@ def double_talk(clean, raw, reference, rate):
     return DoubleTalk().score(*_measure(clean, raw, reference, rate))
 
 
-def _near_end(coherence, clean_rms, margin_db, *, quiet, cold, unknown=False, raw_rms=0., peak=1.):
+def _near_end(coherence, clean_rms, margin_db, *, quiet, cold, unknown=False, raw_rms=0., peak=1., policy=Policy()):
+    p = policy
     if quiet:
-        return clean_rms > .02 and margin_db > 10
-    if coherence < .45 and not unknown:
+        return clean_rms > p.near_clear_rms and margin_db > p.near_min_db
+    if coherence < p.near_low_coherence and not unknown:
         # With <2 dB cancellation, even pure echo clears the 4 dB
         # startup margin (the prior is half the mic amplitude). Weak
         # phase can mean timing jitter too. Require a loud survivor or
         # strong excess over learned loss before trusting a pass-through.
-        if clean_rms < .006:
+        if clean_rms < p.near_min_rms:
             return False
-        if clean_rms >= .8 * raw_rms:
-            return (clean_rms > .04 and margin_db > 4) or (not cold and margin_db > 7)
+        if clean_rms >= p.near_pass_ratio * raw_rms:
+            return (clean_rms > p.near_loud_rms and margin_db > p.near_start_db) or (not cold and margin_db > p.near_clear_db)
         # Before training, the mic prior counts the speaker as echo too.
         # A loud mic with little phase correlation can be double talk even
         # when AEC heavily attenuates the onset. Keep the clean floor.
-        weak_echo = cold and raw_rms >= .04 and peak < .07
-        return margin_db > 4 or weak_echo
-    if coherence >= .70:
+        weak_echo = cold and raw_rms >= p.near_loud_rms and peak < p.near_weak_peak
+        return margin_db > p.near_start_db or weak_echo
+    if coherence >= p.near_high_coherence:
         # A quieter second speaker can leave high coherence. Require a
         # large excess over the trained residual in this narrow range.
-        return not cold and coherence < .75 and clean_rms > .006 and margin_db > 15
+        return not cold and coherence < p.near_max_coherence and clean_rms > p.near_min_rms and margin_db > p.near_coherent_db
     # The startup mic prior gives uncancelled speech about 6 dB
     # of headroom. A trained model can demand a larger excess.
     if cold:
         # Moderately coherent and nothing learned yet: mostly unconverged echo (GPU meeting run: clean .031,
         # coherence .66, margin 5.5, nobody talking). Real early barge-ins measured coherence < .45.
-        return clean_rms > .04 and margin_db > 7
-    return (clean_rms >= .006 and margin_db > 10) or (clean_rms > .02 and margin_db > 7)
+        return clean_rms > p.near_loud_rms and margin_db > p.near_clear_db
+    return (clean_rms >= p.near_min_rms and margin_db > p.near_min_db) or (clean_rms > p.near_clear_rms and margin_db > p.near_clear_db)
 
 
 class DoubleTalk:
-    def __init__(self):
+    def __init__(self, policy=Policy()):
+        self.policy = policy
         self.loss = None
         self.tail = 0.
         self.speech_level = 0.     # clean level of the previous second if it was near-end speech, else 0
 
     def score(self, coherence, peak, mic, render, residual, next_tail, *, unknown_power=None):
+        p = self.policy
         cold = self.loss is None
-        quiet = unknown_power is None and render[0] < .01**2
+        quiet = unknown_power is None and render[0] < p.near_quiet_rms**2
         if quiet:
             # Without training use a conservative unity gain on render
             # and its tail. The mic itself may now be entirely speech.
             predicted = (1. if cold else self.loss) * (render + self.tail)
         else:
-            predicted = mic * .25 if cold else self.loss * render
+            predicted = mic * p.near_prior_power if cold else self.loss * render
         if cold and unknown_power is not None:
             # Cap the startup mic prior by ALL available render energy.
             # This still allows a loud independent voice to clear 7 dB.
-            predicted[0] = min(predicted[0], .25 * unknown_power)
+            predicted[0] = min(predicted[0], p.near_prior_power * unknown_power)
         self.tail = next_tail
-        predicted = np.maximum(predicted, .002**2)
+        predicted = np.maximum(predicted, p.near_prediction_rms**2)
         margins = 10 * np.log10(np.maximum(residual, 1e-12) / predicted)
-        band = int(np.argmax(np.where(residual >= .004**2, margins, -np.inf)))
+        band = int(np.argmax(np.where(residual >= p.near_band_rms**2, margins, -np.inf)))
         near = _near_end(coherence, np.sqrt(residual[0]), margins[band], quiet=quiet,
-                         cold=cold, unknown=unknown_power is not None, raw_rms=np.sqrt(mic[0]), peak=peak)
+                         cold=cold, unknown=unknown_power is not None, raw_rms=np.sqrt(mic[0]), peak=peak, policy=p)
         clean = float(np.sqrt(residual[0]))
         # Continuity: speech that was near-end last second and goes on at a similar level is still near-end, even
         # when the reference changes state under it (a reply ending switched the rule and split a question in two).
-        if not near and self.speech_level and clean >= max(.02, .5 * self.speech_level):
+        if not near and self.speech_level and clean >= max(p.near_clear_rms, p.near_continuity_ratio * self.speech_level):
             near = True
         self.speech_level = clean if near else 0.
-        if not quiet and unknown_power is None and coherence >= (.70 if cold else .80):
-            observed = residual / np.maximum(render, .002**2)
+        if not quiet and unknown_power is None and coherence >= (p.near_high_coherence if cold else p.near_train_coherence):
+            observed = residual / np.maximum(render, p.near_prediction_rms**2)
             self.loss = observed if cold else .7 * self.loss + .3 * observed
         return dict(coherence=round(coherence, 4), echo_fraction=round(coherence, 4),
                     phase_peak=round(peak, 4), near_end=bool(near),
@@ -274,12 +279,13 @@ class _RenderQueue:
 
 
 class EchoCanceller(Playback):
-    def __init__(self, rate=24000, delay_ms=180):
+    def __init__(self, rate=24000, delay_ms=None, *, policy=Policy()):
         from livekit import rtc
 
         super().__init__(rate)
         self.frame = rtc.AudioFrame
-        self.delay_ms = delay_ms
+        self.policy = policy
+        self.delay_ms = policy.aec_delay_ms if delay_ms is None else delay_ms
         self.delays = deque(maxlen=5)
         self.confidence = 0.
         self.max_lag = rate * 3 // 2
@@ -287,7 +293,7 @@ class EchoCanceller(Playback):
         self.tap = 0
         self.direct_path = False
         self._reset_apm()
-        self.detector = DoubleTalk()
+        self.detector = DoubleTalk(self.policy)
         self.reference = np.zeros(self.max_lag, np.float32)
         self.pending = np.empty(0, np.float32)
         self.render_end = 0
@@ -439,7 +445,7 @@ class EchoCanceller(Playback):
         base = levels(clean, raw)
         detector = self.detector
         energy = float(np.sum(wide**2))
-        loud = energy >= len(wide) * .006**2
+        loud = energy >= len(wide) * self.policy.near_min_rms**2
         now = self.cursor - len(self.pending) - remaining
         if loud and now - self.last_search >= self.rate:
             self.last_search = now
@@ -461,7 +467,7 @@ class EchoCanceller(Playback):
             # clock stay fixed until placement takes over next reply.
             self.tap = self._placement_shift()
             self._reset_apm()
-            self.detector = DoubleTalk()
+            self.detector = DoubleTalk(self.policy)
         unknown_power = energy / len(raw) if loud and not self.confidence else None
 
         # Realtime can enqueue several seconds before Dialogue knows

@@ -5,6 +5,7 @@ import logging
 import time
 from uuid import uuid4
 
+from ..config import HostedConfig
 from sage_assist import Assist, OpenAICompatibleDecider, Transcript, WhisperTranscriber, reference_agent
 
 
@@ -12,12 +13,23 @@ class Reference:
     """Share the models, never the conversation."""
 
     def __init__(self, config, *, decider_factory=OpenAICompatibleDecider, transcriber_factory=WhisperTranscriber):
-        self.config = config
-        self.llm = decider_factory(**config["llm"])
-        self.stt = transcriber_factory(**config["whisper"]) if config.get("whisper") else None
+        if isinstance(config, dict) and decider_factory is not OpenAICompatibleDecider:
+            # An injected decider need not have an HTTP endpoint.
+            config = dict(config, llm={"base_url": "", **config["llm"]})
+        self.config = cfg = HostedConfig.model_validate(config)
+        if not cfg.llm:
+            raise ValueError("assist.llm is required")
+        self.llm = decider_factory(**cfg.llm.model_dump(exclude_unset=True))
+        self.stt = transcriber_factory(**cfg.whisper.model_dump(exclude_unset=True)) if cfg.whisper else None
 
     def describe(self):
-        return dict(model=self.config["llm"]["model"])
+        return dict(model=self.config.llm.model)
+
+
+def kwargs(options):
+    if options is None or isinstance(options, dict):
+        return options
+    return options.model_dump(mode="json", exclude_unset=True)
 
 
 class LocalLink:
@@ -64,16 +76,17 @@ class Hosted:
         self.closing = self.restarted = False
         self.started = {}
         self.messages = asyncio.Queue()
-        cfg = reference.config
+        cfg = HostedConfig.model_validate(reference.config)
         self.assist = Assist(link, reference.stt, reference.llm, clock=clock, uuid_factory=uuid_factory,
                              agent=reference_agent(reference.llm) if demo else None,
-                             audit=cfg.get("audit", "separate"), auditor=cfg.get("auditor"),
+                             audit=cfg.audit, auditor=kwargs(cfg.auditor),
                              rate=16000 if demo else 24000, float32=demo, camera=camera, names=names,
-                             supervisor=supervised, promises=supervised, supervisor_options=cfg.get("supervisor"),
-                             early_handoff=cfg.get("early_handoff", False),
-                             judged_address=bool(cfg.get("judged_address", False)),
-                             check_options=None if careful else fast_options,
+                             supervisor=supervised, promises=supervised, supervisor_options=kwargs(cfg.supervisor),
+                             early_handoff=cfg.early_handoff,
+                             judged_address=cfg.judged_address,
+                             check_options=None if careful else kwargs(fast_options),
                              on_event=self.observe, log=self.log)
+        self.assist.plain_grant_delay = cfg.plain_grant_delay_s
         self.start_reader()
         self.writer = asyncio.create_task(self.write())
         self.writer.add_done_callback(self.finished)

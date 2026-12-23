@@ -22,21 +22,13 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from .config import Policy
 from .results import ReadyResult
 
 OPENERS = "'\"([{‘“-/"
 
 
-CALL_TIMEOUT = 120
-QUEUE_LIMIT = 16
-HISTORY_LIMIT = 500
-
-
-def remember(history, key, value):
-    history.pop(key, None)
-    history[key] = value
-    if len(history) > HISTORY_LIMIT:
-        del history[next(iter(history))]
+CALL_TIMEOUT = Policy().call_timeout_s  # compatibility for callers
 
 
 @dataclass(eq=False)
@@ -47,21 +39,25 @@ class Wanted:
     deadline: float
     unless_replied: bool = False
     after: str | None = None
-    ttl: float = 12.0
+    ttl: float = Policy().wanted_ttl_s
 
 
 class Dialogue:
-    def __init__(self, session, *, camera: bool = False, tail_interrupt: bool = True, tail_interrupt_rms: float = 0.01, result_playback_slack: float = 0.5,
-                 max_pending_requests: int = 4, immediate_holds=False, tail_min_remaining=0.0, clock=time.monotonic, new_id=None, uuid_factory=uuid.uuid4):
+    def __init__(self, session, *, camera: bool = False, tail_interrupt: bool = True, policy: Policy = Policy(),
+                 tail_interrupt_rms=None, result_playback_slack=None, max_pending_requests=None,
+                 immediate_holds=False, tail_min_remaining=None, clock=time.monotonic, new_id=None, uuid_factory=uuid.uuid4):
+        self.policy = policy
         self.tail_interrupt = tail_interrupt       # off with the page's "Voice interrupts it": then only the model ends its replies
         self.session, self.camera, self.clock = session, camera, clock
-        self.tail_interrupt_rms, self.result_playback_slack, self.max_pending = tail_interrupt_rms, result_playback_slack, max_pending_requests
+        self.tail_interrupt_rms = policy.tail_interrupt_rms if tail_interrupt_rms is None else tail_interrupt_rms
+        self.result_playback_slack = policy.result_playback_slack if result_playback_slack is None else result_playback_slack
+        self.max_pending = policy.max_pending_requests if max_pending_requests is None else max_pending_requests
         self.new_id = new_id or (lambda: "task_" + uuid_factory().hex[:10])
         self.epoch = 0
         self.reported_playing = None
         self.reported_remaining = None             # seconds of the reply the client has yet to play (reports)
-        self.tail_min_clean = 0.02                 # raw (AEC) sessions: cleaned level a tail cut needs
-        self.tail_min_remaining = tail_min_remaining              # server setting tail_min_remaining_s: don't tail-cut a reply's last moment
+        self.tail_min_clean = policy.tail_min_clean                 # raw (AEC) sessions: cleaned level a tail cut needs
+        self.tail_min_remaining = policy.tail_min_remaining_s if tail_min_remaining is None else tail_min_remaining
         self.playout_evidence = {}
         self.play_until = 0.0                  # when everything sent so far will have been played
         self.ready: list[ReadyResult] = []     # backend answers not yet handed to the model
@@ -69,7 +65,7 @@ class Dialogue:
         self.turn_text = ""                    # the current reply's words so far (for display spacing)
         self.quiet = False                     # the listener asked for silence: no replies until addressed again
         self.wanted: list[Wanted] = []
-        self.wanted_ttl = 12.0
+        self.wanted_ttl = policy.wanted_ttl_s
         self.mute = False
         self.utterance_id = None
         self.speaking = False
@@ -102,11 +98,17 @@ class Dialogue:
         self.grant_uid = None
         self.granted = False                   # one reply allowed now (grant())
         self.granted_at = 0.0
-        self.grant_ttl = 8.0                   # a grant the model does not use within this many seconds lapses
+        self.grant_ttl = policy.grant_ttl_s                   # a grant the model does not use within this many seconds lapses
         self.held: dict | None = None          # {id, at, utterance_id}: the model wanted to reply while it may not
-        self.held_ttl = 20.0                   # seconds a held reply stays offered
+        self.held_ttl = policy.held_ttl_s                   # seconds a held reply stays offered
         self.new_hold_id = lambda: "held_" + uuid_factory().hex[:10]
         self.immediate_holds = immediate_holds  # report replacement on the speech onset itself
+
+    def _remember(self, history, key, value):
+        history.pop(key, None)
+        history[key] = value
+        if len(history) > self.policy.history_limit:
+            del history[next(iter(history))]
 
     def update_playback(self, playing, remaining, offset_evidence):
         self.reported_playing = playing
@@ -177,7 +179,7 @@ class Dialogue:
                     self.discard(key)
                     out.append(dict(type="held_dropped", id=offer["id"], reason="stale"))
                     continue
-                self.authorized[key] = now + 60
+                self.authorized[key] = now + self.policy.result_authorization_s
                 out.append(dict(type="held_dropped", id=offer["id"], reason="granted"))
                 return out, None
         return out, "stale_held" if held_id is not None or out else "not_needed"
@@ -190,7 +192,7 @@ class Dialogue:
         self.grant_uid = self.held["utterance_id"] if self.held else self.utterance_id
         self.granted, self.granted_at = True, self.clock()
         if self.grant_uid:
-            remember(self.granted_turns, self.grant_uid, self.granted_at)
+            self._remember(self.granted_turns, self.grant_uid, self.granted_at)
         self.held = None
         self.session.expect_reply()
 
@@ -202,9 +204,10 @@ class Dialogue:
         """A decision from the supervisor (the second model reading the
         transcript): send this request to the backend, and/or enter or leave
         quiet mode."""
-        if (delegate and len(self.wanted) < QUEUE_LIMIT and delegate not in self.pending.values()
+        if (delegate and len(self.wanted) < self.policy.queue_limit and delegate not in self.pending.values()
                 and all(w.query != delegate for w in self.wanted)):
-            self.wanted.append(Wanted(None, delegate, utterance_id or self.utterance_id, self.clock() + self.wanted_ttl))
+            self.wanted.append(Wanted(None, delegate, utterance_id or self.utterance_id, self.clock() + self.wanted_ttl,
+                                      ttl=self.wanted_ttl))
         if quiet is not None and quiet != self.quiet:
             self.quiet = quiet
             if not quiet:
@@ -215,15 +218,15 @@ class Dialogue:
         # when the caller drains events after acknowledging the enqueue.
         yield from self.expire()
 
-    def enqueue_handover(self, key, query, uid, deadline, *, ttl=12, unless_replied=False, after=None):
+    def enqueue_handover(self, key, query, uid, deadline, *, ttl=None, unless_replied=False, after=None):
         """Queue once per command. Distinct commands may repeat a query."""
         if after is not None and after not in self.reply_order:
             return "invalid_command", []
         if any(w.id == key for w in self.wanted):
             return "queued", []
-        if len(self.wanted) >= QUEUE_LIMIT:
+        if len(self.wanted) >= self.policy.queue_limit:
             return "queue_full", []
-        self.wanted.append(Wanted(key, query[:1000], uid, deadline, unless_replied, after, ttl))
+        self.wanted.append(Wanted(key, query[:1000], uid, deadline, unless_replied, after, self.wanted_ttl if ttl is None else ttl))
         return "queued", self._enqueue_events()
 
     def enqueue_injection(self, key, query, content, status, uid, deadline, *, call=None, correction=None, after=None):
@@ -322,8 +325,8 @@ class Dialogue:
             ttl = self.handovers.pop(task_id).ttl
             granted = self.granted_turns.get(self.calls.get(task_id))
             now = self.clock()
-            if granted is not None and now < granted + ttl + CALL_TIMEOUT and now < self.deadlines[task_id]:
-                self.authorized[task_id] = now + 60
+            if granted is not None and now < granted + ttl + self.policy.call_timeout_s and now < self.deadlines[task_id]:
+                self.authorized[task_id] = now + self.policy.result_authorization_s
         return self._remove_call(task_id)
 
     def _remove_call(self, task_id):
@@ -333,7 +336,7 @@ class Dialogue:
 
     def full(self):
         # Reserve room for every outstanding answer.
-        return len(self.pending) + len(self.ready) + self.session.result_count() >= QUEUE_LIMIT
+        return len(self.pending) + len(self.ready) + self.session.result_count() >= self.policy.queue_limit
 
     def park(self):
         self.ready[:0] = self.session.take_results()
@@ -562,7 +565,7 @@ class Dialogue:
         else:
             self.calls[task_id] = uid or self.utterance_id
             self.pending[task_id] = unit.query
-            self.deadlines[task_id] = now + CALL_TIMEOUT
+            self.deadlines[task_id] = now + self.policy.call_timeout_s
             meta = dict(origin="handover" if w else "model", utterance_id=uid)
             if rid:
                 meta["reply_id"] = rid
@@ -571,10 +574,10 @@ class Dialogue:
                 meta["command_id"] = w.id
                 out.append(dict(type="sage.command", id=w.id, status="applied", call_id=task_id, utterance_id=uid))
             if uid and (not w or w.id):
-                remember(self.native, uid, task_id)
+                self._remember(self.native, uid, task_id)
                 out.extend(self.coverage())
             if self.granted and not w:
-                self.authorized[task_id] = now + 60
+                self.authorized[task_id] = now + self.policy.result_authorization_s
                 self.granted = False
             out.append(dict(type="request", task_id=task_id, query=unit.query, by="supervisor" if w else "model", sage=meta))
 
@@ -594,7 +597,7 @@ class Dialogue:
         playing = self.reported_playing
         tail_playing = playing
         if playing is None:
-            playing = self.play_until > 0 and now < self.play_until + 0.5
+            playing = self.play_until > 0 and now < self.play_until + self.policy.playback_grace_s
         out = self.expire()
         if self.granted and now - self.granted_at > self.grant_ttl and not self.session.generating:
             self.granted = False
@@ -667,14 +670,14 @@ class Dialogue:
                         playing=bool(playing), playing_source="report" if self.reported_playing is not None else "estimate",
                         echo_guard=bool(residual or gate.get("echo")))
         if tail_playing is None:
-            tail_playing = self.queued() > 0.05
+            tail_playing = self.queued() > self.policy.tail_queued_s
         remaining = self.reported_remaining if self.reported_remaining is not None else self.queued()
         # A voice can start in the final generation step, too late to meet
         # the engine's duration threshold. Count the unsent final audio
         # before deciding how much playback a cut would save.
         closing = (self.reply is not None and unit.action == "speak" and unit.end_of_turn
                    and unit.speech_done and options.get("near_end") is True
-                   and evidence["plain_probability"] >= .9)
+                   and evidence["plain_probability"] >= self.policy.barge_probability)
         if closing and unit.audio is not None:
             remaining += unit.audio.size / 24000
         clear = not levels.get("aec") or float(levels.get("clean_rms") or 0) >= self.tail_min_clean
@@ -682,8 +685,9 @@ class Dialogue:
         # the tail by the time this second is evaluated. Count that overlap
         # only for strong double talk with confirmed playback still pending.
         if (self.reported_remaining and unit.action == "listen" and options.get("near_end") is True
-                and evidence["plain_probability"] >= .98 and evidence["plain_ms"] >= 400
-                and (levels.get("clean_rms") or 0) >= .08):
+                and evidence["plain_probability"] >= self.policy.barge_strong_probability
+                and evidence["plain_ms"] >= self.policy.tail_overlap_ms
+                and (levels.get("clean_rms") or 0) >= self.policy.tail_overlap_rms):
             remaining += evidence["plain_ms"] / 1000
         over_tail = (self.tail_interrupt and not residual and (unit.action == "listen" or closing) and clear
                      and tail_playing and unit.user_speaking and loud and remaining > self.tail_min_remaining)
@@ -721,9 +725,9 @@ class Dialogue:
                 rid = f"item_{self.input_seq}"
                 self.reply = dict(reply_id=rid, utterance_id=uid, source=source, text="")
                 if self.granted and source["kind"] == "model" and uid:
-                    remember(self.granted_turns, uid, self.granted_at)
-                remember(self.latest, uid, self.reply)
-                remember(self.reply_order, rid, self.input_seq)
+                    self._remember(self.granted_turns, uid, self.granted_at)
+                self._remember(self.latest, uid, self.reply)
+                self._remember(self.reply_order, rid, self.input_seq)
             self.reply["text"] += shown
         if unit.action in ("speak", "listen"):
             self.next_source = None
@@ -734,7 +738,7 @@ class Dialogue:
                         gate=unit.gate, evidence=evidence, speech=unit.speech, quiet=self.quiet, forced=unit.forced))
         if unit.audio is not None and unit.audio.size:
             now = self.clock()
-            self.play_until = (self.play_until if self.play_until > now else now + 0.2) + unit.audio.size / 24000      # 0.2 = the page's lead for a new reply
+            self.play_until = (self.play_until if self.play_until > now else now + self.policy.playback_lead_s) + unit.audio.size / 24000
             out.append(dict(type="audio", reply_id=rid, epoch=self.epoch, seconds=round(unit.audio.size / 24000, 3), samples=unit.audio))
         if unit.query:
             # Consume the exact request sent to the model before expiring other wants.
@@ -742,7 +746,7 @@ class Dialogue:
         out.extend(self.expire())
         if self.reply and (unit.end_of_turn or unit.action != "speak") and unit.speech_done:
             if self.granted and self.reply["source"]["kind"] == "model":
-                self.correction_grant = (self.reply["utterance_id"], self.reply["reply_id"], self.clock() + 60)
+                self.correction_grant = (self.reply["utterance_id"], self.reply["reply_id"], self.clock() + self.policy.correction_grant_s)
             out.append(self.finish("completed"))
             self.granted = False
         return out

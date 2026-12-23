@@ -12,6 +12,7 @@ import numpy as np
 from sage_protocol.events import CAPABILITIES, ECHO_CAPABILITIES, HOSTED_CAPABILITY, PROTOCOL
 
 from .. import echo
+from ..config import ProcessConfig, query_options
 from .app import SessionDriver, command, reservation
 from .auth import accept_socket, access_token
 
@@ -50,7 +51,8 @@ def _sage_view(service, max_seconds: int | None = None) -> dict:
     capabilities = CAPABILITIES + ([HOSTED_CAPABILITY] if getattr(service, "reference", None) else [])
     if echo.available():
         capabilities.extend(ECHO_CAPABILITIES)
-    return dict(protocol=PROTOCOL, assists=["server", "client"], capabilities=capabilities, max_session_seconds=max_seconds or service.cfg["max_session_seconds"], idle_seconds=service.cfg["idle_seconds"])
+    cfg = ProcessConfig.model_validate(service.cfg)
+    return dict(protocol=PROTOCOL, assists=["server", "client"], capabilities=capabilities, max_session_seconds=max_seconds or cfg.max_session_seconds, idle_seconds=cfg.idle_seconds)
 
 
 def _created(service):
@@ -213,21 +215,11 @@ class RealtimeConversation(RealtimeEvents):
     def __init__(self, service, sock, session: dict, client: str, *, event_id=None, driver_factory=SessionDriver):
         audio = (session.get("audio") or {}).get("output") or {}
         voice = audio.get("voice") if audio.get("voice") in service.voices else None
-        hello = dict(type="hello", camera=bool(service.cfg["vision"]), record=bool(service.cfg["record_default"]), page=dict(protocol="realtime"))
+        cfg = ProcessConfig.model_validate(service.cfg)
+        hello = dict(type="hello", camera=bool(cfg.vision), record=bool(cfg.record_default), page=dict(protocol="realtime"))
         if voice:
             hello["voice"] = voice
-        q = sock.query_params                           # per-connection options: ?voice=…&supervisor=0&barge=0&echo=0&assist=0
-        if q.get("voice") in service.voices:
-            hello["voice"] = q["voice"]
-        for key in ("supervisor", "barge", "echo"):
-            if q.get(key) in ("0", "false", "off"):
-                hello[key] = False
-        if q.get("record") in ("1", "true", "on"):
-            hello["record"] = True
-        if q.get("assist") in ("0", "3", "5"):
-            hello["assist"] = int(q["assist"])
-        if (q.get("max_seconds") or "").isdigit():
-            hello["max_seconds"] = int(q["max_seconds"])
+        hello.update(query_options(sock.query_params, service.voices))
         hello["sage"] = _settings(session)
         hello["settings_id"] = event_id
         self.sock = sock
@@ -239,7 +231,7 @@ class RealtimeConversation(RealtimeEvents):
         self.heard_any = False
         self.pending_owner = False
         self.pending_input = False
-        super().__init__(self.driver.id, self.driver.voice, session.get("tools") or [])
+        super().__init__(self.driver.id, self.driver.session_config.voice, session.get("tools") or [])
         # Buffer at the capture rate so RMS spans match client_samples across partial appends.
         self.raw_mic = np.empty(0, np.float32)
         self.clean_mic = np.empty(0, np.float32)
@@ -267,7 +259,7 @@ class RealtimeConversation(RealtimeEvents):
             self.driver.trace.played(message["samples"])
         if message["type"] == "request":
             return await self.dispatch(message["task_id"], message["query"], message["sage"])
-        await self.encode(message, message["type"] == "unit" and self.driver.units_on)
+        await self.encode(message, message["type"] == "unit" and self.driver.session_config.units)
 
     async def _out(self, kind: str, /, **fields) -> None:
         await self._out_batch(kind, [fields])

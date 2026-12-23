@@ -119,16 +119,25 @@ Set the named variable in the server environment. In both `assist.llm` and
 A missing or empty named variable raises an error. Omit both for keyless use.
 The demo, replay and benchmark CLIs send a key only with `--llm-key-env NAME`.
 
-### Migrating older service configs
+### Service settings and migration
 
-Keep `frontend_prompt` as the path to the voice model's prompt. Move
-`backend` to `assist.llm` and supervisor request overrides to
-`assist.supervisor` (formerly `supervisor_backend`). Replace `ears_uds`
-with a local `assist.whisper` model as shown above. Move `check_thinking`
-and `fast_check_extra` to `assist.check_thinking` and `assist.fast_check`.
-Remove the top-level `supervisor`, `supervisor_prompt` and `backend_prompt`
-settings. [sage_assist](sage_assist/README.md) now handles supervision
-and the agent prompts.
+See [configuration scopes and policy defaults](docs/configuration.md) for
+the server thresholds and session overrides. The following deprecated keys
+are translated at startup with a warning. Supplying both spellings is an error.
+
+| Old service key | Current key |
+| --- | --- |
+| `backend` | `assist.llm` |
+| `supervisor_backend` | `assist.supervisor` |
+| `check_thinking` | `assist.check_thinking` |
+| `fast_check_extra` | `assist.fast_check` |
+| `echo_rms` | `echo_guard_rms` |
+| `ears_uds` with a model object | `assist.whisper` |
+
+A remote socket path in `ears_uds` requires replacement with a local Whisper
+model. Remove the retired top-level `supervisor`, `supervisor_prompt` and
+`backend_prompt` settings. Assist owns supervision and agent prompts.
+Keep `frontend_prompt` as the voice model's prompt path.
 
 ### On a 24 GB card (RTX 4090)
 

@@ -37,11 +37,11 @@ import base64
 import io
 import gc
 import json
-import os
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 
@@ -53,63 +53,24 @@ from fastapi.staticfiles import StaticFiles
 from sage_protocol import PROTOCOL, Profile
 
 from .. import echo
+from ..config import ProcessConfig, SessionConfig, resolve, wake_names
 from .store import Store
 from .auth import RedactTokens, accept_socket, access_token
 
 HERE = Path(__file__).parent
-PKG = HERE.parent
-DEFAULTS = dict(
-    assist=None, frontend_prompt=str(PKG / "prompts/frontend.txt"),
-    sound_cache="float32",                 # "float16": the sound stage's caches at half precision (-0.43 GB per conversation; not bit-exact)
-    weights=None,                          # a weights folder (tools/setup_weights.py): fills checkpoint, sound, voice(s), vad_model
-    checkpoint=None, sound=None, voice=None, voices={}, vad_model=None, bits=16, vision=True, tail="spread",
-    store="runs", ttl_days=7, also_sweep=[], keep_frames=True, record_default=False, token=None, name="Sage Realtime",
-    max_session_seconds=1800, idle_seconds=300, max_pending_requests=4,
-    aec_delay_ms=180, tail_interrupt_rms=0.01, tail_min_remaining_s=0.0, result_playback_slack=0.5,
-    decision=None,                         # how the voice model picks its words: None = greedy (as the released demo);
-                                           # {"decode": "sampling"} = the model's own default (temperature 0.7, top_p 0.8).
-                                           # Greedy can lock into repeating the listener word for word (21 Dec: a real call
-                                           # repeated 4/4 lines; sampling 0 in 2 of 3 runs); see README.
-    context_window=(8000, 5000),           # tokens a conversation remembers: past the first, the oldest are forgotten down to
-                                           # the second. Bounds its memory: about 17-18.5 GB at 8 bits with the camera at the
-                                           # full 8000 (measured 21 Dec); a 24 GB card next to other programs can use e.g. [6000, 4000].
-    frame_memory=30,                       # camera frames kept in memory (newest N; None = all, with a larger memory limit for camera). 20 Dec: same answers, half the memory
-
-    assist_bias=3.0, assist_units=3, assist_after=1, assist_min_speech_ms=300,     # turn-taking help (see engine.Session)
-    barge_in=True,
-    batching=False,                        # several conversations' language-model steps in one GPU call (see server/batcher.py)
-    precision_switch=False,                # the page may switch the language model between 16 and 8 bits (reloads it; only while nobody is talking)
-    max_conversations=2,                   # at once, at most: the memory limit, measured per GPU and precision (see docs)
-    admit_busy_max=0.9,                    # refuse a new conversation when the GPU's measured load, scaled up by one more
-                                           # conversation, would pass this share of the last 10 s (None = no check)
-    admit_wait_max=0.5,                    # ... or when a second of audio waited longer than this (s) for the GPU in the last minute
-    admit_memory_margin_gib=1.0,           # ... or when the recent peak of GPU memory plus one more conversation would not fit
-    conversation_gib=2.2,
-    first_conversation_gib=4.5,            # memory the first conversation needs on top of the loaded model (its cache + working
-                                           # memory: 4.5 GB measured, 8 bits, 6000-token window, on a 4090)                  # memory one conversation holds, until it has been measured (16 Dec: 2.2 GB)
-    uds=None, host="127.0.0.1", port=18080,
-)
-
-
-REPLACEMENTS = {
-    "backend": "assist.llm", "supervisor_backend": "assist.supervisor", "ears_uds": "assist.whisper",
-    "check_thinking": "assist.check_thinking", "fast_check_extra": "assist.fast_check",
-    "supervisor": "sage_assist", "supervisor_prompt": "sage_assist", "backend_prompt": "sage_assist",
-}
-
-
-def wake_names(names):
-    if not isinstance(names, (list, tuple)):
-        return []
-    return [n.strip() for n in names if isinstance(n, str) and n.strip()][:20]
+DEFAULTS = ProcessConfig().model_dump()  # compatibility for embedded servers
 
 
 class Service:
-    def __init__(self, cfg: dict, *, runtime=None, store_factory=None, reference_factory=None):
-        self.cfg = cfg
+    def __init__(self, cfg: ProcessConfig | dict, *, runtime=None, store_factory=None, reference_factory=None):
+        # Embedded reference factories can expose changing wake names to health.
+        source = cfg.get("assist") if reference_factory and isinstance(cfg, dict) else None
+        self.cfg = cfg = ProcessConfig.model_validate(cfg)
+        self.wake_names = (lambda: wake_names(source.get("names"))) if isinstance(source, dict) else (
+            lambda: wake_names(cfg.assist.names) if cfg.assist else [])
         self.gpu = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gpu")       # every model call runs here, one at a time
         self.batcher = None
-        if cfg["batching"]:
+        if cfg.batching:
             from .batcher import Batcher
 
             self.batcher = Batcher(on_busy=lambda s, e: self._busy_add(s, e))   # replaces the executor for all GPU work
@@ -120,17 +81,17 @@ class Service:
         self.busy: list[tuple[float, float]] = []    # (start, end) of recent GPU calls, for the load figure
         self.worst_wait = 0.0                        # longest a second of audio waited for the GPU, last minute
         self.worst_wait_at = 0.0
-        self.store = (store_factory or Store)(cfg["store"], cfg["ttl_days"], tuple(cfg["also_sweep"]), keep_frames=cfg["keep_frames"])
+        self.store = (store_factory or Store)(cfg.store, cfg.ttl_days, tuple(cfg.also_sweep), keep_frames=cfg.keep_frames)
         self.reference = None
-        if cfg.get("assist"):
+        if cfg.assist:
             from .hosted import Reference
 
-            self.reference = (reference_factory or Reference)(cfg["assist"])
-        self.prompt = Path(cfg["frontend_prompt"]).read_text()
+            self.reference = (reference_factory or Reference)(cfg.assist)
+        self.prompt = Path(cfg.frontend_prompt).read_text()
         # Voices a caller may choose by name; "voice" (a file) is the default and is always offered.
-        self.voices = {str(k): str(v) for k, v in (cfg.get("voices") or {}).items()}
-        self.default_voice = next((k for k, v in self.voices.items() if v == str(cfg["voice"])), None) or "default"
-        self.voices.setdefault(self.default_voice, str(cfg["voice"]))
+        self.voices = {str(k): str(v) for k, v in (cfg.voices or {}).items()}
+        self.default_voice = next((k for k, v in self.voices.items() if v == str(cfg.voice)), None) or "default"
+        self.voices.setdefault(self.default_voice, str(cfg.voice))
 
     def load(self) -> None:
         import torch
@@ -142,8 +103,8 @@ class Service:
         # the machine is busy with something else.
         torch.set_num_threads(1)
 
-        self.runtime = Runtime.load(self.cfg["checkpoint"], voice_wav=self.cfg["voice"], vad_model=self.cfg["vad_model"],
-                                    bits=self.cfg["bits"], vision=self.cfg["vision"], sound=self.cfg["sound"], sound_cache=self.cfg["sound_cache"])
+        self.runtime = Runtime.load(self.cfg.checkpoint, voice_wav=self.cfg.voice, vad_model=self.cfg.vad_model,
+                                    bits=self.cfg.bits, vision=self.cfg.vision, sound=self.cfg.sound, sound_cache=self.cfg.sound_cache)
         if self.batcher is not None:
             self.batcher.llm = self.runtime.llm
 
@@ -159,7 +120,7 @@ class Service:
             self.batcher.llm = None
         gc.collect()
         torch.cuda.empty_cache()
-        self.cfg["bits"] = bits
+        self.cfg = self.cfg.model_copy(update={"bits": bits})
         self.load()
 
     def capacity(self) -> int:
@@ -167,7 +128,7 @@ class Service:
         original (it has a single global stream)."""
         if self.runtime is not None and not hasattr(self.runtime.vocoder, "fork"):
             return 1
-        return max(1, int(self.cfg["max_conversations"]))
+        return max(1, int(self.cfg.max_conversations))
 
     def admission(self) -> tuple[bool, str]:
         """May another conversation start? (ok, reason). A fixed ceiling
@@ -187,13 +148,13 @@ class Service:
         # Memory, for every caller including the first: the GPU may be shared with other
         # programs that can allocate memory between calls.
         memory = self.memory_figure()
-        margin = self.cfg.get("admit_memory_margin_gib")
+        margin = self.cfg.admit_memory_margin_gib
         if margin is not None and memory and memory["peak_gib"] + memory["per_conversation_gib"] > memory["total_gib"] - margin:
             return False, "memory"
         if n == 0:
             return True, ""
         figure = self.load_figure()
-        busy_max, wait_max = self.cfg.get("admit_busy_max"), self.cfg.get("admit_wait_max")
+        busy_max, wait_max = self.cfg.admit_busy_max, self.cfg.admit_wait_max
         if busy_max is not None and figure["busy"] * (n + 1) / n > busy_max:
             return False, "loaded"
         if wait_max is not None and figure["worst_wait_s"] > wait_max:
@@ -227,10 +188,10 @@ class Service:
             torch.cuda.reset_peak_memory_stats()
             self.peak_reset_at = now
         measured = (allocated - self.base_allocated) / n / 2**30 if n else 0.0
-        per = max(float(self.cfg.get("conversation_gib") or 0.0), measured)
+        per = max(float(self.cfg.conversation_gib or 0.0), measured)
         if n == 0:
             # the first conversation also brings the working memory of its steps
-            per = max(per, float(self.cfg.get("first_conversation_gib") or 0.0))
+            per = max(per, float(self.cfg.first_conversation_gib or 0.0))
         # Other programs on the same GPU (e.g. an embedding server next to us on a 4090) hold
         # memory we cannot use: count only what is left for this process.
         free, total = torch.cuda.mem_get_info()
@@ -281,15 +242,15 @@ class Service:
     async def health(self) -> dict:
         admit, why = self.admission()
         return dict(ready=self.runtime is not None, busy=not admit and self.runtime is not None, busy_reason=why or None, reloading=bool(getattr(self, "reloading", False)),
-                    memory={k: round(v, 2) for k, v in self.memory_figure().items()}, precision_switch=bool(self.cfg["precision_switch"]), conversations=len(self.active), max_conversations=self.capacity(), name=self.cfg["name"],
-                    runtime=self.runtime.details if self.runtime else None, camera=bool(self.cfg["vision"]),
+                    memory={k: round(v, 2) for k, v in self.memory_figure().items()}, precision_switch=bool(self.cfg.precision_switch), conversations=len(self.active), max_conversations=self.capacity(), name=self.cfg.name,
+                    runtime=self.runtime.details if self.runtime else None, camera=bool(self.cfg.vision),
                     backend=self.reference.describe() if self.reference else None,
-                    limits=dict(max_session_seconds=self.cfg["max_session_seconds"], idle_seconds=self.cfg["idle_seconds"], keep_recordings_days=self.cfg["ttl_days"],
-                                keep_frames=bool(self.cfg["keep_frames"]), record_default=bool(self.cfg["record_default"])),
-                    wake_names=bool(self.reference and self.reference.stt and wake_names(self.cfg["assist"].get("names"))),
+                    limits=dict(max_session_seconds=self.cfg.max_session_seconds, idle_seconds=self.cfg.idle_seconds, keep_recordings_days=self.cfg.ttl_days,
+                                keep_frames=bool(self.cfg.keep_frames), record_default=bool(self.cfg.record_default)),
+                    wake_names=bool(self.reference and self.reference.stt and self.wake_names()),
                     voices=sorted(self.voices), voice=self.default_voice, load=self.load_figure(), transcribes_listener=bool(self.reference and self.reference.stt),
-                    supervisor=bool(self.reference), assist_bias=self.cfg["assist_bias"], tail=self.cfg["tail"],
-                    served=self.served, up_seconds=round(time.time() - self.started), token_required=bool(self.cfg["token"]))
+                    supervisor=bool(self.reference), assist_bias=self.cfg.assist_bias, tail=self.cfg.tail,
+                    served=self.served, up_seconds=round(time.time() - self.started), token_required=bool(self.cfg.token))
 
 
 @contextmanager
@@ -404,15 +365,11 @@ class SessionDriver:
         self.hosted_factory = hosted_factory
         self.clock, self.uuid_factory = clock, uuid_factory
         self.session_factory, self.dialogue_factory = session_factory, dialogue_factory
-        self.s, self.transport, self.cfg = service, transport, service.cfg
+        self.s, self.transport, self.cfg = service, transport, ProcessConfig.model_validate(service.cfg)
         transport.driver = self
         self.outcomes = {}
         self.hosted = self.local_events = None
         self.reference = getattr(service, "reference", None)
-        # Requested owner. Without a hosted client, "server" resolves to "none".
-        self.owner = "server"
-        self.units_on = False
-        self.cleaned_audio = None
         self.playback_lock = asyncio.Lock()
         self.playback = echo.Playback(24000 if transport.realtime else 16000)
         self.samples = 0
@@ -420,35 +377,39 @@ class SessionDriver:
         self.initial = hello.get("sage", {})
         self.settings_id = hello.get("settings_id")
         self.id = uuid_factory().hex[:12]
-        self.tail = hello.get("tail") if hello.get("tail") in ("spread", "oneshot") else self.cfg["tail"]
-        self.camera = bool(hello.get("camera")) and bool(self.cfg["vision"])
-        self.assist = float(hello["assist"]) if hello.get("assist") in (0, 3, 5) else float(self.cfg["assist_bias"])
-        self.supervised = bool(self.reference) and hello.get("supervisor", True) is not False
-        self.barge = hello.get("barge", True) is not False and bool(self.cfg["barge_in"])
-        self.echo = hello.get("echo", True) is not False
-        self.voice = hello.get("voice") if hello.get("voice") in service.voices else service.default_voice
-        self.record = bool(hello["record"]) if isinstance(hello.get("record"), bool) else bool(self.cfg["record_default"])
-        self.trace = service.store.open(self.id, record=self.record, meta=dict(session=self.id, client=client, camera=self.camera, tail=self.tail, assist_bias=self.assist, supervised=self.supervised, barge_in=self.barge, voice=self.voice, echo_guard=self.echo, page=hello.get("page"),
-                                                      runtime=service.runtime.details, backend=self.reference.describe() if self.reference else None))
+        self.session_config = opts = SessionConfig.from_hello(
+            self.cfg, hello, service.voices, service.default_voice, self.reference is not None)
+        self.trace = service.store.open(self.id, record=opts.record, meta=dict(
+            session=self.id, client=client, camera=opts.camera, tail=opts.tail, assist_bias=opts.assist_bias,
+            supervised=opts.supervised, barge_in=opts.barge_in, voice=opts.voice, echo_guard=opts.echo_guard,
+            page=hello.get("page"), runtime=service.runtime.details,
+            backend=self.reference.describe() if self.reference else None))
         self.queue: asyncio.Queue = asyncio.Queue(maxsize=4)
         self.tasks: set[asyncio.Task] = set()
         self.last_speech = self.clock()
         self.dialogue = None
-        limit = self.cfg["max_session_seconds"]
-        self.max_seconds = min(limit, int(hello["max_seconds"])) if isinstance(hello.get("max_seconds"), int) and hello["max_seconds"] > 0 else limit
         self.last_activity = self.clock()      # a client event that is not audio (keepalive, settings, text...)
         self.idle_warned = False
-        config = self.cfg.get("assist") or {}
-        careful = config.get("check_thinking", True)
-        self.check_thinking = hello["check_thinking"] if isinstance(hello.get("check_thinking"), bool) else careful
         if hello.get("speak") in ("always", "never", "when_addressed") and isinstance(self.initial, dict):
             self.initial = {"speak": hello["speak"], **self.initial}
-        self.profile = None
-        self.attention_s = None
-        self.interrupt_response = True
         self.explicit_names = "names" in hello
-        self.names = wake_names(hello.get("names", config.get("names")))
         self.seed: list[tuple[str, str]] = [(str(r), str(t)) for r, t in hello.get("context") or []]   # earlier turns (role, text), e.g. after a reconnect
+
+    @property
+    def cleaned_audio(self):
+        return self.session_config.cleaned_audio
+
+    @cleaned_audio.setter
+    def cleaned_audio(self, mode):
+        self.session_config = replace(self.session_config, cleaned_audio=mode)
+
+    @property
+    def owner(self):
+        return self.session_config.owner
+
+    @owner.setter
+    def owner(self, owner):
+        self.session_config = replace(getattr(self, "session_config", SessionConfig()), owner=owner)
 
     def touch(self) -> None:
         """The client did something that is not streaming audio: not idle."""
@@ -496,10 +457,11 @@ class SessionDriver:
             message.setdefault("input_seq", self.dialogue.input_seq)
             self.outcomes.pop(message["id"], None)
             self.outcomes[message["id"]] = message
-            if len(self.outcomes) > 500:
+            if len(self.outcomes) > self.session_config.policy.history_limit:
                 # Keep outstanding commands addressable until they finish.
-                oldest = next(k for k, v in self.outcomes.items() if v["status"] != "queued")
-                del self.outcomes[oldest]
+                oldest = next((k for k, v in self.outcomes.items() if v["status"] != "queued"), None)
+                if oldest is not None:
+                    del self.outcomes[oldest]
         if message["type"] in ("audio", "interrupt"):
             async with self.playback_lock:
                 if message["type"] == "audio":
@@ -519,6 +481,10 @@ class SessionDriver:
             view = self.subscriber_view(message, True)
             if typed is not None:
                 view = dict(view, text=typed)
+            if message["type"] == "session.updated" and self.cfg.assist:
+                settings = view["session"]["sage"]
+                if "attention_s" not in settings:
+                    view = dict(view, session=dict(sage=dict(settings, attention_s=self.cfg.assist.attention_s)))
             await self.local_events.send(view)
             if message["type"] == "request" and not self.transport.realtime:
                 return  # the hosted client builds the page card from ask_agent
@@ -551,11 +517,12 @@ class SessionDriver:
 
         link = LocalLink(self.receive_local)
         demo = not self.transport.realtime
-        self.local_events = LocalEvents(link, self.s, self.id, self.voice, 16000 if demo else 24000)
+        self.local_events = LocalEvents(link, self.s, self.id, self.session_config.voice, 16000 if demo else 24000)
         make_hosted = self.hosted_factory or Hosted
-        self.hosted = make_hosted(self.reference, link, self.display, clock=self.clock, uuid_factory=self.uuid_factory,
-                             demo=demo, camera=self.camera, names=names,
-                             supervised=self.supervised, careful=self.check_thinking, fast_options=self.reference.config.get("fast_check"))
+        self.hosted = make_hosted(
+            self.reference, link, self.display, clock=self.clock, uuid_factory=self.uuid_factory,
+            demo=demo, camera=self.session_config.camera, names=names, supervised=self.session_config.supervised,
+            careful=self.session_config.check_thinking, fast_options=self.cfg.assist.fast_check if self.cfg.assist else None)
 
     def _waited(self, received: float) -> float:
         waited = self.clock() - received
@@ -573,19 +540,19 @@ class SessionDriver:
         permit = options.get("speak", permit)
         if self.hosted and owner == "client" and "speak" not in options and permit == "when_addressed":
             permit = "never"
-        profile = self.profile
+        profile = self.session_config.profile
         if "profile" in options:
             try:
                 profile = Profile(**options["profile"])
             except (TypeError, ValueError):
                 await self.send(dict(type="error", **receipt, code="unsupported_sage_setting", message="Invalid profile"), local=local)
                 return
-        names = wake_names(profile.names) if profile and not self.explicit_names else self.names
+        names = wake_names(profile.names) if profile and not self.explicit_names else self.session_config.names
         if isinstance(options.get("names"), list):
             names = wake_names(options["names"])
-        attention = options.get("attention_s", self.attention_s)
-        interrupt = options.get("interrupt_response", self.interrupt_response)
-        units = options.get("units", self.units_on)
+        attention = options.get("attention_s", self.session_config.attention_s)
+        interrupt = options.get("interrupt_response", self.session_config.interrupt_response)
+        units = options.get("units", self.session_config.units)
         mute = options.get("mute", mute)
         if options.get("protocol") not in (None, PROTOCOL):
             await self.send(dict(type="error", **receipt, code="unsupported_sage_setting", message=f"Unsupported protocol {options.get('protocol')!r}; this server speaks sage.2"), local=local)
@@ -613,41 +580,42 @@ class SessionDriver:
             try:
                 async with self.playback_lock:
                     rate = self.playback.rate
-                    self.playback = (echo.EchoCanceller(rate, self.cfg.get("aec_delay_ms", DEFAULTS["aec_delay_ms"]))
+                    self.playback = (echo.EchoCanceller(rate, policy=self.session_config.policy)
                                      if audio["echo"] == "raw" else echo.Playback(rate))
-                    self.cleaned_audio = audio.get("cleaned_audio")
             except Exception:
                 await self.send(dict(type="error", **receipt, code="unsupported_sage_setting",
                                      message="Could not initialize audio processing."), local=local)
                 return
-        self.attention_s = attention
+        current = self.session_config
+        self.session_config = replace(current, attention_s=attention, profile=profile, names=tuple(names),
+                                       units=units, owner=owner,
+                                       cleaned_audio=audio.get("cleaned_audio") if audio else current.cleaned_audio,
+                                       capture_mode=audio["echo"] if audio else current.capture_mode,
+                                       interrupt_response=interrupt if self.transport.realtime else current.interrupt_response)
         if self.transport.realtime:
-            self.interrupt_response = interrupt
-            d.configure_interruption(interrupt, self.barge)
+            d.configure_interruption(interrupt, current.barge_in)
         self.explicit_names |= isinstance(options.get("names"), list)
-        self.owner, self.names, self.profile = owner, names, profile
         if self.reference:
             await self.set_hosted(hosting, names)
             if self.hosted:
                 self.hosted.assist.profile = profile
                 self.hosted.assist.wake_enabled = permit == "when_addressed"
-        self.units_on = units
         _, events = d.change_permissions(permit, mute)
         for event in events:
             await self.send(event)
         await self.send_settings(receipt)
 
     async def send_settings(self, receipt):
-        d, profile, attention = self.dialogue, self.profile, self.attention_s
+        d, profile, attention = self.dialogue, self.session_config.profile, self.session_config.attention_s
         hosting = self.hosted is not None
         effective = "none" if self.owner == "server" and not hosting else self.owner
         permit, mute, quiet = d.speech_settings()
-        sage = dict(protocol=PROTOCOL, assists=effective, units=self.units_on, speak=permit, mute=mute, quiet=quiet)
-        sage["input"] = dict(echo="raw" if isinstance(self.playback, echo.EchoCanceller) else "cancelled")
+        sage = dict(protocol=PROTOCOL, assists=effective, units=self.session_config.units, speak=permit, mute=mute, quiet=quiet)
+        sage["input"] = dict(echo=self.session_config.capture_mode)
         if self.cleaned_audio is not None:
             sage["input"]["cleaned_audio"] = self.cleaned_audio
         if self.transport.realtime:
-            sage["interrupt_response"] = self.interrupt_response
+            sage["interrupt_response"] = self.session_config.interrupt_response
         if attention is not None or profile:
             sage["attention_s"] = attention if attention is not None else profile.attention_s
         if profile:
@@ -660,8 +628,8 @@ class SessionDriver:
         if self.audio_started:
             return
         self.audio_started = True
-        if self.profile and self.profile.tell_model == "seed":
-            await self.seed_context(session, profile=self.profile)
+        if self.session_config.profile and self.session_config.profile.tell_model == "seed":
+            await self.seed_context(session, profile=self.session_config.profile)
 
     async def note_playback(self, report):
         async with self.playback_lock:
@@ -743,7 +711,7 @@ class SessionDriver:
             query = message.get("query")
             uid = message.get("utterance_id")
             after = message.get("unless_replied_after")
-            ttl = message.get("ttl_ms", 12000) if kind == "handover" else message.get("expires_ms", 600000)
+            ttl = message.get("ttl_ms", round(d.wanted_ttl * 1000)) if kind == "handover" else message.get("expires_ms", 600000)
             if (not isinstance(query, str) or not query.strip() or (uid is not None and (not isinstance(uid, str) or not uid))
                     or not isinstance(message.get("unless_replied", False), bool)
                     or not isinstance(message.get("status", "ok"), str)
@@ -826,23 +794,23 @@ class SessionDriver:
         from ..dialogue import Dialogue
         from ..engine import Session
 
-        s, cfg = self.s, self.cfg
-        if not hasattr(s.runtime.vocoder, "fork") and s.runtime.vocoder.voice != s.voices[self.voice]:
-            await s.on_gpu(s.runtime.vocoder.set_voice, s.voices[self.voice])      # original sound stage: one global stream, one conversation
-        session = await s.on_gpu(self.session_factory or Session, s.runtime, s.prompt, tail=self.tail, assist_bias=self.assist, assist_units=cfg["assist_units"],
-                                 assist_after=cfg["assist_after"], assist_min_speech_ms=cfg["assist_min_speech_ms"], barge_in=self.barge, echo_rms=0.015 if self.echo else 0.0,
-                                 frame_memory=cfg["frame_memory"], voice=s.voices[self.voice], window=tuple(cfg["context_window"]),
-                                 decision=dict(cfg["decision"]) if cfg.get("decision") else None)
+        s, cfg, opts = self.s, self.cfg, self.session_config
+        if not hasattr(s.runtime.vocoder, "fork") and s.runtime.vocoder.voice != s.voices[opts.voice]:
+            await s.on_gpu(s.runtime.vocoder.set_voice, s.voices[opts.voice])      # original sound stage: one global stream, one conversation
+        session = await s.on_gpu(self.session_factory or Session, s.runtime, s.prompt, tail=opts.tail, assist_bias=opts.assist_bias, assist_units=cfg.assist_units,
+                                 assist_after=cfg.assist_after, assist_min_speech_ms=cfg.assist_min_speech_ms, barge_in=opts.barge_in,
+                                 policy=opts.policy, echo_guard=opts.echo_guard,
+                                 frame_memory=cfg.frame_memory, voice=s.voices[opts.voice], window=tuple(cfg.context_window),
+                                 decision=cfg.decision.model_dump(exclude_unset=True) if cfg.decision else None)
         make_dialogue = self.dialogue_factory or Dialogue
         self.dialogue = make_dialogue(session, clock=self.clock, uuid_factory=self.uuid_factory,
-                                      tail_min_remaining=float(cfg.get("tail_min_remaining_s") or 0.0),
-                                      camera=self.camera, immediate_holds=True, tail_interrupt=self.barge, tail_interrupt_rms=cfg["tail_interrupt_rms"],
-                                      result_playback_slack=cfg["result_playback_slack"], max_pending_requests=cfg["max_pending_requests"])
+                                      policy=opts.policy, camera=opts.camera,
+                                      immediate_holds=True, tail_interrupt=opts.barge_in)
         receiver = None
         reason = "stopped"
         try:
-            await self.send(dict(type="ready", session=self.id, input_rate=16000, output_rate=24000, camera=self.camera, tail=self.tail,
-                                 max_session_seconds=cfg["max_session_seconds"], runtime=s.runtime.details, backend=self.reference.describe() if self.reference else None))
+            await self.send(dict(type="ready", session=self.id, input_rate=16000, output_rate=24000, camera=self.session_config.camera, tail=self.session_config.tail,
+                                 max_session_seconds=cfg.max_session_seconds, runtime=s.runtime.details, backend=self.reference.describe() if self.reference else None))
             await self.settings(self.initial, event_id=self.settings_id)
             if self.reference and self.owner == "server" and not self.hosted:
                 await self.settings({})
@@ -851,18 +819,18 @@ class SessionDriver:
             receiver = asyncio.create_task(self.transport.receive())
             started = self.clock()
             while True:
-                left = self.max_seconds - (self.clock() - started)
+                left = self.session_config.max_seconds - (self.clock() - started)
                 if left <= 0:
                     reason = "time limit"
                     break
                 idle = self.clock() - max(self.last_speech, self.last_activity)
-                if idle > cfg["idle_seconds"]:
+                if idle > cfg.idle_seconds:
                     reason = "idle"
                     break
-                warn_at = cfg["idle_seconds"] - min(60.0, cfg["idle_seconds"] / 2)
+                warn_at = cfg.idle_seconds - min(60.0, cfg.idle_seconds / 2)
                 if idle > warn_at and not self.idle_warned:
                     self.idle_warned = True
-                    await self.send(dict(type="idle_warning", seconds_left=round(cfg["idle_seconds"] - idle)))
+                    await self.send(dict(type="idle_warning", seconds_left=round(cfg.idle_seconds - idle)))
                 elif idle <= warn_at:
                     self.idle_warned = False
                 try:
@@ -911,7 +879,7 @@ class SessionDriver:
                 self.trace.event("in", dict(type=message["type"], seq=message.get("seq"), queued=message.get("queued"),
                                             has_frame=bool(message.get("frame")), text=message.get("text")))
                 frames = []
-                if self.camera and message.get("frame"):
+                if self.session_config.camera and message.get("frame"):
                     from PIL import Image
 
                     jpeg = base64.b64decode(message["frame"])
@@ -1010,10 +978,11 @@ def dump_gpu_holders(min_mb: float = 20.0) -> None:
         print(f"  {mb:8.1f} MB {tuple(obj.shape)} {obj.dtype} <- {chain}", flush=True)
 
 
-def create_app(cfg: dict, *, service_factory=None, session_factory=None, dialogue_factory=None, hosted_factory=None,
+def create_app(cfg: ProcessConfig | dict, *, service_factory=None, session_factory=None, dialogue_factory=None, hosted_factory=None,
                clock=time.monotonic, uuid_factory=uuid.uuid4):
     from contextlib import asynccontextmanager
 
+    cfg = ProcessConfig.model_validate(cfg)
     service = (service_factory or Service)(cfg)
     make_driver = partial(SessionDriver, clock=clock, uuid_factory=uuid_factory,
                           session_factory=session_factory, dialogue_factory=dialogue_factory, hosted_factory=hosted_factory)
@@ -1038,7 +1007,7 @@ def create_app(cfg: dict, *, service_factory=None, session_factory=None, dialogu
     app.state.service = service
 
     def allowed(token: str | None) -> bool:
-        return not cfg["token"] or token == cfg["token"]
+        return not cfg.token or token == cfg.token
 
     @app.get("/")
     async def index():
@@ -1054,7 +1023,7 @@ def create_app(cfg: dict, *, service_factory=None, session_factory=None, dialogu
         Allowed when the config enables it and nobody is talking; takes the
         service down while the model reloads (2-4 s on a 5090)."""
         body = await request.json()
-        if not service.cfg["precision_switch"]:
+        if not service.cfg.precision_switch:
             return JSONResponse(dict(ok=False, error="Switching precision is not enabled on this service."), status_code=403)
         if not allowed(access_token(request, body.get("token"))):
             return JSONResponse(dict(ok=False, error="This service needs an access code."), status_code=401)
@@ -1134,43 +1103,19 @@ def main() -> None:
     ap.add_argument("--uds")
     ap.add_argument("--port", type=int)
     args = ap.parse_args()
-    cfg = dict(DEFAULTS)
-    given = json.loads(Path(args.config).read_text())
-    cfg.update(given)
-    unknown = set(given) - set(DEFAULTS)
-    if unknown:
-        details = [f"{key} -> {REPLACEMENTS[key]}" if key in REPLACEMENTS else key for key in sorted(unknown)]
-        raise SystemExit("unknown settings: " + ", ".join(details))
-    # Precision and seats can also be chosen from the environment (the demo's .env):
-    # SAGE_BITS=8 (language model in 8 bits: ~5 conversations on a 32 GB card instead of 3,
-    # and fits a 24 GB card) and SAGE_MAX_CONVERSATIONS=N (the ceiling; the memory and load
-    # checks may admit fewer).
-    for key, env, kind in (("bits", "SAGE_BITS", int), ("max_conversations", "SAGE_MAX_CONVERSATIONS", int)):
-        value = os.environ.get(env, "").strip()
-        if value:
-            cfg[key] = kind(value)
-    if cfg["bits"] not in (8, 16):
-        raise SystemExit("bits must be 8 or 16")
-    if cfg["weights"]:
-        w = Path(cfg["weights"])
-        cfg["checkpoint"] = cfg["checkpoint"] or str(w / "checkpoint")
-        cfg["sound"] = cfg["sound"] or str(w / "sound")
-        cfg["vad_model"] = cfg["vad_model"] or str(w / "vad/silero_vad.onnx")
-        if not cfg["voices"]:
-            cfg["voices"] = {p.stem: str(p) for p in sorted((w / "voices").glob("*.safetensors"))}
-        cfg["voice"] = cfg["voice"] or next(iter(cfg["voices"].values()), None)
-    for key in ("checkpoint", "voice", "vad_model"):
-        if not cfg[key]:
-            raise SystemExit(f"setting '{key}' is required")
+    try:
+        cfg = resolve(json.loads(Path(args.config).read_text()))
+    except ValueError as error:
+        raise SystemExit(f"invalid service config: {error}") from None
     app = create_app(cfg)
     import signal
     signal.signal(signal.SIGUSR1, lambda *_: dump_gpu_holders())   # diagnostics: kill -USR1 <pid>
-    uds = args.uds or cfg["uds"]
+    uds = args.uds or cfg.uds
     if uds:
         Path(uds).unlink(missing_ok=True)
         uvicorn.run(app, uds=uds, ws_max_size=2**21, log_level="warning")
     else:
-        uvicorn.run(app, host=cfg["host"], port=args.port or cfg["port"], ws_max_size=2**21, log_level="warning")
+        uvicorn.run(app, host=cfg.host, port=args.port or cfg.port, ws_max_size=2**21, log_level="warning")
 
 
 if __name__ == "__main__":

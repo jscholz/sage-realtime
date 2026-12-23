@@ -14,6 +14,10 @@ client-owned sessions with context trimming, hosted transcription and idle shutd
 
 ## Integrating a client: audio
 
+The query switch `echo=0` disables the connection's [echo guard](../configuration.md#echo-guard-and-capture-mode),
+which suppresses quiet speech below .015 RMS by default during playback
+without confirmed near-end speech. Capture mode `sage.input.echo` is independent.
+
 Send mono PCM16 at 24 kHz on `/v1/realtime`. The model needs echo-free
 input. Choose one place to cancel speaker echo.
 
