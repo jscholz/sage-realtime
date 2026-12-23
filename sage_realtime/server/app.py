@@ -49,6 +49,8 @@ from fastapi import FastAPI, Request, WebSocket          # at module level: the 
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from sage_protocol import PROTOCOL, Profile
+
 from .. import echo
 from .store import Store
 from .auth import RedactTokens, accept_socket, access_token
@@ -411,6 +413,7 @@ class SessionDriver:
         self.samples = 0
         self.audio_started = False
         self.initial = hello.get("sage", {})
+        self.settings_id = hello.get("settings_id")
         self.id = uuid.uuid4().hex[:12]
         self.tail = hello.get("tail") if hello.get("tail") in ("spread", "oneshot") else self.cfg["tail"]
         self.camera = bool(hello.get("camera")) and bool(self.cfg["vision"])
@@ -564,7 +567,6 @@ class SessionDriver:
             permit = "never"
         profile = self.profile
         if "profile" in options:
-            from sage_assist import Profile
             try:
                 profile = Profile(**options["profile"])
             except (TypeError, ValueError):
@@ -577,7 +579,7 @@ class SessionDriver:
         interrupt = options.get("interrupt_response", self.interrupt_response)
         units = options.get("units", self.units_on)
         mute = options.get("mute", d.mute)
-        if options.get("protocol") not in (None, "sage.2"):
+        if options.get("protocol") not in (None, PROTOCOL):
             await self.send(dict(type="error", **receipt, code="unsupported_sage_setting", message=f"Unsupported protocol {options.get('protocol')!r}; this server speaks sage.2"), local=local)
             return
         audio = options.get("input")
@@ -632,7 +634,7 @@ class SessionDriver:
         d, profile, attention = self.dialogue, self.profile, self.attention_s
         hosting = self.hosted is not None
         effective = "none" if self.owner == "server" and not hosting else self.owner
-        sage = dict(protocol="sage.2", assists=effective, units=self.units_on, speak=d.permit, mute=d.mute, quiet=d.quiet)
+        sage = dict(protocol=PROTOCOL, assists=effective, units=self.units_on, speak=d.permit, mute=d.mute, quiet=d.quiet)
         sage["input"] = dict(echo="raw" if isinstance(self.playback, echo.EchoCanceller) else "cancelled")
         if self.cleaned_audio is not None:
             sage["input"]["cleaned_audio"] = self.cleaned_audio
@@ -804,7 +806,7 @@ class SessionDriver:
         block of text, read while it is held to listening (no reply to it).
         Over `limit` tokens, the oldest turns are left out."""
         turns = [(r, " ".join(t.split())) for r, t in self.seed if t.strip()]
-        background = " ".join(profile.describe().split())[:1000] if profile else ""
+        background = profile.seed_text() if profile else ""
         if not turns and not background:
             return
         enc = session.thinker.encode
@@ -849,7 +851,7 @@ class SessionDriver:
         try:
             await self.send(dict(type="ready", session=self.id, input_rate=16000, output_rate=24000, camera=self.camera, tail=self.tail,
                                  max_session_seconds=cfg["max_session_seconds"], runtime=s.runtime.details, backend=self.reference.describe() if self.reference else None))
-            await self.settings(self.initial)
+            await self.settings(self.initial, event_id=self.settings_id)
             if self.reference and self.owner == "server" and not self.hosted:
                 await self.settings({})
             await self.seed_context(session)

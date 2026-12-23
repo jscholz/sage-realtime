@@ -73,6 +73,28 @@
         "evidence": {
           "type": "object",
           "properties": {
+            "playout_offset_ms": {
+              "type": "number"
+            },
+            "playout_offset_reports": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "echo_delay_ms": {
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "echo_delay_confidence": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "render_rms": {
+              "type": "number",
+              "minimum": 0
+            },
             "echo_fraction": {
               "type": "number",
               "minimum": 0,
@@ -468,6 +490,28 @@
             "evidence": {
               "type": "object",
               "properties": {
+                "playout_offset_ms": {
+                  "type": "number"
+                },
+                "playout_offset_reports": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "echo_delay_ms": {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "echo_delay_confidence": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "render_rms": {
+                  "type": "number",
+                  "minimum": 0
+                },
                 "echo_fraction": {
                   "type": "number",
                   "minimum": 0,
@@ -862,6 +906,10 @@
         "seq": {
           "type": "integer",
           "minimum": 1
+        },
+        "event_id": {
+          "type": "string",
+          "minLength": 1
         },
         "session": {
           "type": "object",
@@ -1422,6 +1470,10 @@
         "error": {
           "type": "object",
           "properties": {
+            "event_id": {
+              "type": "string",
+              "minLength": 1
+            },
             "code": {
               "type": "string",
               "minLength": 1
@@ -1459,13 +1511,17 @@
         "item_id": {
           "type": "string",
           "minLength": 1
+        },
+        "delta": {
+          "type": "string"
         }
       },
       "required": [
         "type",
         "seq",
         "response_id",
-        "item_id"
+        "item_id",
+        "delta"
       ]
     },
     {
@@ -1511,13 +1567,17 @@
         "item_id": {
           "type": "string",
           "minLength": 1
+        },
+        "delta": {
+          "type": "string"
         }
       },
       "required": [
         "type",
         "seq",
         "response_id",
-        "item_id"
+        "item_id",
+        "delta"
       ]
     },
     {
@@ -1537,13 +1597,17 @@
         "item_id": {
           "type": "string",
           "minLength": 1
+        },
+        "transcript": {
+          "type": "string"
         }
       },
       "required": [
         "type",
         "seq",
         "response_id",
-        "item_id"
+        "item_id",
+        "transcript"
       ]
     },
     {

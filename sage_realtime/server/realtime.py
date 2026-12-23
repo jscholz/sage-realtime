@@ -9,6 +9,8 @@ from uuid import uuid4
 
 import numpy as np
 
+from sage_protocol.events import CAPABILITIES, ECHO_CAPABILITIES, HOSTED_CAPABILITY, PROTOCOL
+
 from .. import echo
 from .app import SessionDriver, command, reservation
 from .auth import accept_socket, access_token
@@ -44,14 +46,11 @@ def _event(kind: str, /, **fields) -> str:
     return json.dumps(dict(type=kind, **fields), ensure_ascii=False)
 
 
-CAPABILITIES = ["playback_ack", "speak_control", "context_seed", "frames_clear", "idle_warning", "commands", "handover", "quiet", "mute", "inject", "units", "replies", "utterances"]
-
-
 def _sage_view(service, max_seconds: int | None = None) -> dict:
-    capabilities = CAPABILITIES + (["assist_hosted"] if getattr(service, "reference", None) else [])
+    capabilities = CAPABILITIES + ([HOSTED_CAPABILITY] if getattr(service, "reference", None) else [])
     if echo.available():
-        capabilities.extend(["echo_cancel", "cleaned_audio"])
-    return dict(protocol="sage.2", assists=["server", "client"], capabilities=capabilities, max_session_seconds=max_seconds or service.cfg["max_session_seconds"], idle_seconds=service.cfg["idle_seconds"])
+        capabilities.extend(ECHO_CAPABILITIES)
+    return dict(protocol=PROTOCOL, assists=["server", "client"], capabilities=capabilities, max_session_seconds=max_seconds or service.cfg["max_session_seconds"], idle_seconds=service.cfg["idle_seconds"])
 
 
 def _created(service):
@@ -218,7 +217,7 @@ class RealtimeEvents:
 class RealtimeConversation(RealtimeEvents):
     realtime = True
 
-    def __init__(self, service, sock, session: dict, client: str):
+    def __init__(self, service, sock, session: dict, client: str, *, event_id=None):
         audio = (session.get("audio") or {}).get("output") or {}
         voice = audio.get("voice") if audio.get("voice") in service.voices else None
         hello = dict(type="hello", camera=bool(service.cfg["vision"]), record=bool(service.cfg["record_default"]), page=dict(protocol="realtime"))
@@ -237,6 +236,7 @@ class RealtimeConversation(RealtimeEvents):
         if (q.get("max_seconds") or "").isdigit():
             hello["max_seconds"] = int(q["max_seconds"])
         hello["sage"] = _settings(session)
+        hello["settings_id"] = event_id
         self.sock = sock
         self.driver = SessionDriver(service, self, hello, client)
         self.event_seq = 1
@@ -483,15 +483,17 @@ async def serve_realtime(service, sock, client: str, allowed) -> None:
         await sock.send_text(_event("session.created", seq=1, session=_created(service)))
         first = None
         session = {}
+        event_id = None
         try:
             first = json.loads(await asyncio.wait_for(sock.receive_text(), timeout=5))
             received = time.monotonic()
             if first.get("type") == "session.update":
+                event_id = first.get("event_id")
                 session = first.get("session") or {}
                 first = None
         except asyncio.TimeoutError:
             pass
-        conversation = RealtimeConversation(service, sock, session, client)
+        conversation = RealtimeConversation(service, sock, session, client, event_id=event_id)
         service.served += 1
         if first is not None:
             conversation.first = (first, received)

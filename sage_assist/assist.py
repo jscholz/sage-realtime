@@ -1,7 +1,6 @@
 """Run the optional assists for one session."""
 import asyncio
 import base64
-import json
 from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field, replace
@@ -9,10 +8,12 @@ from inspect import isawaitable, signature
 from time import monotonic
 from uuid import uuid4
 
+from ._contract import events as wire
+
 from .audit import configure, evaluate
 from .agent import Agent, Request, answer
 from .decider import Decider
-from .link import RealtimeLink, SageLink, append_event, error_id
+from .link import RealtimeLink, SageLink
 from .self_speech import SelfSpeechFilter
 from .profile import DEFAULT_USER_NAME, Profile
 from .supervisor import CHECK, HANDOFF, Decision, check_question, check_verdict, classify_reply, consult, personal_request
@@ -207,7 +208,7 @@ class Assist:
             raise
 
     def _profile_response(self, event):
-        key = error_id(event)
+        key = wire.error_id(event)
         if not key:
             # Do not treat a queued handshake or unrelated settings as confirmation.
             if getattr(self.link, "profile_receipts", False):
@@ -238,7 +239,7 @@ class Assist:
             if role not in ("user", "assistant"):
                 raise ValueError("Expected user or assistant")
             part = dict(type="input_text" if role == "user" else "output_text", text=text)
-            await self._send("conversation.item.create", item=dict(type="message", role=role, content=[part]))
+            await self._send(wire.CONVERSATION_ITEM_CREATE, item=dict(type="message", role=role, content=[part]))
             self.observe_context([(role, text)])
 
     def observe_agent_answer(self, content: str):
@@ -259,9 +260,7 @@ class Assist:
 
     async def playback(self, reply_id: str, played_ms: float, at_sample: int, queued_ms=None):
         """Report actual speaker progress on the append sample clock."""
-        report = dict(type="sage.playback", reply_id=reply_id, played_ms=played_ms, at_sample=at_sample)
-        if queued_ms is not None:
-            report["queued_ms"] = queued_ms
+        report = wire.playback_event(reply_id, played_ms, at_sample, queued_ms)
         await self.link.send(report)
         self.self_speech.note_playback(report)
 
@@ -270,7 +269,7 @@ class Assist:
         if len(pcm) % 2:
             raise ValueError("PCM16 needs whole samples")
         self.observe_audio(pcm)
-        await self.link.send(append_event(pcm))
+        await self.link.send(wire.append_event(pcm))
 
     def observe_audio(self, pcm: bytes):
         """Tee an append already sent by another client, in its original format."""
@@ -280,7 +279,7 @@ class Assist:
     async def frame(self, jpeg: bytes) -> None:
         """Send a camera frame. Enable camera to share it with the agent."""
         part = dict(type="input_image", image_url="data:image/jpeg;base64," + base64.b64encode(jpeg).decode())
-        await self.link.send(dict(type="conversation.item.create", item=dict(type="message", role="user", content=[part])))
+        await self.link.send(dict(type=wire.CONVERSATION_ITEM_CREATE, item=dict(type="message", role="user", content=[part])))
         self.observe_frame(jpeg)
 
     def observe_frame(self, jpeg: bytes):
@@ -524,7 +523,7 @@ class Assist:
                 self.log(event)
                 key = event.get("id")
             else:
-                key = error_id(event)
+                key = wire.error_id(event)
             status = event.get("status")
             if key and key == self._attention_command and (kind == "error" or status == "rejected"):
                 self._attention_turn = None
@@ -551,7 +550,7 @@ class Assist:
                     owner.retried = True
                     self._decision(owner, "retry", "expired", owner.decision.query)
                     await self._handover(owner, owner.after)
-        elif kind == "response.function_call_arguments.done" and event.get("name") == "ask_agent":
+        elif kind == wire.RESPONSE_FUNCTION_CALL_ARGUMENTS_DONE and event.get("name") == "ask_agent":
             cid = event.get("call_id")
             if not cid:
                 raise ValueError("Missing call_id")
@@ -561,7 +560,7 @@ class Assist:
             try:
                 uid = (event.get("sage") or {}).get("utterance_id")
                 turn = self.turns.get(uid)
-                query = json.loads(event.get("arguments", "{}")).get("request")
+                query = wire.call_request(event, required=False)
                 if not isinstance(query, str) or not query.strip():
                     raise ValueError("Missing request")
             except Exception as error:
@@ -990,8 +989,8 @@ class Assist:
         await self._output(request.call_id, output)
 
     async def _output(self, cid, output):
-        item = dict(type="function_call_output", call_id=cid, output=json.dumps(output))
-        await self._send("conversation.item.create", item=item)
+        item = wire.output_item(cid, output)
+        await self._send(wire.CONVERSATION_ITEM_CREATE, item=item)
 
     def _separate(self, turn, coro):
         task = self._start(coro)

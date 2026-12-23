@@ -8,7 +8,9 @@ authoritative where they are more precise. The server advertises `sage.2` in `se
 [server schema](server.schema.json) covers events emitted by the Realtime
 adapter, including the extensions to standard events. Run
 `python tests/test_traces.py --record` to regenerate both schemas and the
-[example traces](traces/) when updating the protocol.
+[example traces](traces/) when updating the protocol. The
+[hosted adapter example](traces/hosted_events.realtime.jsonl) supplements the
+client-owned sessions with context trimming, hosted transcription and idle shutdown.
 
 ## Integrating a client: audio
 
