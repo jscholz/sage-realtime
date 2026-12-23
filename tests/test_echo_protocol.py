@@ -1,4 +1,5 @@
 """CPU websocket replay with the real Silero gate and scripted generation."""
+import asyncio
 import base64
 import json
 from importlib.util import find_spec
@@ -144,29 +145,93 @@ def test_aec3_failure():
     assert tail["client_samples"] == [496, 721] and len(base64.b64decode(tail["audio"])) == 450
 
 
+def aec_conversation():
+    from sage_realtime.server.realtime import RealtimeConversation
+
+    service = Service(Scenario([]))
+    conversation = RealtimeConversation(service, Socket(service), {}, "test")
+    conversation.driver.playback = EchoCanceller()
+    conversation.driver.cleaned_audio = "aec3"
+    return conversation
+
+
 def test_short_aec3_alignment():
-    # A short first return leaves 11 unprocessed samples for the next append.
-    mic = np.arange(24240, dtype="<i2")
-    case = Scenario([Second(controls=(cleaned_setting(enabled="aec3"),), mic=np.zeros(491))],
-                    assists="client", trailing=(append(mic[491:]),))
-    process = EchoCanceller.process
-    pairs = []
+    async def run():
+        conversation = aec_conversation()
+        driver = conversation.driver
+        aec = driver.playback
+        mic = np.arange(24240, dtype="<i2")
+        render = mic.astype(np.float32) / 32768
+        aec.feed_reference("reply", render)
+        process = aec.process
 
-    def cancel(aec, pcm, span):
-        capture = np.concatenate((aec.pending, pcm))
-        result = process(aec, pcm, span)
-        return capture[:240 if span[0] == 0 else result.size]
+        def cancel(pcm, span):
+            capture = np.concatenate((aec.pending, pcm))
+            result = process(pcm, span)
+            return capture[:240 if span[0] == 0 else result.size]
 
-    def prepare(aec, clean, raw, remaining):
-        pairs.append((clean, raw))
-        return {}
+        for part in (mic[:491], mic[491:]):
+            conversation.sock.inbox.put_nowait(append(part))
+        conversation.sock.inbox.put_nowait(None)
+        with patch.object(aec, "process", cancel):
+            await conversation.receive()
+        assert driver.queue.get_nowait()["type"] == "audio_started"
+        scores = driver.queue.get_nowait()["levels"](True)
+        # Drop the second frame but retain the 11 pending capture samples.
+        expected = np.concatenate((render[:240], render[480:]))
+        np.testing.assert_array_equal(aec.reference[-24000:], expected)
+        assert aec.cursor == aec.last_search == 24000
+        assert aec.client_cursor == len(mic)
+        assert scores["raw_rms"] == scores["clean_rms"]
+        assert scores["render_rms"] == round(float(np.sqrt(np.mean(expected**2))), 6)
+        await conversation.send(dict(type="bye"))
+        assert [e["client_samples"] for e in conversation.sock.events] == [
+            [0, 16], [16, 256], [256, 24016], [24016, 24240]]
+        assert conversation.sock.events[1]["gap"]
 
-    with patch.object(EchoCanceller, "process", cancel), patch.object(EchoCanceller, "prepare_levels", prepare):
-        events = replay(case, "/v1/realtime")
-    assert any(e.get("gap") for e in events)
-    (clean, raw), = pairs
-    np.testing.assert_array_equal(raw, clean)
-    assert raw[251] == 491 / 32768
+    asyncio.run(run())
+
+
+def test_cleaned_backpressure():
+    async def run():
+        conversation = aec_conversation()
+        driver, sock = conversation.driver, conversation.sock
+        blocked, resume = asyncio.Event(), asyncio.Event()
+        send = sock.send_text
+
+        async def slow_send(raw):
+            blocked.set()
+            await resume.wait()
+            await send(raw)
+
+        sock.send_text = slow_send
+        # Force a gap after the first event in the blocked batch.
+        process = driver.playback.process
+
+        def short(pcm, span):
+            clean = process(pcm, span)
+            return clean[:-240] if span[0] == 0 else clean
+
+        driver.playback.process = short
+        sock.inbox.put_nowait(append(np.zeros(24251)))
+        sock.inbox.put_nowait(None)
+        receive = asyncio.create_task(conversation.receive())
+        await asyncio.wait_for(blocked.wait(), 2)
+        assert not driver.playback_lock.locked()
+        bye = asyncio.create_task(conversation.send(dict(type="bye")))
+        await asyncio.sleep(0)
+        assert not driver.playback_lock.locked()
+        async with driver.playback_lock:
+            driver.playback = Playback(24000)
+            driver.cleaned_audio = None
+        resume.set()
+        await asyncio.gather(receive, bye)
+        assert [e["client_samples"] for e in sock.events] == [
+            [0, 23776], [23776, 24016], [24016, 24251]]
+        assert driver.queue.get_nowait()["type"] == "audio_started"
+        assert driver.queue.get_nowait()["levels"]["aec"] is False
+
+    asyncio.run(run())
 
 
 def test_cleaned_alignment():
@@ -478,6 +543,7 @@ if __name__ == "__main__":
     test_cleaned_failure()
     test_aec3_failure()
     test_short_aec3_alignment()
+    test_cleaned_backpressure()
     test_cleaned_alignment()
     test_native_failure()
     test_reports()

@@ -161,6 +161,10 @@ class Playback:
         self.offsets = []
         self.shift = self.estimate = 0
 
+    @property
+    def client_cursor(self):
+        return self.cursor
+
     def offset_evidence(self, reply_id):
         if reply_id != self.reply_id or not self.offsets:
             return {}
@@ -175,11 +179,11 @@ class Playback:
             self.shift = self._placement_shift()
             self.offsets = []
             self.reply_id, self.report = reply_id, None
-            self.origin, self.length = self.cursor + self.shift, 0
+            self.origin, self.length = self.client_cursor + self.shift, 0
         self.length += round(len(pcm) * self.rate / rate)
 
     def _fresh(self, report):
-        return report and self.cursor - report["at_sample"] <= 1.5 * self.rate
+        return report and self.client_cursor - report["at_sample"] <= 1.5 * self.rate
 
     def note_playback(self, report):
         at = report.get("at_sample")
@@ -192,7 +196,7 @@ class Playback:
             _, length, previous = self.flushed
         else:
             return False
-        if (type(at) is not int or not 0 <= at <= self.cursor + self.rate
+        if (type(at) is not int or not 0 <= at <= self.client_cursor + self.rate
                 or any(type(x) not in (int, float) or not 0 <= x < 2**31 for x in (ms, queue))
                 or ms > length * 1000 / self.rate + 1):
             return False
@@ -210,7 +214,7 @@ class Playback:
     @property
     def playing(self):
         if self._fresh(self.report):
-            age = self.cursor - self.report["at_sample"]
+            age = self.client_cursor - self.report["at_sample"]
             elapsed = max(0, age) * 1000 / self.rate
             played = round((self.report["played_ms"] + elapsed) * self.rate / 1000)
             return self.report["queued_ms"] > elapsed or played < self.length
@@ -220,7 +224,7 @@ class Playback:
     def remaining_s(self):
         """Seconds of the current reply the client has not played yet (from its reports), or None."""
         if self._fresh(self.report):
-            age = self.cursor - self.report["at_sample"]
+            age = self.client_cursor - self.report["at_sample"]
             elapsed = max(0, age) * 1000 / self.rate
             played_ms = self.report["played_ms"] + elapsed
             return max(0., self.length * 1000 / self.rate - played_ms, self.report["queued_ms"] - elapsed) / 1000
@@ -287,6 +291,7 @@ class EchoCanceller(Playback):
         self.reference = np.zeros(self.max_lag, np.float32)
         self.pending = np.empty(0, np.float32)
         self.render_end = 0
+        self.dropped = 0
         # Share PCM, but keep the measurement clock independent of AEC
         # placement so even a switch to a shorter route is observable.
         self.sent = _RenderQueue(rate)
@@ -326,7 +331,7 @@ class EchoCanceller(Playback):
         # AEC3 can retain the old delay even across long silences.
         if not same and abs(self.shift - previous_shift) > .1 * self.rate:
             self._reset_apm()
-        start = max(self.cursor + self.shift, self.render_end) if same else self.origin
+        start = max(self.client_cursor + self.shift, self.render_end) if same else self.origin
         if rate != self.rate:
             pcm = np.interp(np.arange(self.length - offset) * rate / self.rate, np.arange(len(pcm)), pcm)
         self.render_end = start + len(pcm)
@@ -336,7 +341,7 @@ class EchoCanceller(Playback):
 
     def flush(self):
         super().flush()
-        cutoff = self.cursor + self.rate // 2
+        cutoff = self.client_cursor + self.rate // 2
         self.sent.truncate(cutoff)
         self.placed.truncate(cutoff + self.shift)
 
@@ -346,6 +351,38 @@ class EchoCanceller(Playback):
 
     def _render(self, start, end):
         return self.placed.read(start, end)
+
+    @property
+    def client_cursor(self):
+        # Render timestamps and playback reports include gaps in model input.
+        return self.cursor + self.dropped
+
+    def process_capture(self, mic, pad=0):
+        """Return native output, its matching raw samples and a fallback flag."""
+        pending = self.pending
+        start = self.client_cursor
+        end = start + len(mic)
+        failed = False
+        try:
+            clean = self.process(mic, (start, end))
+        except Exception:
+            # Native processing can fail after advancing the frame buffers.
+            capture = np.concatenate((pending, mic))
+            size = self.rate // 100
+            n = len(capture) // size * size
+            clean, self.pending = capture[:n], capture[n:].copy()
+            failed = True
+
+        # Keep the partial frame for the next call. Only complete, returned
+        # capture samples belong in the detector history and model clock.
+        n = len(pending) + len(mic) - len(self.pending)
+        produced = min(len(clean), n - pad)
+        if produced < n:
+            self.reference = self.reference[:len(self.reference) - (n - produced)]
+        self.dropped += n - pad - produced
+        self.cursor = end - pad - self.dropped
+        raw = np.concatenate((pending, mic))[:produced] if pending.size else mic[:produced]
+        return clean, raw, failed
 
     def process(self, mic, client_sample_range):
         """Return complete 10 ms frames, retaining a partial append for the next call."""

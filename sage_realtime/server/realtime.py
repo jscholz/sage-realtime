@@ -260,14 +260,16 @@ class RealtimeConversation(RealtimeEvents):
 
     async def send(self, message):
         if message["type"] == "bye" and self.driver.cleaned_audio:
+            events = []
             async with self.driver.playback_lock:
                 playback = self.driver.playback
                 if self.driver.cleaned_audio == "aec3" and self.aec_tail.size:
                     # Drain both the incomplete input frame and native output latency.
                     size = IN_RATE // 100
                     pad = 2*size - playback.pending.size
-                    await self._cancel(np.zeros(pad, np.float32), pad)
-                await self._gap_until(playback.cursor)
+                    self._cancel(np.zeros(pad, np.float32), events, pad)
+                self._gap_until(events, playback.client_cursor)
+            await self._out_batch("input_audio_buffer.cleaned", events)
         if message["type"] == "audio" and self.response is not None:
             self.driver.trace.played(message["samples"])
         if message["type"] == "request":
@@ -275,27 +277,34 @@ class RealtimeConversation(RealtimeEvents):
         await self.encode(message, message["type"] == "unit" and self.driver.units_on)
 
     async def _out(self, kind: str, /, **fields) -> None:
+        await self._out_batch(kind, [fields])
+
+    async def _out_batch(self, kind, events):
+        # Take the socket lock once so a concurrent bye cannot interleave
+        # its drain with an append's gap.
+        if not events:
+            return
         async with self.lock:
-            self.event_seq += 1
-            await self.sock.send_text(_event(kind, seq=self.event_seq, **fields))
+            for fields in events:
+                self.event_seq += 1
+                await self.sock.send_text(_event(kind, seq=self.event_seq, **fields))
 
     # ---- incoming --------------------------------------------------------------------
-    async def _gap_until(self, start):
+    def _gap_until(self, events, start):
         if start > self.cleaned_until:
-            await self._out("input_audio_buffer.cleaned", client_samples=[self.cleaned_until, start], gap=True)
+            events.append(dict(client_samples=[self.cleaned_until, start], gap=True))
             self.cleaned_until = start
 
-    async def _emit_cleaned(self, start, samples, **flags):
-        await self._gap_until(start)
+    def _emit_cleaned(self, events, start, samples, **flags):
+        self._gap_until(events, start)
         if len(samples):
             end = start + len(samples)
             raw = (samples * 32768).astype("<i2").tobytes()
-            await self._out("input_audio_buffer.cleaned", client_samples=[start, end],
-                            audio=base64.b64encode(raw).decode(), **flags)
+            events.append(dict(client_samples=[start, end], audio=base64.b64encode(raw).decode(), **flags))
             self.cleaned_until = end
 
     def _linear_output(self, playback, pcm):
-        start = playback.cursor
+        start = playback.client_cursor
         # Peek before AEC3 consumes its complete frames. The two paths have
         # different framing and share only the timestamped render samples.
         try:
@@ -308,50 +317,36 @@ class RealtimeConversation(RealtimeEvents):
             return pcm, {"aec": False}
         return samples, {}
 
-    async def _cancel(self, pcm, pad=0):
+    def _cancel(self, pcm, events, pad=0):
         playback = self.driver.playback
         pending = playback.pending
-        start = playback.cursor - len(pending)
-        end = playback.cursor + len(pcm)
+        start = playback.client_cursor - len(pending)
+        end = playback.client_cursor + len(pcm)
         mode = self.driver.cleaned_audio
         if mode == "aec3":
             self.aec_tail = np.concatenate((self.aec_tail, pcm[:len(pcm)-pad]))
         elif mode:
             linear, flags = self._linear_output(playback, pcm)
-        failed = False
-        try:
-            clean = playback.process(pcm, (playback.cursor, end))
-        except Exception:
-            # Native processing can fail after updating cursor and pending.
-            # Recover the whole frame group from the original capture.
-            capture = np.concatenate((pending, pcm))
-            n = len(capture) // (IN_RATE // 100) * (IN_RATE // 100)
-            clean, playback.pending = capture[:n], capture[n:].copy()
-            playback.cursor = end
-            failed = True
-        playback.cursor -= pad
+        clean, original, failed = playback.process_capture(pcm, pad)
         if mode and mode != "aec3":
-            await self._emit_cleaned(end - len(pcm), linear, **flags)
-            await self._gap_until(end)
+            self._emit_cleaned(events, end - len(pcm), linear, **flags)
+            self._gap_until(events, end)
         elif mode == "aec3":
             # Native AEC3 buffers 224 samples at 24 kHz. Discard startup
             # latency and keep the corresponding raw tail for failure recovery.
             offset = max(0, self.cleaned_until + AEC3_DELAY - start)
             if failed:
-                await self._emit_cleaned(self.cleaned_until, self.aec_tail, aec=False)
+                self._emit_cleaned(events, self.cleaned_until, self.aec_tail, aec=False)
                 self.aec_tail = np.empty(0, np.float32)
             else:
                 samples = clean[offset:offset + len(self.aec_tail)]
-                await self._emit_cleaned(self.cleaned_until, samples)
+                self._emit_cleaned(events, self.cleaned_until, samples)
                 # A short native result must not shift later client labels.
-                expected = min(playback.cursor, end - len(playback.pending) - AEC3_DELAY)
+                expected = min(playback.client_cursor, end - len(playback.pending) - AEC3_DELAY)
                 missing = max(0, expected - self.cleaned_until)
-                await self._gap_until(expected)
+                self._gap_until(events, expected)
                 self.aec_tail = self.aec_tail[len(samples) + missing:].copy()
-        if pad:
-            clean = clean[:-pad]
-        raw = (clean * 32768).astype("<i2").tobytes()
-        return clean, raw
+        return clean, original
 
     async def keep_time(self) -> None:
         """The conversation moves one second at a time as audio arrives. A client that
@@ -393,20 +388,18 @@ class RealtimeConversation(RealtimeEvents):
                             await ready.wait()
                     if not pcm.size:
                         continue
+                    events = []
                     async with self.driver.playback_lock:
                         playback = self.driver.playback
                         if isinstance(playback, echo.EchoCanceller):
-                            self.raw_mic = np.concatenate((self.raw_mic, pcm))
-                            pcm, raw = await self._cancel(pcm)
-                            # Drop missing samples at the end of the processed group,
-                            # keeping the incomplete frame for the next append.
-                            matched = self.clean_mic.size + pcm.size
-                            if self.raw_mic.size > matched + playback.pending.size:
-                                self.raw_mic = np.concatenate((self.raw_mic[:matched], playback.pending))
-                            if not pcm.size:
-                                continue
+                            pcm, original = self._cancel(pcm, events)
+                            self.raw_mic = np.concatenate((self.raw_mic, original))
+                            raw = (pcm * 32768).astype("<i2").tobytes()
                         else:
                             playback.cursor += len(pcm)
+                    await self._out_batch("input_audio_buffer.cleaned", events)
+                    if not pcm.size:
+                        continue
                     if self.pending_owner and self.driver.audio_started and self.driver.queue.empty():
                         self.pending_owner = False
                     if self.pending_owner:
@@ -416,12 +409,13 @@ class RealtimeConversation(RealtimeEvents):
                     self.clean_mic = np.concatenate((self.clean_mic, pcm))
                     while self.clean_mic.size >= IN_RATE:
                         clean, self.clean_mic = self.clean_mic[:IN_RATE], self.clean_mic[IN_RATE:]
-                        if isinstance(playback, echo.EchoCanceller):
-                            original, self.raw_mic = self.raw_mic[:IN_RATE], self.raw_mic[IN_RATE:]
-                            async with self.driver.playback_lock:
+                        original, self.raw_mic = self.raw_mic[:IN_RATE], self.raw_mic[IN_RATE:]
+                        async with self.driver.playback_lock:
+                            playback = self.driver.playback
+                            if isinstance(playback, echo.EchoCanceller):
                                 levels = playback.prepare_levels(clean, original, self.clean_mic.size)
-                        else:
-                            levels = echo.levels(clean)
+                            else:
+                                levels = echo.levels(clean)
                         second = self.resample(clean)
                         self.seq += 1
                         self.last_second = time.monotonic()
