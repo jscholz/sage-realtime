@@ -20,7 +20,8 @@ from .transport import DeciderSink, SageRealtimeTransport, TranscriptSink, Trans
 BLOCK = RATE // 10
 
 
-async def run(case, transport: Transport, *, tts: TTS | None = None, voice=None, save_capture=None):
+async def run(case, transport: Transport, *, tts: TTS | None = None, voice=None, save_capture=None,
+              capture=None, stop_after_reply=False):
     cfg = case["acoustics"]
     mic = Microphone(**{k: v for k, v in cfg.items() if k != "jitter_ms"})
     jitter = random.Random(42)
@@ -35,7 +36,8 @@ async def run(case, transport: Transport, *, tts: TTS | None = None, voice=None,
             voiced = pcm[np.abs(pcm) > 1e-3]
             pcm = pcm * (line["level"] / max(1e-8, float(np.sqrt(np.mean(voiced ** 2))) if len(voiced) else 1.0))
         pending.append((line, pcm))
-    capture = Capture(save_capture) if save_capture is not None else None
+    if save_capture is not None:
+        capture = Capture(save_capture)
     wire = isinstance(transport, SageRealtimeTransport)
     if wire:
         transport.capture = capture
@@ -144,6 +146,8 @@ async def run(case, transport: Transport, *, tts: TTS | None = None, voice=None,
                     if rid not in drained and not queued[rid]:
                         ends.append(i)
                         drained.add(rid)
+                if stop_after_reply and drained and not queue:
+                    break
                 rendered = np.zeros(end-i, np.float32)
                 j, active = i, set()
                 while queue and j < end:
@@ -178,6 +182,6 @@ async def run(case, transport: Transport, *, tts: TTS | None = None, voice=None,
     finally:
         await transport.close()
     result = summarize(events, lines, played)
-    if capture:
+    if save_capture is not None:
         capture.save(result)
     return result

@@ -12,9 +12,10 @@ from .speech import RATE
 
 
 class Capture:
-    def __init__(self, directory):
-        self.directory = Path(directory)
-        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    def __init__(self, directory=None):
+        self.directory = Path(directory) if directory is not None else None
+        if self.directory is not None:
+            self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.mic = bytearray()
         self.reference = bytearray()
         self.events = []
