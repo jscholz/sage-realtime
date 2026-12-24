@@ -64,6 +64,73 @@
       "type": "object",
       "properties": {
         "type": {
+          "const": "sage.input.echo_changed"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "from": {
+          "enum": [
+            "cancelled"
+          ]
+        },
+        "to": {
+          "enum": [
+            "raw"
+          ]
+        },
+        "reason": {
+          "enum": [
+            "claim_failed"
+          ]
+        },
+        "evidence": {
+          "type": "object",
+          "properties": {
+            "hits": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "window_s": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "raw_rms": {
+              "type": "number",
+              "minimum": 0
+            },
+            "coherence": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "near_end": {
+              "const": false
+            }
+          },
+          "required": [
+            "hits",
+            "window_s",
+            "raw_rms",
+            "coherence",
+            "near_end"
+          ]
+        }
+      },
+      "required": [
+        "type",
+        "seq",
+        "from",
+        "to",
+        "reason",
+        "evidence"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
           "const": "sage.unit"
         },
         "seq": {
@@ -118,6 +185,13 @@
               "minimum": 0
             },
             "margin_db": {
+              "type": "number"
+            },
+            "estimated_echo_rms": {
+              "type": "number",
+              "minimum": 0
+            },
+            "mic_margin_db": {
               "type": "number"
             },
             "residual_band": {
@@ -535,6 +609,13 @@
                   "minimum": 0
                 },
                 "margin_db": {
+                  "type": "number"
+                },
+                "estimated_echo_rms": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "mic_margin_db": {
                   "type": "number"
                 },
                 "residual_band": {
@@ -991,6 +1072,9 @@
                         "echo": {
                           "const": "cancelled"
                         },
+                        "echo_verify": {
+                          "type": "boolean"
+                        },
                         "cleaned_audio": {
                           "const": false
                         }
@@ -1004,6 +1088,9 @@
                       "properties": {
                         "echo": {
                           "const": "raw"
+                        },
+                        "echo_verify": {
+                          "type": "boolean"
                         },
                         "cleaned_audio": {
                           "enum": [

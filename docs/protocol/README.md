@@ -40,6 +40,72 @@ decisions and hosted transcription. During raw playback the double-talk test rep
 voice interruption RMS threshold. The plain speech probability and duration
 checks still apply.
 
+### Verifying client cancellation
+
+The `echo_verify` capability means the server checks `"echo":"cancelled"`
+by default. It keeps a reply reference and runs AEC3 and the raw-mode
+double-talk detector in the background. Playback reports are optional.
+Without a fresh report the server uses the same send-time playback estimate
+as raw input. If the backend is unavailable, cancelled input passes through.
+
+While checking, the original mic reaches observers and model resampling.
+Unit evidence keeps `aec:false` and equal `raw_rms` and `clean_rms`.
+A quiet mic, silent reference or unknown acoustic delay leaves the usual
+cancelled-mode gating and evidence unchanged. During playback with usable
+evidence, the server adds the raw-mode detector fields. The detector's
+residual estimates describe background AEC3 output. During verification,
+`estimated_echo_rms` estimates echo at the mic from aligned reply power and
+the learned acoustic path. `mic_margin_db` measures how far the mic level
+is above that estimate. If the estimate is below 0.01 RMS or the margin
+exceeds 6 dB (defaults), an echo-only classification leaves `near_end`
+absent and normal cancelled-mode gating applies. A `near_end:false`
+second becomes silence before VAD and model input, with `echo_guard:true`.
+A `near_end:true` second keeps the usual cancelled-input RMS floor, echo
+guard and minimum speech duration. Raw-mode thresholds apply after the switch.
+
+By default three echo-only seconds across at least two distinct replies
+within 15 seconds, with a confident delay estimate, mic RMS at least
+0.015 and coherence at least 0.45, trigger one [mode change](traces/echo_changed.realtime.jsonl).
+The event includes the triggering detector evidence and the count and window.
+
+```json
+{
+  "evidence": {
+    "aec": false,
+    "clean_rms": 0.032806,
+    "coherence": 1.0,
+    "echo_delay_confidence": 1.0,
+    "echo_delay_ms": 100.0,
+    "echo_fraction": 1.0,
+    "estimated_echo_rms": 0.032806,
+    "hits": 3,
+    "margin_db": 0.0,
+    "mic_margin_db": 0.0,
+    "near_end": false,
+    "phase_peak": 1.0,
+    "predicted_residual_rms": 0.032802,
+    "raw_rms": 0.032806,
+    "render_rms": 0.032808,
+    "residual_band": "full",
+    "window_s": 15
+  },
+  "from": "cancelled",
+  "reason": "claim_failed",
+  "seq": 34,
+  "to": "raw",
+  "type": "sage.input.echo_changed"
+}
+```
+
+The server keeps its learned path and applies cancellation for the rest of
+the session. Previously queued units keep their original mode. Subsequent
+`session.updated` events show `input.echo:"raw"`. Keep sending audio on
+the same clock. To opt out before sending audio, use the following setting.
+
+```json
+{"type":"session.update","session":{"sage":{"input":{"echo":"cancelled","echo_verify":false}}}}
+```
+
 ### Returning the cleaned microphone
 
 For streaming transcription on the client, check for the `cleaned_audio`
@@ -51,7 +117,8 @@ nonempty append.
 ```
 
 Check that `session.updated.session.sage.input.cleaned_audio` echoes the
-requested value. The stream defaults to off (`false`). It requires raw input.
+requested value. The stream defaults to off (`false`). Only raw Realtime input accepts
+a cleaned stream. Raw input ignores `echo_verify` and omits it from `session.updated`.
 Unknown modes or changes after capture starts return `unsupported_sage_setting`.
 
 * `true` selects `"linear"`, recommended for transcription based on the

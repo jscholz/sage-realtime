@@ -17,6 +17,7 @@ import soundfile as sf
 import websockets
 
 from test_hosted import Socket
+from acoustics import speech
 from trace_harness import Scenario, Second, Service, Session, app, engine
 from sage_bench.acoustics import Microphone, estimate
 from sage_bench.runner import run
@@ -30,7 +31,7 @@ from sage_bench.transport import SageRealtimeTransport
 class Model(Session):
     def step_g(self, *args, results, **kwargs):
         if results:
-            self.rt.steps[0] = Second("result", end_of_turn=True, audio=np.full(96000, .1))
+            self.rt.steps[0] = Second("result", end_of_turn=True, audio=speech("charcoal", 4))
         return (yield from super().step_g(*args, results=results, **kwargs))
 
 
@@ -46,6 +47,8 @@ async def exercise(name):
             steps[i] = Second(user_speaking=True, plain_ms=700)
             steps[i+1] = Second("speak", "Held", end_of_turn=True)
     elif name == "double_talk_barge":
+        case["lines"][0]["wav"] = str(Path(__file__).parent / "live/ask_bread.wav")
+        case["lines"][0]["level"] = .08
         steps[6] = Second(user_speaking=True, plain_ms=700)
     elif name == "followup_attention":
         for i in (0, 4):
@@ -174,6 +177,8 @@ class Bench(unittest.TestCase):
         self.assertEqual(reply["ratio"], 1)
         self.assertEqual(self.echo["false_interrupts"], 0)
         self.assertEqual(self.echo["barge_ins_attempted"], 0)
+        # One four-second reply cannot establish a persistent leak.
+        self.assertEqual(self.echo["echo_changes"], [])
 
     def test_barge(self):
         reply, = self.barge["reply_completeness"].values()

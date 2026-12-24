@@ -5,6 +5,7 @@ import asyncio
 import base64
 import json
 import time
+from functools import partial
 from uuid import uuid4
 
 import numpy as np
@@ -12,6 +13,7 @@ import numpy as np
 from sage_protocol.events import CAPABILITIES, ECHO_CAPABILITIES, HOSTED_CAPABILITY, PROTOCOL
 
 from .. import echo
+from ..conditioning import VerifyingConditioner, input_conditioner
 from ..config import ProcessConfig, query_options
 from .app import SessionDriver, command, reservation
 from .auth import accept_socket, access_token
@@ -26,20 +28,22 @@ def _event(kind: str, /, **fields) -> str:
     return json.dumps(dict(type=kind, **fields), ensure_ascii=False)
 
 
-def capabilities(service) -> list[str]:
+def capabilities(service, *, verify=None) -> list[str]:
     supported = CAPABILITIES + ([HOSTED_CAPABILITY] if getattr(service, "reference", None) else [])
     if echo.available():
-        supported.extend(ECHO_CAPABILITIES)
+        if verify is None:
+            verify = ProcessConfig.model_validate(service.cfg).echo_verify
+        supported.extend(c for c in ECHO_CAPABILITIES if c != "echo_verify" or verify)
     return supported
 
 
-def _sage_view(service, max_seconds: int | None = None) -> dict:
+def _sage_view(service, max_seconds: int | None = None, *, verify=None) -> dict:
     cfg = ProcessConfig.model_validate(service.cfg)
-    return dict(protocol=PROTOCOL, assists=["server", "client"], capabilities=capabilities(service), max_session_seconds=max_seconds or cfg.max_session_seconds, idle_seconds=cfg.idle_seconds)
+    return dict(protocol=PROTOCOL, assists=["server", "client"], capabilities=capabilities(service, verify=verify), max_session_seconds=max_seconds or cfg.max_session_seconds, idle_seconds=cfg.idle_seconds)
 
 
-def _created(service):
-    return dict(type="realtime", object="realtime.session", model=MODEL, sage=_sage_view(service))
+def _created(service, *, verify=None):
+    return dict(type="realtime", object="realtime.session", model=MODEL, sage=_sage_view(service, verify=verify))
 
 
 def _settings(session: dict) -> dict:
@@ -359,7 +363,10 @@ async def serve_realtime(service, sock, client: str, allowed, *, clock=time.mono
         if not admit:
             return await _deny(sock, 503)
         await accept_socket(sock)
-        await sock.send_text(_event("session.created", seq=1, session=_created(service)))
+        # Construct once before advertising support, then reuse this session's verifier.
+        default_input = input_conditioner(IN_RATE, "cancelled", policy=ProcessConfig.model_validate(service.cfg).policy())
+        created = _created(service, verify=isinstance(default_input, VerifyingConditioner))
+        await sock.send_text(_event("session.created", seq=1, session=created))
         first = None
         session = {}
         event_id = None
@@ -372,7 +379,9 @@ async def serve_realtime(service, sock, client: str, allowed, *, clock=time.mono
                 first = None
         except asyncio.TimeoutError:
             pass
-        conversation = RealtimeConversation(service, sock, session, client, event_id=event_id, driver_factory=driver_factory)
+        conversation = RealtimeConversation(service, sock, session, client, event_id=event_id,
+                                            driver_factory=partial(driver_factory, default_input=default_input))
+        del default_input
         service.served += 1
         if first is not None:
             conversation.first = (first, received)
@@ -395,11 +404,11 @@ async def _deny(sock, status: int) -> None:
 class LocalEvents(RealtimeEvents):
     """A second subscriber with its own sequence and units always enabled."""
 
-    def __init__(self, link, service, session_id, voice, rate):
+    def __init__(self, link, service, session_id, voice, rate, *, verify=None):
         super().__init__(session_id, voice, [], rate)
         self.link = link
         self.seq = 1
-        link.offer(dict(type="session.created", seq=1, session=_created(service)))
+        link.offer(dict(type="session.created", seq=1, session=_created(service, verify=verify)))
 
     async def _out(self, kind, /, **fields):
         self.seq += 1

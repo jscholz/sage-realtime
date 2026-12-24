@@ -31,7 +31,8 @@ def project_events(event):
         yield dict(event, type=_KINDS[kind])
 
 
-_KINDS = {wire.SAGE_REPLY_DONE: "done", wire.SAGE_REPLY_HELD: "held", wire.SAGE_REPLY_DROPPED: "dropped",
+_KINDS = {wire.SAGE_INPUT_ECHO_CHANGED: "echo_changed",
+          wire.SAGE_REPLY_DONE: "done", wire.SAGE_REPLY_HELD: "held", wire.SAGE_REPLY_DROPPED: "dropped",
           wire.OUTPUT_AUDIO_BUFFER_CLEARED: "cleared", "assist.decision": "decision", "assist.error": "error"}
 
 

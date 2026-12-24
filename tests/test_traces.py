@@ -8,6 +8,8 @@ import json
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import numpy as np
+
 import protocol_schema
 from trace_harness import Models, Scenario, Second, Service, realtime, replay
 
@@ -69,6 +71,8 @@ def client_cases():
     def update(**options):
         return dict(type="session.update", session=dict(sage=options))
 
+    pulse = np.random.default_rng(42).uniform(-.4, .4, 480).astype(np.float32)
+    echo = np.pad(pulse, (2400, 24000-2880))
     quiet = dict(type="quiet", on=True)
     resume = dict(type="quiet", on=False)
     mute = dict(type="mute", on=True)
@@ -82,6 +86,8 @@ def client_cases():
             # A partial append makes Realtime text live without stepping audio.
             dict(type="input_audio_buffer.append", audio=base64.b64encode(bytes(480)).decode()),
         )), say(ANSWER)),
+        echo_changed=client(*(step for _ in range(3) for step in (
+            Second("speak", ANSWER, end_of_turn=True, audio=pulse), Second(mic=echo, delay=.1), LISTEN))),
         cleaned_audio=client(trailing=(
             update(input=dict(echo="raw", cleaned_audio=True)),
             dict(type="input_audio_buffer.append", audio=base64.b64encode(bytes(482)).decode()),
@@ -240,24 +246,20 @@ def compare(record=False):
         for transport, path in (("ws", "/ws"), ("realtime", "/v1/realtime")):
             if name in ("held_timeout", "result_timeout") and transport == "realtime":
                 continue  # the demo can pause input without filler
-            if name in ("alignment", "cleaned_audio") and transport == "ws":
+            if name in ("alignment", "cleaned_audio", "echo_changed") and transport == "ws":
                 continue
             file = TRACES / f"{name}.{transport}.jsonl"
             # Keep capability fixtures identical with and without the optional wheel.
-            with patch("sage_realtime.echo.available", return_value=True):
-                if name == "cleaned_audio":
-                    # Deterministic frame passthrough without the optional native module.
-                    backend = Mock()
-                    backend.rtc.AudioFrame.side_effect = lambda data, *_: Mock(data=data)
-                    with patch.dict("sys.modules", livekit=backend):
-                        events = replay(case, path)
-                else:
-                    events = replay(case, path)
-            if name in ("prime_audio", "prime_text"):
-                with patch("sage_realtime.echo.available", return_value=True):
+            # Stub only native frame processing. Delay and double-talk scoring run normally.
+            backend = Mock()
+            backend.rtc.AudioFrame.side_effect = lambda data, *_: Mock(data=data)
+            with patch.dict("sys.modules", livekit=backend):
+                events = replay(case, path)
+                if name in ("prime_audio", "prime_text"):
                     for count in (0, 3):
                         cfg = dict(Service.cfg, prime_silence_units=count)
                         assert replay(case, path, cfg=cfg, batched=True) == events
+            if name in ("prime_audio", "prime_text"):
                 units = [e for e in events if e["type"] in ("unit", "sage.unit")]
                 assert [u["input_seq"] for u in units] == list(range(1, len(case.steps) + 1))
                 if name == "prime_audio":

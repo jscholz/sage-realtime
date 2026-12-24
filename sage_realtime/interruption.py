@@ -38,6 +38,9 @@ class InterruptionPolicy:
         if callable(levels):
             levels = levels(playing)
         near_end = levels.get("near_end") if playing and levels else None
+        # A shadow detector can veto echo but cannot relax cancelled-mode thresholds.
+        if near_end is True and levels.get("aec") is False:
+            near_end = None
         if near_end is False:
             samples = np.zeros_like(samples)
         return samples, levels, near_end

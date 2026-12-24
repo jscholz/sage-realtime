@@ -50,9 +50,10 @@ async def fragmented(rate, mode, cleaned=None):
 
 def test_contract():
     for rate in (16000, 24000):
-        with patch.object(echo, "EchoCanceller", side_effect=AssertionError) as native:
+        with patch.object(echo, "available", return_value=False), patch.object(echo, "EchoCanceller") as native:
             asyncio.run(fragmented(rate, "cancelled"))
             native.assert_not_called()
+        asyncio.run(fragmented(rate, "cancelled"))
         asyncio.run(fragmented(rate, "raw"))
     for cleaned in (True, "linear", "aec3"):
         asyncio.run(fragmented(24000, "raw", cleaned))
@@ -60,9 +61,12 @@ def test_contract():
 
 def test_adapters():
     for path, rate in (("/ws", 16000), ("/v1/realtime", 24000)):
-        for case in ("cancelled", "failure", "short"):
-            mode = "cancelled" if case == "cancelled" else "raw"
-            setting = dict(type="session.update", session=dict(sage=dict(input=dict(echo=mode))))
+        for case in ("cancelled", "opt_out", "failure", "short"):
+            mode = "cancelled" if case in ("cancelled", "opt_out") else "raw"
+            audio = dict(echo=mode)
+            if case == "opt_out":
+                audio["echo_verify"] = False
+            setting = dict(type="session.update", session=dict(sage=dict(input=audio)))
             mic = np.full(rate, .05, np.float32)
             steps = [Second(mic=mic, controls=(setting,)), Second(mic=mic), Second(mic=mic)]
             trailing = ()
@@ -82,14 +86,11 @@ def test_adapters():
                 clean = process(self, samples, span)
                 if case == "failure":
                     raise RuntimeError("native processing failed")
-                return clean[:-rate // 100] if span[0] == 0 else clean
+                return clean[:-rate // 100] if case == "short" and span[0] == 0 else clean
 
-            guard = (patch.object(echo.EchoCanceller, "__init__", side_effect=AssertionError)
-                     if mode == "cancelled" else patch.object(echo.EchoCanceller, "process", capture))
-            with guard as native:
+            with patch.object(echo.EchoCanceller, "process", autospec=True, side_effect=capture) as native:
                 events = replay(Scenario(steps, assists="client", trailing=trailing), path)
-                if mode == "cancelled":
-                    native.assert_not_called()
+                assert native.called == (case != "opt_out")
             assert not any(e["type"] == "error" for e in events)
             units = [e for e in events if e["type"] in ("unit", "sage.unit")]
             assert len(units) == (2 if case == "short" else 3)

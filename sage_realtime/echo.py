@@ -110,10 +110,11 @@ class DoubleTalk:
     def __init__(self, policy=Policy()):
         self.policy = policy
         self.loss = None
+        self.mic_loss = None
         self.tail = 0.
         self.speech_level = 0.     # clean level of the previous second if it was near-end speech, else 0
 
-    def score(self, coherence, peak, mic, render, residual, next_tail, *, unknown_power=None):
+    def score(self, coherence, peak, mic, render, residual, next_tail, *, unknown_power=None, observe=False):
         p = self.policy
         cold = self.loss is None
         quiet = unknown_power is None and render[0] < p.near_quiet_rms**2
@@ -139,10 +140,24 @@ class DoubleTalk:
         if not near and self.speech_level and clean >= max(p.near_continuity_rms, p.near_continuity_ratio * self.speech_level):
             near = True
         self.speech_level = clean if near else 0.
+        mic_loss = self.mic_loss
         if not quiet and unknown_power is None and coherence >= (p.near_cold_train_coherence if cold else p.near_train_coherence):
             observed = residual / np.maximum(render, p.near_train_rms**2)
             self.loss = observed if cold else .7 * self.loss + .3 * observed
-        return dict(coherence=round(coherence, 4), echo_fraction=round(coherence, 4),
+            if observe:
+                # The AEC residual trains loss, but verification passes raw mic
+                # audio. Learn its full-band power ratio on the same frames.
+                ratio = mic[0] / max(render[0], p.near_train_rms**2)
+                self.mic_loss = ratio if mic_loss is None else .7 * mic_loss + .3 * ratio
+        extra = {}
+        if observe:
+            # Use the previous path estimate so a new voice cannot raise its
+            # own veto threshold. Bootstrap only on a trainable second.
+            gain = self.mic_loss if mic_loss is None else mic_loss
+            power = gain * render[0] if gain is not None else 0.
+            margin = 10 * np.log10(max(mic[0], 1e-12) / max(power, 1e-12))
+            extra.update(estimated_echo_rms=float(np.sqrt(power)), mic_margin_db=float(margin))
+        return dict(**extra, coherence=round(coherence, 4), echo_fraction=round(coherence, 4),
                     phase_peak=round(peak, 4), near_end=bool(near),
                     residual_band=("full", "80-300", "300-600")[band],
                     predicted_residual_rms=round(float(np.sqrt(predicted[band])), 6),
@@ -363,7 +378,7 @@ class EchoCanceller(Playback):
         # Render timestamps and playback reports include gaps in model input.
         return self.cursor + self.dropped
 
-    def process_capture(self, mic, pad=0):
+    def process_capture(self, mic, pad=0, *, preserve_length=False):
         """Return native output, its matching raw samples and a fallback flag."""
         pending = self.pending
         start = self.client_cursor
@@ -382,6 +397,10 @@ class EchoCanceller(Playback):
         # Keep the partial frame for the next call. Only complete, returned
         # capture samples belong in the detector history and model clock.
         n = len(pending) + len(mic) - len(self.pending)
+        if preserve_length and len(clean) != n:
+            # A short shadow result must never remove client audio.
+            clean = np.concatenate((pending, mic))[:n]
+            failed = True
         produced = min(len(clean), n - pad)
         if produced < n:
             self.reference = self.reference[:len(self.reference) - (n - produced)]
@@ -438,18 +457,23 @@ class EchoCanceller(Playback):
             self.estimate = target
         self.confidence = median(score for _, score in self.delays)
 
-    def prepare_levels(self, clean, raw, remaining=0):
+    def prepare_levels(self, clean, raw, remaining=0, *, observe=False):
         """Score a completed mic second, excluding subsequent buffered samples."""
         end = len(self.reference) - remaining
         wide = self.reference[end-len(clean)-self.max_lag:end]
         base = levels(clean, raw)
+        passthrough = levels(raw) if observe else None
         detector = self.detector
         energy = float(np.sum(wide**2))
         loud = energy >= len(wide) * self.policy.aec_search_rms**2
+        if observe and (not loud or base["raw_rms"] < self.policy.near_min_rms):
+            return lambda playing: passthrough
         now = self.cursor - len(self.pending) - remaining
         if loud and now - self.last_search >= self.rate:
             self.last_search = now
             self._estimate_delay(raw, wide)
+        if observe and not self.confidence:
+            return lambda playing: passthrough
         base.update(echo_delay_ms=round(self.estimate * 1000 / self.rate, 3) if self.confidence else None,
                     echo_delay_confidence=round(self.confidence, 4))
         radius = self.rate // 5
@@ -459,6 +483,8 @@ class EchoCanceller(Playback):
         hi = min(self.max_lag, center + radius)
         ref = self.reference[end-len(clean)-hi:end-lo]
         measurements = _measure(clean, raw, ref, self.rate)
+        if observe and measurements[3][0] < self.policy.near_quiet_rms**2:
+            return lambda playing: passthrough
         if not self.shift and measurements[0] >= .70 and base["clean_rms"] < .18 * base["raw_rms"]:
             self.direct_path = True
         if not self.shift and not self.tap and self.estimate > .4 * self.rate:
@@ -476,10 +502,15 @@ class EchoCanceller(Playback):
         # playing means the reference is missing there (not merely misaligned).
         render_rms = round(float(np.sqrt(np.mean(wide[-len(clean):] ** 2))), 6)
 
+        if observe:
+            # The residual drives double-talk scoring, but the model gets raw PCM.
+            base.update(passthrough)
+
         def resolve(playing):
             if not playing:
-                return base
-            return dict(**base, render_rms=render_rms, **detector.score(*measurements, unknown_power=unknown_power))
+                return passthrough if observe else base
+            return dict(**base, render_rms=render_rms, **detector.score(
+                *measurements, unknown_power=unknown_power, observe=observe))
 
         return resolve
 

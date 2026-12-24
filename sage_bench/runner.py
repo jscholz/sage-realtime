@@ -55,6 +55,8 @@ async def run(case, transport: Transport, *, tts: TTS | None = None, voice=None,
     last_report = Counter()
 
     async def report(rid, pos):
+        if not case.get("playback_reports", True):
+            return
         at = max(last_report[rid], pos + jitter.randint(-width, width))
         last_report[rid] = at
         args = playback_samples(rid, played[rid], at, queued[rid], RATE)

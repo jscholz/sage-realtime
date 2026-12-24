@@ -693,6 +693,9 @@
                         "echo": {
                           "const": "cancelled"
                         },
+                        "echo_verify": {
+                          "type": "boolean"
+                        },
                         "cleaned_audio": {
                           "const": false
                         }
@@ -706,6 +709,9 @@
                       "properties": {
                         "echo": {
                           "const": "raw"
+                        },
+                        "echo_verify": {
+                          "type": "boolean"
                         },
                         "cleaned_audio": {
                           "enum": [
