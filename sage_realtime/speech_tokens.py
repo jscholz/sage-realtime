@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 import torch
 import torch.nn.functional as F
 
-from .llm import KVCache, rmsnorm, rotate_half
+from .llm import KVCache, RotaryPositions, rmsnorm, rotate_half
 
 
 @dataclass(frozen=True)
@@ -78,7 +78,7 @@ def eos_allowed(p: float, *, t: int, offset: int, closing: bool, end_floor: floa
     return True
 
 
-class SpeechTokenModel:
+class SpeechTokenModel(RotaryPositions):
     BOUNDARY = (25, 28)        # samples of a chunk at which "end" is a habit, not a statement (see generate)
 
     def __init__(self, weights: dict[str, torch.Tensor], cfg: SpeechTokenConfig):

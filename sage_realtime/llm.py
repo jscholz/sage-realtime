@@ -112,7 +112,34 @@ class KVCache:
         return 2 * self.k.numel() * self.k.element_size()
 
 
-class LanguageModel:
+class RotaryPositions:
+    inv_freq: torch.Tensor
+    dtype: torch.dtype
+
+    @torch.inference_mode()
+    def rotate_range(self, cache: KVCache, start: int, end: int, delta: int) -> None:
+        """Move the rotary position of cached keys [start, end) back by `delta`
+        (the position counter is left alone)."""
+        if delta == 0 or start >= end:
+            return
+        angles = torch.cat((self.inv_freq, self.inv_freq)) * float(-delta)
+        cos, sin = angles.cos().to(self.dtype), angles.sin().to(self.dtype)
+        for layer in range(cache.k.shape[0]):
+            k = cache.k[layer, :, start:end]
+            cache.k[layer, :, start:end] = k * cos + rotate_half(k) * sin
+
+    @torch.inference_mode()
+    def shift_positions(self, cache: KVCache, start: int, delta: int) -> None:
+        """Move the rotary position of cached entries [start, length) back by
+        `delta`, and the position counter with them. Used after dropping old
+        entries so that what remains sits right behind what was kept in front
+        of it (rotations compose: turning a key back by delta positions is one
+        more rotation by -delta)."""
+        self.rotate_range(cache, start, cache.length, delta)
+        cache.position -= delta
+
+
+class LanguageModel(RotaryPositions):
     def __init__(self, weights: dict[str, torch.Tensor], cfg: LLMConfig, prequantized: dict | None = None):
         """`weights`: tensors under the checkpoint's `llm.` prefix, on the GPU."""
         self.cfg = cfg
@@ -289,35 +316,6 @@ class LanguageModel:
             result.append(rmsnorm(h[:, start : start + L], self.final_norm, cfg.eps)[0])
             start += L
         return result
-
-    @torch.inference_mode()
-    def rotate_range(self, cache: KVCache, start: int, end: int, delta: int) -> None:
-        """Move the rotary position of cached keys [start, end) back by `delta`
-        (the position counter is left alone)."""
-        if delta == 0 or start >= end:
-            return
-        angles = torch.cat((self.inv_freq, self.inv_freq)) * float(-delta)
-        cos, sin = angles.cos().to(self.dtype), angles.sin().to(self.dtype)
-        for layer in range(cache.k.shape[0]):
-            k = cache.k[layer, :, start:end]
-            cache.k[layer, :, start:end] = k * cos + rotate_half(k) * sin
-
-    @torch.inference_mode()
-    def shift_positions(self, cache: KVCache, start: int, delta: int) -> None:
-        """Move the rotary position of cached entries [start, length) back by
-        `delta`, and the position counter with them. Used after dropping old
-        entries so that what remains sits right behind what was kept in front
-        of it (rotations compose: turning a key back by delta positions is one
-        more rotation by -delta)."""
-        if delta == 0 or start >= cache.length:
-            cache.position -= delta
-            return
-        angles = torch.cat((self.inv_freq, self.inv_freq)) * float(-delta)
-        cos, sin = angles.cos().to(self.dtype), angles.sin().to(self.dtype)
-        for layer in range(cache.k.shape[0]):          # one layer at a time: small temporaries
-            k = cache.k[layer, :, start : cache.length]
-            cache.k[layer, :, start : cache.length] = k * cos + rotate_half(k) * sin
-        cache.position -= delta
 
     @torch.inference_mode()
     def logits(self, hidden: torch.Tensor) -> torch.Tensor:

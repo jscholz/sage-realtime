@@ -146,7 +146,7 @@ class ConfigTests(unittest.TestCase):
         from sage_realtime.config import Decision, HostedConfig, ProcessConfig, SessionConfig, Whisper
 
         self.assertEqual(ProcessConfig().model_dump(), dict(
-            speech_context_limit=900, speech_context_max=1400,
+            speech_context_limit=900, speech_context_keep=500,
             assist=None, frontend_prompt=str(Path(__file__).resolve().parents[1] / "sage_realtime/prompts/frontend.txt"),
             sound_cache="float32", weights=None, checkpoint=None, sound=None, voice=None, voices={}, vad_model=None,
             bits=16, vision=True, tail="spread", store="runs", ttl_days=7, also_sweep=(), keep_frames=True,

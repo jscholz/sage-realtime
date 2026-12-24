@@ -6,11 +6,13 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
+import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from sage_realtime.config import Policy
 from sage_realtime.dialogue import Dialogue
 from sage_realtime.engine import Session
+from sage_realtime.speech_tokens import SpeechTokenConfig, SpeechTokenModel
 from sage_realtime.results import ReadyResult
 from sage_realtime.thinker import SpokenToken, UnitResult
 
@@ -54,6 +56,14 @@ class Script:
         return UnitResult("speak", self.piece, self.end, [SpokenToken(1, None, self.end)])
 
 
+class Cache:
+    length = position = 0
+
+    def drop(self, start, end):
+        assert start == 0
+        self.length -= end
+
+
 class Speaker:
     eos = True
 
@@ -61,7 +71,11 @@ class Speaker:
         self.starts = []
 
     def new_cache(self):
-        return SimpleNamespace(length=0, position=0)
+        return Cache()
+
+    def shift_positions(self, cache, start, delta):
+        assert start == 0
+        cache.position -= delta
 
     def condition(self, ids, hidden):
         return np.zeros((4, 1))
@@ -70,7 +84,8 @@ class Speaker:
         yield from ()
         assert cache.length == cache.position
         self.starts.append(cache.position)
-        tokens = [1] * min(25, max_new)
+        self.carry = kwargs.get("carry")
+        tokens = list(range(min(25, max_new)))
         cache.position += (0 if condition is None else len(condition)) + len(tokens)
         cache.length = cache.position
         return SimpleNamespace(tokens=tokens, reached_eos=closing and self.eos, extra={})
@@ -99,24 +114,33 @@ class SpeechContext(unittest.TestCase):
         self.model.piece, self.model.end = piece, end
         return self.session.step(SILENCE, **kwargs)
 
-    def test_hard_boundary(self):
-        units = [self.step(" another word") for _ in range(120)]
-        self.assertLessEqual(max(u.speech[0]["speech_position"] for u in units), 1400)
-        self.assertEqual(self.speaker.starts.count(0), 3)
-        self.assertEqual(sum(u.speech[0].get("speech_restart", False) for u in units), 2)
-        self.assertEqual(self.last.count(True), 2)
+    def test_long_reply(self):
+        limit = self.session.policy.speech_context_limit
+        for _ in range(120):
+            log = self.step(" another word").speech[0]
+            before_drop = self.speaker.starts[-1] + 29
+            self.assertLessEqual(before_drop, limit + 29)
+            self.assertNotIn("speech_restart", log)
+            if before_drop > limit:
+                self.assertEqual(log["speech_position"], 17 * 29)
+                self.assertEqual(log["speech_dropped"], before_drop - 17 * 29)
+            else:
+                self.assertNotIn("speech_dropped", log)
+                self.assertEqual(log["speech_position"], before_drop)
+        self.assertEqual(self.speaker.starts.count(0), 1)
+        self.assertNotIn(True, self.last)
 
     def test_sentence_same_reply(self):
-        self.session.policy = Policy(speech_context_limit=30)
+        self.session.policy = Policy(speech_context_limit=60, speech_context_keep=30)
         dialogue = Dialogue(self.session)
         for i, piece in enumerate(("First.", " More", " words!", " Next.")):
             self.model.piece, self.model.end = piece, i == 3
             events = dialogue.step(SILENCE)
             unit = next(e for e in events if e["type"] == "unit")
             self.assertEqual(unit["reply_id"], "item_1")
-            self.assertEqual(bool(unit["speech"][0].get("speech_restart")), i == 2)
+            self.assertNotIn("speech_restart", unit["speech"][0])
             self.assertEqual(any(e["type"] == "sage.reply.done" for e in events), i == 3)
-        self.assertEqual(self.speaker.starts, [0, 29, 58, 0])
+        self.assertEqual(self.speaker.starts, [0, 29, 58, 29])
         self.assertEqual(self.session.reply_tokens, 100)
 
     def test_disabled(self):
@@ -124,6 +148,7 @@ class SpeechContext(unittest.TestCase):
         for i in range(120):
             unit = self.step(" Sentence.")
             self.assertNotIn("speech_restart", unit.speech[0])
+            self.assertNotIn("speech_dropped", unit.speech[0])
             self.assertEqual(unit.speech[0]["speech_position"], 29 * (i + 1))
 
     def test_stop_without_eot(self):
@@ -169,18 +194,24 @@ class SpeechContext(unittest.TestCase):
         self.assertEqual(dialogue.reply["reply_id"], "item_2")
         self.assertEqual(dialogue.reply["source"]["call_id"], "result")
 
-    def test_small_max_bounds_tail(self):
-        self.session.policy = Policy(speech_context_limit=30, speech_context_max=50)
+    def test_tail_slides_without_stopping(self):
+        self.session.policy = Policy(speech_context_limit=50, speech_context_keep=20)
         self.speaker.eos = False
         self.step("A sufficiently long final sentence.", end=True)
         tail = self.step(end=True)
-        self.assertEqual(tail.speech[0]["speech_position"], 50)
-        self.assertTrue(tail.speech_done)
+        self.assertEqual(tail.speech[0]["speech_position"], 20)
+        self.assertEqual(tail.speech[0]["speech_dropped"], 34)
+        self.assertFalse(tail.speech_done)
+        self.speaker.eos = True
+        self.assertTrue(self.step(end=True).speech_done)
+        self.assertEqual(self.speaker.starts, [0, 29, 20])
+        self.assertEqual(self.speaker.carry, list(range(9, 25)))
 
-    def test_restart_does_not_open_admission(self):
-        self.session.policy = Policy(speech_context_limit=20)
+    def test_drop_does_not_open_admission(self):
+        self.session.policy = Policy(speech_context_limit=30, speech_context_keep=29)
+        self.step("First")
         self.step("Paragraph\n\n")
-        self.assertEqual(self.session.speech_position, 0)
+        self.assertEqual(self.session.speech_position, 29)
         self.assertTrue(self.session.generating)
         self.assertFalse(self.step("Next", results=[ReadyResult("inject:x", "", "")]).released)
 
@@ -196,6 +227,64 @@ class SpeechContext(unittest.TestCase):
         self.step("B", reply_now=True)
         self.step("C", interrupt=True)
         self.assertEqual(self.speaker.starts, [0, 0, 0])
+
+
+class SpeechWindow(unittest.TestCase):
+    def model(self, layers):
+        cfg = SpeechTokenConfig(hidden=16, layers=layers, heads=2, kv_heads=2, head_dim=8,
+                                audio_tokens=32, audio_bos=0)
+        rng = torch.Generator().manual_seed(71)
+
+        def matrix(rows=16):
+            return torch.randn(rows, 16, generator=rng) * .2
+
+        weights = {
+            "model.norm.weight": torch.ones(16),
+            "emb_text.weight": matrix(),
+            "emb_code.0.weight": matrix(32),
+            "head_code.0.parametrizations.weight.original1": matrix(32),
+            "head_code.0.parametrizations.weight.original0": torch.ones(32, 1),
+        }
+        for n in (1, 2):
+            weights[f"projector_semantic.linear{n}.weight"] = matrix()
+            weights[f"projector_semantic.linear{n}.bias"] = torch.zeros(16)
+        for i in range(layers):
+            prefix = f"model.layers.{i}."
+            for name in ("input", "post_attention"):
+                weights[prefix + name + "_layernorm.weight"] = torch.ones(16)
+            for block, names in (("self_attn", ("q", "k", "v", "o")), ("mlp", ("gate", "up", "down"))):
+                for name in names:
+                    weights[f"{prefix}{block}.{name}_proj.weight"] = matrix()
+        return SpeechTokenModel(weights, cfg)
+
+    @torch.inference_mode()
+    def check_shift(self, layers):
+        model = self.model(layers)
+        shifted, reference = model.new_cache(), model.new_cache()
+        inputs = model.emb_code
+        model.forward(inputs[:24], shifted)
+        shifted.drop(0, 11)
+        model.shift_positions(shifted, 0, 11)
+        self.assertEqual((shifted.length, shifted.position), (13, 13))
+        if layers == 1:
+            # First-layer keys and values depend only on the input at each position.
+            model.forward(inputs[11:24], reference)
+        else:
+            # Deeper layers remember the prefix. Compare to the same retained
+            # states at their original rotary positions.
+            model.forward(inputs[:24], reference)
+            reference.drop(0, 11)
+
+        def logits(cache):
+            return torch.nn.functional.linear(model.forward(inputs[24:25], cache), model.head)
+
+        torch.testing.assert_close(logits(shifted), logits(reference), atol=2e-6, rtol=1e-5)
+
+    def test_from_scratch_suffix(self):
+        self.check_shift(1)
+
+    def test_multilayer_relative_positions(self):
+        self.check_shift(3)
 
 
 if __name__ == "__main__":

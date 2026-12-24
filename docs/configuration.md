@@ -39,21 +39,32 @@ the reply only while the thinker keeps its turn open. Results and injections
 wait through that pause and any closing speech. If the inbox forces admission
 at its hold deadline, the engine ends the old reply before injection.
 
-Two process settings control restarts within a reply.
+Within a reply the speech model uses a sliding window. After each chunk,
+including a closing tail, the engine checks `speech_context_limit` (default
+900 positions). Set it to 0 for an unbounded cache. Above the limit, the
+engine removes the oldest groups until at most `speech_context_keep`
+positions remain (default 500, capped at the limit). Each group contains
+the text condition, audio start marker and corresponding speech tokens.
+The newest group stays intact even if larger than the target, unless it
+alone exceeds the limit. In that case the engine keeps its most recent
+positions up to the target.
 
-- `speech_context_limit` defaults to 900 positions. Above it, a piece ending
-  in a period, exclamation mark, question mark or paragraph break flushes
-  buffered sound and resets the speech cache and vocoder. The reply ID stays
-  the same. Set this to 0 to disable both long-reply thresholds.
-- `speech_context_max` defaults to 1,400 positions. The engine restarts before
-  a unit whose budget would exceed this ceiling, reserving room for the full
-  closing tail. Allow enough space for a text condition and its speech.
-  Very small ceilings can truncate speech or fail to fit the condition.
+The engine shifts the retained rotary positions back to start at zero.
+It leaves the vocoder running and preserves the separate recent-token
+history used for repetition penalties. Each recorded chunk reports the
+next position as `speech_position` after shifting, before any reply reset.
+On a drop, `speech_dropped` counts the positions removed.
 
-In recorded units, each speech chunk logs `speech_position` after generation,
-before any end-of-chunk reset. `speech_restart: true` marks a reset before
-that chunk for lack of room or after it at a boundary. Check audio across
-both kinds of restart on a GPU for lost words, gaps and changes in voice.
+GPU trials of sentence-boundary restarts kept 75-second replies intelligible
+overall, but damaged words at each restart. The next sentence lost its
+preceding audio context, and the previous sentence could still be sounding
+when its text ended. These examples led us to reject restarts.
+
+| Text | Heard across the restart |
+| --- | --- |
+| …wound the massive mechanism. He'd been keeping watch | wound the ass of the massive mechanism he'd been |
+| …to investigate. He was met with a sight | to investigate. He, I, was met with a sight |
+| …than necessary. As he drew closer, he noticed | Afer and an work mons after sea. De Sitzro closer, he noticed |
 
 ## Startup silence
 

@@ -20,6 +20,7 @@ import random
 import re
 import time
 import unicodedata
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -327,7 +328,7 @@ class Session(SessionOperations):
             torch.cuda.synchronize()
         self.router = SpokenRequestRouter() if route_spoken_requests else None
         self.held: list[SpokenToken] = []         # words held back while they might be a spoken request
-        self.speech_position = 0                  # positions since the last speech cache reset
+        self._speech_groups: deque[int] = deque()
         self.speech_calls = 0
         self.tail_strong_eos = 0.0
         self.tail_tokens: list[int] = []          # the closing chunk's speech tokens so far
@@ -521,9 +522,38 @@ class Session(SessionOperations):
         self.held = []
         self._reset_context()
 
+    @property
+    def speech_position(self) -> int:
+        return self.speech_cache.position
+
+    def _window_speech(self, conditioned: bool, added: int) -> int:
+        limit = self.policy.speech_context_limit
+        cache = self.speech_cache
+        if not limit:
+            return 0
+        # Each text condition (including audio BOS) starts a group. Spread
+        # tails append to that same group without a new condition.
+        if conditioned:
+            self._speech_groups.append(added)
+        else:
+            self._speech_groups[-1] += added
+        if cache.length <= limit:
+            return 0
+        keep = min(limit, self.policy.speech_context_keep)
+        drop = 0
+        while len(self._speech_groups) > 1 and cache.length - drop > keep:
+            drop += self._speech_groups.popleft()
+        # Only cut inside the newest group if it alone exceeds the limit.
+        if cache.length - drop > limit:
+            drop = cache.length - keep
+            self._speech_groups[-1] = keep
+        cache.drop(0, drop)
+        self.rt.speaker.shift_positions(cache, 0, drop)
+        return drop
+
     def _reset_context(self):
         self.speech_cache.length = self.speech_cache.position = 0
-        self.speech_position = 0
+        self._speech_groups.clear()
         self._tail_open, self.tail_tokens = False, []
         self.renderer.new_turn()
 
@@ -542,31 +572,22 @@ class Session(SessionOperations):
         if self.speech_seed is not None:
             # (the same numbers the original drew after torch.cuda.manual_seed(seed + call))
             self.speech_rng.manual_seed(self.speech_seed + self.speech_calls)
+        before = self.speech_cache.length
         chunk = yield from speaker.generate_g(condition, self.speech_cache, generator=self.speech_rng, **kwargs)
+        dropped = self._window_speech(condition is not None, self.speech_cache.length - before)
         self.speech_calls += 1
         torch.cuda.synchronize()
         self.phase["tokens"] = self.phase.get("tokens", 0.0) + time.monotonic() - t_tokens
         rows = 0 if condition is None else int(condition.shape[0])
-        self.speech_position += rows + len(chunk.tokens)
         self.chunk_log.append(dict(condition_rows=rows, tokens=len(chunk.tokens), ended=chunk.reached_eos,
                                    max_new=max_new, speech_position=self.speech_position, **chunk.extra))
+        if dropped:
+            self.chunk_log[-1]["speech_dropped"] = dropped
         return chunk
 
     def _speak(self, spoken: list[SpokenToken], end_of_turn: bool, unit: Unit) -> None:
         speaker = self.rt.speaker
         condition = speaker.condition([s.token_id for s in spoken], [s.hidden for s in spoken])
-        limit = self.policy.speech_context_limit
-        maximum = self.policy.speech_context_max
-        # Reserve the entire closing budget, including spread tails. A tail
-        # has no new text condition with which to start a fresh cache.
-        budget = max(26, self.final_max_tokens) if end_of_turn else 26
-        restart = bool(limit and self.speech_position and
-                       self.speech_position + condition.shape[0] + budget > maximum)
-        if restart:
-            # Drain vocoder look-ahead before new_turn resets the stream and
-            # seeds its silence lead-in. Audio already emitted stays in order.
-            self._emit(unit, self._fade(self._render([], last=True, flush=False)))
-            self._reset_context()
         if not self._speech_open:
             self.reply_text, self.reply_tokens = "", 0
         piece = self.thinker.decode_text([s.token_id for s in spoken])
@@ -584,12 +605,6 @@ class Session(SessionOperations):
         closing = end_of_turn and self.speech_end_floor > 0
         if end_of_turn and self.tail == "oneshot":
             max_new = max(max_new, self.final_max_tokens)
-        if limit:
-            room = maximum - self.speech_position - condition.shape[0]
-            if room <= 0:
-                raise ValueError("speech_context_max must fit a text condition and speech tokens")
-            max_new = min(max_new, room)
-            min_new = min(min_new, max_new)
         strong = self.strong_boundary_eos if closing and self.speech_position > 0 and punctuation_only(piece) else 0.0
         options = closing_options(self.reply_text, piece, self.speech_end_floor, self.word_end_floor,
                                   self.price_repetition_penalty) if closing else {}
@@ -597,17 +612,10 @@ class Session(SessionOperations):
         unit.speech_tokens += len(chunk.tokens)
         self.reply_tokens += len(chunk.tokens)
         self._speech_open = not end_of_turn
-        full = bool(limit and self.speech_position >= maximum)
-        finished = end_of_turn and self._log_stop(chunk.reached_eos, legacy=not closing, context_full=full)
-        boundary = piece.rstrip().endswith((".", "!", "?")) or piece.rstrip(" \t").endswith("\n\n")
-        split = not end_of_turn and (full or (limit > 0 and self.speech_position > limit and boundary))
-        if restart or split:
-            self.chunk_log[-1]["speech_restart"] = True
-        # last drains all buffered speech before resetting the vocoder.
-        # Keep the reply's text and token totals for its eventual stop check.
-        wave = self._render(chunk.tokens, last=finished or split, flush=flush)
-        self._emit(unit, self._fade(wave) if finished or split else wave)
-        if finished or split:
+        finished = end_of_turn and self._log_stop(chunk.reached_eos, legacy=not closing)
+        wave = self._render(chunk.tokens, last=finished, flush=flush)
+        self._emit(unit, self._fade(wave) if finished else wave)
+        if finished:
             self._reset_context()
         elif end_of_turn:
             self._tail_open, self.tail_tokens = True, list(chunk.tokens)
@@ -618,28 +626,22 @@ class Session(SessionOperations):
         """The reply's words are all out but its speech is not finished: carry
         the closing chunk on for one more second's worth."""
         budget = max(1, min(budget, self.final_max_tokens - len(self.tail_tokens), self._speech_ceiling() - self.reply_tokens))
-        if self.policy.speech_context_limit:
-            budget = min(budget, self.policy.speech_context_max - self.speech_position)
         chunk = yield from self._tokens(None, budget, 0, closing=True, carry=self.tail_tokens[-16:], offset=len(self.tail_tokens),
                                         allow_strong_boundary_eos=self.tail_strong_eos, **self.tail_options)
         unit.speech_tokens += len(chunk.tokens)
         self.tail_tokens += chunk.tokens
         self.reply_tokens += len(chunk.tokens)
-        full = bool(self.policy.speech_context_limit and self.speech_position >= self.policy.speech_context_max)
-        finished = self._log_stop(chunk.reached_eos, final_max=len(self.tail_tokens) >= self.final_max_tokens,
-                                  context_full=full)
+        finished = self._log_stop(chunk.reached_eos, final_max=len(self.tail_tokens) >= self.final_max_tokens)
         wave = self._render(chunk.tokens, last=finished, flush=False)
         self._emit(unit, self._fade(wave) if finished else wave)
         if finished:
             self._reset_context()
 
-    def _log_stop(self, eos: bool, *, legacy: bool = False, final_max: bool = False, context_full: bool = False) -> bool:
+    def _log_stop(self, eos: bool, *, legacy: bool = False, final_max: bool = False) -> bool:
         """Record why the closing chunk stopped and return whether the reply is finished."""
         ceiling = self._speech_ceiling()
         if eos:
             reason = "eos"
-        elif context_full:
-            reason = "context_max"
         elif legacy:
             reason = "legacy_limit"
         elif self.reply_tokens >= ceiling:
