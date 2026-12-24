@@ -35,7 +35,8 @@ def capabilities(service) -> list[str]:
 
 def _sage_view(service, max_seconds: int | None = None) -> dict:
     cfg = ProcessConfig.model_validate(service.cfg)
-    return dict(protocol=PROTOCOL, assists=["server", "client"], capabilities=capabilities(service), max_session_seconds=max_seconds or cfg.max_session_seconds, idle_seconds=cfg.idle_seconds)
+    return dict(protocol=PROTOCOL, input=dict(echo="cancelled", echo_warmup_ms=cfg.echo_warmup_ms),
+                assists=["server", "client"], capabilities=capabilities(service), max_session_seconds=max_seconds or cfg.max_session_seconds, idle_seconds=cfg.idle_seconds)
 
 
 def _created(service):

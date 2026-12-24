@@ -1,7 +1,7 @@
 """Exercise live Realtime settings and termination causes without a GPU."""
 from unittest.mock import patch
 
-from trace_harness import Scenario, Second, Session, replay
+from trace_harness import Scenario, Second, Service, Session, replay
 
 
 def update(enabled, legacy=False):
@@ -9,8 +9,9 @@ def update(enabled, legacy=False):
     return dict(type="session.update", session=detection if legacy else dict(audio=dict(input=detection)))
 
 
-def run(*steps, assists="client", names=()):
-    events = replay(Scenario(list(steps), assists=assists, names=names), "/v1/realtime")
+def run(*steps, assists="client", names=(), warmup=3000):
+    events = replay(Scenario(list(steps), assists=assists, names=names), "/v1/realtime",
+                    cfg=dict(Service.cfg, echo_warmup_ms=warmup))
     sessions = [e["session"] for e in events if e["type"] == "session.updated"]
     for session in sessions:
         assert session["audio"]["input"]["turn_detection"]["interrupt_response"] == session["sage"]["interrupt_response"]
@@ -29,13 +30,13 @@ def test_interrupt_response():
     voice = dict(delay=0.1, user_speaking=True, plain_ms=650)
     with patch.object(Session, "step_g", step):
         settings, replies = run(tail, Second(**voice, speech_done=False, controls=(update(False),)),
-                                Second(**voice, controls=(update(True, legacy=True),)))
+                                Second(**voice, controls=(update(True, legacy=True),)), warmup=0)
     assert settings == [True, False, True]
     assert states == [(True, True), (False, False), (True, True)]
     assert [(e["last_seq"], e["cause"]) for e in replies] == [(3, "talked_over_tail")]
     assert replies[0]["evidence"]["plain_ms"] == 650
     assert replies[0]["evidence"]["playing_source"] == "estimate"
-    _, replies = run(tail, Second(**voice, controls=(update(False, legacy=True),)))
+    _, replies = run(tail, Second(**voice, controls=(update(False, legacy=True),)), warmup=0)
     assert replies[0]["reason"] == "completed" and "cause" not in replies[0]
     for command, cause in [(dict(type="response.cancel"), "response_cancel"),
                            (dict(type="mute", on=True), "mute"),

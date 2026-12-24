@@ -86,6 +86,7 @@ class Policy(Settings):
     near_continuity_rms: Level = .02
     near_cold_train_coherence: Probability = .70
     near_train_rms: Level = .002
+    echo_warmup_ms: Annotated[int, Field(strict=True, ge=0, le=60000)] = 3000
     aec_search_rms: Level = .006
     aec_delay_ms: Count = 180
     tail_closing_probability: Probability = .9

@@ -23,6 +23,7 @@ BLOCK = RATE // 10
 async def run(case, transport: Transport, *, tts: TTS | None = None, voice=None, save_capture=None):
     cfg = case["acoustics"]
     mic = Microphone(**{k: v for k, v in cfg.items() if k != "jitter_ms"})
+    restart = case.get("restart_at")
     jitter = random.Random(42)
     width = round(cfg.get("jitter_ms", 0)*RATE/1000)
     near = np.zeros(round(case["seconds"]*RATE), np.float32)
@@ -137,6 +138,10 @@ async def run(case, transport: Transport, *, tts: TTS | None = None, voice=None,
             workers.append(group.create_task(receive()))
             for i in range(0, len(near), BLOCK):
                 end = min(len(near), i+BLOCK)
+                if restart is not None and i >= round(restart * RATE):
+                    mic.restart()
+                    await transport.send_control(dict(type="sage.input.reset", reason="restart"))
+                    restart = None
                 if inject and i >= round(inject["at"]*RATE):
                     await transport.send_control(dict(type="sage.inject", query=inject["query"], content=inject["content"]))
                     inject = None
@@ -163,7 +168,7 @@ async def run(case, transport: Transport, *, tts: TTS | None = None, voice=None,
                     if n < len(pcm):
                         queue.appendleft((rid, pcm[n:], chunk))
                 schedule(i, end, j)
-                block = mic.mix(rendered, near[i:end])
+                block = mic.mix(rendered, near[i:end], played_samples=j-i)
                 await asyncio.sleep(max(0, end/RATE-elapsed()))
                 position = end
                 for rid in active:
