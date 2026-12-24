@@ -80,6 +80,7 @@ class Hosted:
                              audit=cfg.get("audit", "separate"), auditor=cfg.get("auditor"),
                              rate=16000 if demo else 24000, float32=demo, camera=camera, names=names,
                              supervisor=supervised, promises=supervised, supervisor_options=cfg.get("supervisor"),
+                             checks=cfg.get("checks"), early_cut_s=cfg.get("early_cut_s", 3.),
                              early_handoff=cfg.get("early_handoff", False),
                              judged_address=cfg.get("judged_address", False),
                              check_options=None if careful else fast_options,

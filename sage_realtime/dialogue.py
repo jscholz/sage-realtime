@@ -295,6 +295,11 @@ class Dialogue:
         if any(w.id == command_id for w in self.wanted) or "inject:" + command_id in self.injects:
             self.revoke(command_id)
             return "applied", [dict(type="sage.command", id=command_id, status="cancelled")]
+        # A superseded call can have resolved while its answer still waits for silence.
+        if (self.permit == "always" and call_id in self.result_uids and call_id not in self.injects
+                and self.result_uids[call_id] != self.utterance_id):
+            self.discard(call_id)
+            return "applied", []
         if call_id not in self.pending:
             return "not_queued", []
         handover = self.handovers.pop(call_id, None)

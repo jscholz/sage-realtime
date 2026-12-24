@@ -31,7 +31,7 @@ class Socket:
 async def run(case, mode):
     models = Models(case)
     models.transcribe = AsyncMock(wraps=models.transcribe)
-    config = dict(llm=dict(base_url="http://unused", model="fake"), whisper=dict(model="fake"), names=["unused"])
+    config = dict(checks=case.checks, llm=dict(base_url="http://unused", model="fake"), whisper=dict(model="fake"), names=["unused"])
     reference = hosted.Reference(config, decider_factory=lambda **kw: models, transcriber_factory=lambda **kw: models)
     cfg = dict(app.DEFAULTS, **Service.cfg, voice="fake", assist=config)
     demo = mode == "demo"
@@ -66,7 +66,7 @@ async def run(case, mode):
         listener = await stack.enter_async_context(websockets.serve(serve, "127.0.0.1", 0))
         url = f"ws://127.0.0.1:{listener.sockets[0].getsockname()[1]}{path}"
         if external:
-            client = await Assist.connect(url, models, models, agent=reference_agent(models), names=case.names,
+            client = await Assist.connect(url, models, models, agent=reference_agent(models), checks=case.checks, names=case.names,
                                           on_event=events.append, log=log.append)
             reader = asyncio.create_task(client.run())
             close = client.link.aclose

@@ -79,7 +79,7 @@ async def policy():
     assert classify_reply("Paris.", QUESTION) == "answer"
     for question, text, checks in [(ASK, CLAIM, 1), (QUESTION, "Paris.", 0), ("What did I do yesterday?", "Shopping.", 1)]:
         llm = LLM()
-        await Assist(Link(speech() + [reply(text)]), STT(question), llm).run()
+        await Assist(Link(speech() + [reply(text)]), STT(question), llm, checks=True).run()
         assert len(llm.checks) == checks
 
     for speak in ("never", "when_addressed"):
@@ -157,7 +157,7 @@ async def hooks():
 
     llm = Capture(["delegate"], "Public. Private.")
     link = Link()
-    assist = Assist(link, STT(ASK), llm, profile=PROFILE, agent=reference_agent(llm), request_wrapper=wrap,
+    assist = Assist(link, STT(ASK), llm, checks=True, profile=PROFILE, agent=reference_agent(llm), request_wrapper=wrap,
                     result_filter=lambda text: text.replace(" Private.", ""), on_decision=decisions.append)
     assert assist.names == ("Robin", "Rae") and Assist(link, profile=PROFILE, names=[]).names == ()
     for event in speech():
@@ -295,7 +295,7 @@ async def regressions():
 
     link, log = Link(), []
     llm = LLM(["delegate"], "Actually, Paris.")
-    assist = Assist(link, STT(), llm, request_wrapper=broken, result_filter=broken, log=log.append)
+    assist = Assist(link, STT(), llm, checks=True, request_wrapper=broken, result_filter=broken, log=log.append)
     for event in speech():
         await assist.handle(event)
     await settle()

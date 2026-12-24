@@ -226,7 +226,7 @@ they finish. Commands with ids receive one or more `sage.command` events.
 | `sage.quiet {on}` | `applied` |
 | `sage.inject {query, content, status?, utterance_id?, expires_ms?, call_id?, correction_of?}` | `queued` -> `admitted` (the model took it; it usually speaks it next) / `expired` (reason `superseded`: a newer utterance than `utterance_id` began; or `timeout`) / `cancelled` |
 | `response.create {sage: {held_id?}}` (a grant) | `applied` / `rejected` reason `stale_held` (that offer expired, was dropped or was already granted) / `rejected` reason `not_needed` (speak is `always` or no offer matches) |
-| `sage.cancel {target}` | stops an active reply by `reply_id`, revokes a queued command by id (target gets `cancelled`) or abandons an outstanding call by call id or hand-over id. Returns `applied` or `rejected` with reason `not_queued` |
+| `sage.cancel {target}` | stops an active reply by `reply_id`, revokes a queued command by id (target gets `cancelled`) or abandons an outstanding call by call id or hand-over id. With `speak="always"`, a call ID can also cancel a previous utterance’s result until admission. Returns `applied` or `rejected` with reason `not_queued` |
 
 Abandoning a dispatched hand-over by either ID sends its owner a
 `cancelled` outcome with the original hand-over ID and `call_id`.

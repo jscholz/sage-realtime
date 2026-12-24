@@ -172,7 +172,7 @@ class ConfigTests(unittest.TestCase):
             playback_grace_s=.5, playback_lead_s=.2))
         self.assertEqual(HostedConfig().model_dump(), dict(
             llm=None, whisper=None, supervisor=None, auditor=None, fast_check=None, names=(), audit="separate",
-            check_thinking=True, early_handoff=False, judged_address=False, attention_s=20., plain_grant_delay_s=1.))
+            check_thinking=True, checks=None, early_cut_s=3., early_handoff=False, judged_address=False, attention_s=20., plain_grant_delay_s=1.))
         self.assertEqual(Decision().model_dump(), dict(decode="greedy", temperature=.7, top_k=100,
                                                       top_p=.8, listen_scale=1., listen_top_k=None))
         self.assertEqual(Whisper(model="tiny").model_dump(),

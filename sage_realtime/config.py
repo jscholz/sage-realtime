@@ -152,6 +152,8 @@ class HostedConfig(Settings):
     names: Annotated[tuple[str, ...], Array] = ()
     audit: Literal["separate", "merged", "shadow"] = "separate"
     check_thinking: bool = True
+    checks: bool | None = None
+    early_cut_s: Level = 3.
     early_handoff: bool = False
     judged_address: bool = False
     attention_s: Level = 20.

@@ -313,7 +313,8 @@ Omit the agent to handle function outputs elsewhere. Early hand-off is off
 by default. Enable it only for agents safe to run speculatively, since a
 call may start on the model's words before it issues a function call.
 
-`supervisor`, `checks`, `promises` and `voice_filter` default to true.
+`supervisor`, `promises` and `voice_filter` default to true. The effective
+speech mode sets the default for `checks` as described below.
 Without a Decider
 you can still use transcription, wake names and your own agent. For wake
 names use `assist = await Assist.connect(url, stt, llm, names=["Robin"])`.
@@ -324,7 +325,51 @@ the effective state. A raw `sage.mute` receipt alone omits the switch value.
 The optional synchronous `log` callback sees decision dictionaries, commands,
 outcomes and errors. These can contain conversation text.
 
+## One answer in calls
+
+**Integrators need no changes.** With `speak="always"`, the voice model
+answers or a hand-over returns a function result for the voice to speak.
+Assist skips answer checks and never sends `correction_of`. A completed
+model answer covers a supervisor delegation. A promise such as “let me
+check” still gets the usual retry. If the server reports coverage while
+the reply is in progress, Assist waits for `sage.reply.done`. An interrupted
+or cancelled reply lets the hand-over proceed with the original query.
+A call already dispatched keeps its call ID.
+
+Speech cutting the reply within `early_cut_s` (default 3.0 seconds inclusive,
+from the first speaking `sage.unit`) continues the question. Assist keeps
+the original turn current and joins the transcripts in order for supervision.
+The original function result can be spoken even if the continuation has no
+transcript. A later interruption followed by a new question cancels the
+outstanding hand-over. Ordinary function results remain eligible across
+utterance changes in free speech. In this mode the server accepts an
+explicit `sage.cancel` for a previous utterance's function result even
+when it has arrived and is waiting for silence. Admission ends that window.
+The server's supersession rules for injections and results held during
+mute still apply.
+
+This follows three call failures. Twice a correction arrived during playback
+and became part of the answer. In a third call, a reply cut after three
+seconds was treated as an answer to check. A new utterance began 2.2 seconds
+later. The backend answer arrived 10.8 seconds after the cut as a correction
+that went unspoken. The model then invented an answer to a follow-up.
+
+Assist reads `link.settings["speak"]` at construction (fallback `"always"`).
+`Assist.observe_settings` applies `session.updated.session.sage.speak` as
+events arrive, including on the hosted link. With `checks` unset, switching
+to `"never"` or `"when_addressed"` enables the existing meeting checks and
+grant rules. Switching to `"always"` disables checks immediately and
+suppresses any pending correction. Explicit `checks=True` retains the
+previous behavior across switches. Supplying only `check_options` leaves
+the default intact. Hosted configurations may set `assist.checks` and
+`assist.early_cut_s`.
+
 ## Offline tests
+
+Run `python tests/test_one_answer.py` for the incident and admission tests.
+`python tests/replay_one_answer.py origin/main` compares seeded event
+sequences with the specified Git revision. Counts can overlap, including
+an early-cut result from a retried hand-over.
 
 Run `python tests/test_assist.py` and `python tests/test_assist_v2.py`
 with the demo extra installed. The shadow comparison replays both hosted
@@ -412,7 +457,14 @@ attention, mute, quiet and speaking policy once for both links.
 Set `audit` on `Assist` or `Assist.connect`, or set `assist.audit` in the
 hosted service config. Start with `shadow` to compare decisions.
 
-* `separate` (default) keeps the supervisor, checker and reference answer prompts.
+In default calls, `separate` routes questions through the supervisor without
+a checker. `merged` can choose `tool` for a hand-over or `leave` to let the
+voice handle it. A completed answer covers delegation and Assist suppresses
+any follow-up `say` correction. `shadow` logs comparisons while the separate
+path acts under the same one-answer rule.
+
+* `separate` (default) uses separate supervisor and reference answer prompts,
+  plus the checker when enabled.
 * `shadow` runs the merged prompt alongside the separate path. Only the
   separate path can act. Both `log` and `on_decision` receive one
   `assist.audit_shadow` comparison per audited utterance, with
@@ -423,7 +475,7 @@ hosted service config. Start with `shadow` to compare decisions.
   A reply completed after the comparison gets its own `assist.audit` timing.
 * `merged` uses a single chat completion for the stable transcript and
   can audit the completed voice reply once more. Voice continues independently.
-  Answers and corrections use the result filter. Only a native `ask_agent`
+  Answers and enabled corrections use the result filter. Only a native `ask_agent`
   function call with a single `query` field requests delegation from the
   auditor. The normal request wrapper and conditional hand-over still apply.
   A malformed decision or 12-second timeout is logged. Addressed personal
