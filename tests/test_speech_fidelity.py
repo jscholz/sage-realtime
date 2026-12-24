@@ -11,6 +11,8 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from bench import speech_fidelity as bench
 from bench.speech_score import RATE, normalize, score, transcribe, windows
 from sage_bench.tts import TestTone as Tone
