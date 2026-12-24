@@ -51,8 +51,7 @@ from fastapi.staticfiles import StaticFiles
 
 from sage_protocol import PROTOCOL, Profile
 
-from .. import echo
-from ..conditioning import input_conditioner
+from ..conditioning import input_conditioner, supported_input
 from ..config import ProcessConfig, SessionConfig, resolve, wake_names
 from .admission import Admission, DeviceTelemetry, WorkerSnapshot
 from .deployment import load_runtime, release_runtime, sweep_sessions
@@ -301,7 +300,8 @@ class SessionDriver:
         # Default input need not be constructed before initial negotiation.
         if self._conditioner is None:
             opts = self.session_config
-            self._conditioner = input_conditioner(self.capture_rate, opts.capture_mode, opts.cleaned_audio, opts.policy)
+            self._conditioner = input_conditioner(self.capture_rate, opts.capture_mode, opts.cleaned_audio, opts.policy,
+                                                  echo_verify=opts.echo_verify)
         return self._conditioner
 
     @property
@@ -457,14 +457,9 @@ class SessionDriver:
             await self.send(dict(type="error", **receipt, code="unsupported_sage_setting", message=f"Unsupported protocol {options.get('protocol')!r}; this server speaks sage.2"), local=local)
             return
         audio = options.get("input")
-        if ("input" in options and (self.audio_started or not isinstance(audio, dict)
-                or audio.keys() - {"echo", "cleaned_audio"} or audio.get("echo") not in ("cancelled", "raw")
-                or (not isinstance(audio.get("cleaned_audio", False), bool)
-                    and audio["cleaned_audio"] not in ("linear", "aec3"))
-                or (audio.get("cleaned_audio") and (audio["echo"] != "raw" or not self.transport.realtime))
-                or (audio["echo"] == "raw" and not echo.available()))):
+        if "input" in options and (self.audio_started or not supported_input(audio, realtime=self.transport.realtime)):
             await self.send(dict(type="error", **receipt, code="unsupported_sage_setting",
-                                 message="Choose cancelled or raw before audio. Raw requires the aec extra. Cleaned audio requires raw Realtime input."), local=local)
+                                 message="Choose cancelled or raw before audio. Raw requires the aec extra. Cleaned audio requires Realtime with server AEC or verification."), local=local)
             return
         if (options.keys() - {"input", "assists", "speak", "units", "mute", "names", "protocol", "profile", "attention_s", "interrupt_response"}
                 or not isinstance(interrupt, bool)
@@ -478,7 +473,8 @@ class SessionDriver:
         if audio:
             try:
                 self._conditioner = input_conditioner(
-                    self.capture_rate, audio["echo"], audio.get("cleaned_audio"), self.session_config.policy)
+                    self.capture_rate, audio["echo"], audio.get("cleaned_audio"), self.session_config.policy,
+                    echo_verify=audio.get("echo_verify", True))
             except Exception:
                 await self.send(dict(type="error", **receipt, code="unsupported_sage_setting",
                                      message="Could not initialize audio processing."), local=local)
@@ -487,6 +483,7 @@ class SessionDriver:
         self.session_config = replace(current, attention_s=attention, profile=profile, names=tuple(names),
                                        units=units, owner=owner,
                                        cleaned_audio=audio.get("cleaned_audio") if audio else current.cleaned_audio,
+                                       echo_verify=audio.get("echo_verify", True) if audio else current.echo_verify,
                                        capture_mode=audio["echo"] if audio else current.capture_mode,
                                        interrupt_response=interrupt if self.transport.realtime else current.interrupt_response)
         if self.transport.realtime:
@@ -508,6 +505,8 @@ class SessionDriver:
         permit, mute, quiet = d.speech_settings()
         sage = dict(protocol=PROTOCOL, assists=effective, units=self.session_config.units, speak=permit, mute=mute, quiet=quiet)
         sage["input"] = dict(echo=self.session_config.capture_mode)
+        if not self.session_config.echo_verify:
+            sage["input"]["echo_verify"] = False
         if self.session_config.cleaned_audio is not None:
             sage["input"]["cleaned_audio"] = self.session_config.cleaned_audio
         if self.transport.realtime:
@@ -807,6 +806,10 @@ class SessionDriver:
                 else:
                     outs = await s.on_gpu(timed_step)
                 latency = round(self.clock() - received, 3)
+                if source == "audio":
+                    for event in self.conditioner.take_events():
+                        self.session_config = replace(self.session_config, capture_mode=event["to"])
+                        await self.send(event)
                 for out in outs:
                     if out["type"] == "sage.utterance":
                         out["client_samples"] = span

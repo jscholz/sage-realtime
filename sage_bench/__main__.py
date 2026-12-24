@@ -25,6 +25,7 @@ def main():
     parser.add_argument("--stt-delay", type=float)
     parser.add_argument("--seconds", type=float)
     parser.add_argument("--echo", choices=["raw", "cancelled"])
+    parser.add_argument("--no-playback-reports", action="store_true")
     parser.add_argument("--ir", help="use a measured .npy including device delay")
     parser.add_argument("--active-assist", action="store_true",
                         help="enable supervision, promises and checks in always mode")
@@ -46,6 +47,8 @@ def main():
         case["seconds"] = args.seconds
     if args.echo:
         case["settings"]["input"]["echo"] = args.echo
+    if args.no_playback_reports:
+        case["playback_reports"] = False
     if args.ir:
         case["acoustics"].update(mode="measured", path=args.ir, delay=0, gain=1)
     if args.transport:

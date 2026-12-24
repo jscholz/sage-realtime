@@ -50,9 +50,10 @@ async def fragmented(rate, mode, cleaned=None):
 
 def test_contract():
     for rate in (16000, 24000):
-        with patch.object(echo, "EchoCanceller", side_effect=AssertionError) as native:
+        with patch.object(echo, "available", return_value=False), patch.object(echo, "EchoCanceller") as native:
             asyncio.run(fragmented(rate, "cancelled"))
             native.assert_not_called()
+        asyncio.run(fragmented(rate, "cancelled"))
         asyncio.run(fragmented(rate, "raw"))
     for cleaned in (True, "linear", "aec3"):
         asyncio.run(fragmented(24000, "raw", cleaned))
@@ -62,7 +63,7 @@ def test_adapters():
     for path, rate in (("/ws", 16000), ("/v1/realtime", 24000)):
         for case in ("cancelled", "failure", "short"):
             mode = "cancelled" if case == "cancelled" else "raw"
-            setting = dict(type="session.update", session=dict(sage=dict(input=dict(echo=mode))))
+            setting = dict(type="session.update", session=dict(sage=dict(input=dict(echo=mode, echo_verify=False))))
             mic = np.full(rate, .05, np.float32)
             steps = [Second(mic=mic, controls=(setting,)), Second(mic=mic), Second(mic=mic)]
             trailing = ()

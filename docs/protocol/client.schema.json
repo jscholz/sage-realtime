@@ -693,6 +693,9 @@
                         "echo": {
                           "const": "cancelled"
                         },
+                        "echo_verify": {
+                          "type": "boolean"
+                        },
                         "cleaned_audio": {
                           "const": false
                         }
@@ -705,7 +708,32 @@
                       "type": "object",
                       "properties": {
                         "echo": {
+                          "const": "cancelled"
+                        },
+                        "echo_verify": {
+                          "const": true
+                        },
+                        "cleaned_audio": {
+                          "enum": [
+                            true,
+                            "linear",
+                            "aec3"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "echo",
+                        "cleaned_audio"
+                      ]
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "echo": {
                           "const": "raw"
+                        },
+                        "echo_verify": {
+                          "type": "boolean"
                         },
                         "cleaned_audio": {
                           "enum": [

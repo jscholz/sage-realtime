@@ -86,6 +86,10 @@ class Policy(Settings):
     near_continuity_rms: Level = .02
     near_cold_train_coherence: Probability = .70
     near_train_rms: Level = .002
+    echo_verify_hits: Annotated[Integer, Field(gt=0)] = 3
+    echo_verify_window_s: Annotated[Integer, Field(gt=0)] = 15
+    echo_verify_rms: Level = .015
+    echo_verify_coherence: Probability = .45
     aec_search_rms: Level = .006
     aec_delay_ms: Count = 180
     tail_closing_probability: Probability = .9
@@ -339,6 +343,7 @@ class SessionConfig:
     max_seconds: Integer = ProcessConfig().max_session_seconds
     check_thinking: bool = True
     owner: Literal["server", "client"] = "server"
+    echo_verify: bool = True
     capture_mode: Literal["cancelled", "raw"] = "cancelled"
     cleaned_audio: bool | Literal["linear", "aec3"] | None = None
     interrupt_response: bool = True

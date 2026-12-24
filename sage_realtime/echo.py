@@ -363,7 +363,7 @@ class EchoCanceller(Playback):
         # Render timestamps and playback reports include gaps in model input.
         return self.cursor + self.dropped
 
-    def process_capture(self, mic, pad=0):
+    def process_capture(self, mic, pad=0, *, preserve_length=False):
         """Return native output, its matching raw samples and a fallback flag."""
         pending = self.pending
         start = self.client_cursor
@@ -382,6 +382,10 @@ class EchoCanceller(Playback):
         # Keep the partial frame for the next call. Only complete, returned
         # capture samples belong in the detector history and model clock.
         n = len(pending) + len(mic) - len(self.pending)
+        if preserve_length and len(clean) != n:
+            # A short shadow result must never remove client audio.
+            clean = np.concatenate((pending, mic))[:n]
+            failed = True
         produced = min(len(clean), n - pad)
         if produced < n:
             self.reference = self.reference[:len(self.reference) - (n - produced)]
@@ -438,18 +442,23 @@ class EchoCanceller(Playback):
             self.estimate = target
         self.confidence = median(score for _, score in self.delays)
 
-    def prepare_levels(self, clean, raw, remaining=0):
+    def prepare_levels(self, clean, raw, remaining=0, *, observe=False):
         """Score a completed mic second, excluding subsequent buffered samples."""
         end = len(self.reference) - remaining
         wide = self.reference[end-len(clean)-self.max_lag:end]
         base = levels(clean, raw)
+        passthrough = levels(raw) if observe else None
         detector = self.detector
         energy = float(np.sum(wide**2))
         loud = energy >= len(wide) * self.policy.aec_search_rms**2
+        if observe and (not loud or base["raw_rms"] < self.policy.near_min_rms):
+            return lambda playing: passthrough
         now = self.cursor - len(self.pending) - remaining
         if loud and now - self.last_search >= self.rate:
             self.last_search = now
             self._estimate_delay(raw, wide)
+        if observe and not self.confidence:
+            return lambda playing: passthrough
         base.update(echo_delay_ms=round(self.estimate * 1000 / self.rate, 3) if self.confidence else None,
                     echo_delay_confidence=round(self.confidence, 4))
         radius = self.rate // 5
@@ -459,6 +468,8 @@ class EchoCanceller(Playback):
         hi = min(self.max_lag, center + radius)
         ref = self.reference[end-len(clean)-hi:end-lo]
         measurements = _measure(clean, raw, ref, self.rate)
+        if observe and measurements[3][0] < self.policy.near_quiet_rms**2:
+            return lambda playing: passthrough
         if not self.shift and measurements[0] >= .70 and base["clean_rms"] < .18 * base["raw_rms"]:
             self.direct_path = True
         if not self.shift and not self.tap and self.estimate > .4 * self.rate:
@@ -476,9 +487,13 @@ class EchoCanceller(Playback):
         # playing means the reference is missing there (not merely misaligned).
         render_rms = round(float(np.sqrt(np.mean(wide[-len(clean):] ** 2))), 6)
 
+        if observe:
+            # The residual drives double-talk scoring, but the model gets raw PCM.
+            base.update(passthrough)
+
         def resolve(playing):
             if not playing:
-                return base
+                return passthrough if observe else base
             return dict(**base, render_rms=render_rms, **detector.score(*measurements, unknown_power=unknown_power))
 
         return resolve

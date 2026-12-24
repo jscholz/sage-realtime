@@ -82,6 +82,7 @@ def client_cases():
             # A partial append makes Realtime text live without stepping audio.
             dict(type="input_audio_buffer.append", audio=base64.b64encode(bytes(480)).decode()),
         )), say(ANSWER)),
+        echo_changed=client(say(ANSWER), *(Second(delay=.1) for _ in range(3))),
         cleaned_audio=client(trailing=(
             update(input=dict(echo="raw", cleaned_audio=True)),
             dict(type="input_audio_buffer.append", audio=base64.b64encode(bytes(482)).decode()),
@@ -240,16 +241,23 @@ def compare(record=False):
         for transport, path in (("ws", "/ws"), ("realtime", "/v1/realtime")):
             if name in ("held_timeout", "result_timeout") and transport == "realtime":
                 continue  # the demo can pause input without filler
-            if name in ("alignment", "cleaned_audio") and transport == "ws":
+            if name in ("alignment", "cleaned_audio", "echo_changed") and transport == "ws":
                 continue
             file = TRACES / f"{name}.{transport}.jsonl"
             # Keep capability fixtures identical with and without the optional wheel.
             with patch("sage_realtime.echo.available", return_value=True):
-                if name == "cleaned_audio":
+                if name in ("cleaned_audio", "echo_changed"):
                     # Deterministic frame passthrough without the optional native module.
                     backend = Mock()
                     backend.rtc.AudioFrame.side_effect = lambda data, *_: Mock(data=data)
-                    with patch.dict("sys.modules", livekit=backend):
+                    # Keep native DSP out of the wire fixture. The socket tests
+                    # exercise actual detection against convolved speech.
+                    def score(clean, raw, remaining, *, observe):
+                        return lambda playing: dict(raw_rms=.05, clean_rms=.05, aec=False,
+                                                   coherence=.9, near_end=False) if playing else dict(raw_rms=0., clean_rms=0., aec=False)
+
+                    with patch.dict("sys.modules", livekit=backend), patch(
+                            "sage_realtime.echo.EchoCanceller.prepare_levels", side_effect=score):
                         events = replay(case, path)
                 else:
                     events = replay(case, path)

@@ -5,7 +5,7 @@ import json
 PROTOCOL = "sage.2"
 CAPABILITIES = ["playback_ack", "speak_control", "context_seed", "frames_clear", "idle_warning", "commands", "handover", "quiet", "mute", "inject", "units", "replies", "utterances"]
 HOSTED_CAPABILITY = "assist_hosted"
-ECHO_CAPABILITIES = ["echo_cancel", "cleaned_audio"]
+ECHO_CAPABILITIES = ["echo_cancel", "cleaned_audio", "echo_verify"]
 
 CONVERSATION_ITEM_CREATE = "conversation.item.create"
 CONVERSATION_ITEM_INPUT_AUDIO_TRANSCRIPTION_COMPLETED = "conversation.item.input_audio_transcription.completed"
@@ -37,6 +37,7 @@ SAGE_FRAMES_CLEAR = "sage.frames.clear"
 SAGE_FRAMES_CLEARED = "sage.frames.cleared"
 SAGE_HANDOVER = "sage.handover"
 SAGE_IDLE_WARNING = "sage.idle_warning"
+SAGE_INPUT_ECHO_CHANGED = "sage.input.echo_changed"
 SAGE_INJECT = "sage.inject"
 SAGE_KEEPALIVE = "sage.keepalive"
 SAGE_MUTE = "sage.mute"

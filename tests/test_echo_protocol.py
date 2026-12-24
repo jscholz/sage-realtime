@@ -27,6 +27,7 @@ def test_settings():
         with patch("sage_realtime.echo.available", return_value=available):
             events = replay(Scenario(steps, assists="client"), "/v1/realtime")
         caps = events[0]["session"]["sage"]["capabilities"]
+        assert ("echo_verify" in caps) == available
         assert ("cleaned_audio" in caps) == available
         assert ("echo_cancel" in caps) == available and "playback_ack" in caps
         settings = [e["session"]["sage"] for e in events if e["type"] == "session.updated"]
@@ -36,8 +37,8 @@ def test_settings():
         assert [e["error"]["code"] for e in events if e["type"] == "error"] == ["unsupported_sage_setting"]*(3-available)
 
 
-def cleaned_setting(mode="raw", enabled=True):
-    return dict(type="session.update", session=dict(sage=dict(input=dict(echo=mode, cleaned_audio=enabled))))
+def cleaned_setting(mode="raw", enabled=True, **options):
+    return dict(type="session.update", session=dict(sage=dict(input=dict(echo=mode, cleaned_audio=enabled, **options))))
 
 
 def append(samples):
@@ -49,7 +50,7 @@ def test_cleaned_audio():
     unit = np.zeros(24001, np.float32)
     steps = [
         Second("speak", "Done", end_of_turn=True, audio=(.1,) * 2400, mic=unit,
-               controls=(cleaned_setting("cancelled"), cleaned_setting(enabled=1), cleaned_setting())),
+               controls=(cleaned_setting("cancelled", echo_verify=False), cleaned_setting(enabled=1), cleaned_setting())),
         Second(mic=unit, controls=(dict(type="mute", on=True), cleaned_setting(enabled=False))),
         Second(mic=unit, controls=(dict(type="quiet", on=True), dict(type="frames.clear"))),
     ]
@@ -480,8 +481,11 @@ def test_interrupts():
             return unit
 
     for endpoint, rate in [("/v1/realtime", 24000), ("/ws", 16000)]:
-        for mode, talk, leak in [("raw", False, False), ("cancelled", False, False), ("raw", True, False),
-                                 ("raw", False, True), ("raw", True, True)]:
+        cases = [("raw", talk, leak, True, True) for talk in (False, True) for leak in (False, True)]
+        cases.extend(("cancelled", talk, False, reports, True)
+                     for talk in (False, True) for reports in (False, True))
+        cases.append(("cancelled", False, False, True, False))
+        for mode, talk, leak, reports, verify in cases:
             reply = speech("charcoal", 5)
             near = speech("bread", 4, rate, offset=.9)
             near[:(2 if talk else 4)*rate] = 0
@@ -499,11 +503,14 @@ def test_interrupts():
                     return voice + (samples-voice) * 10**(-5/20)
                 return clean
 
-            steps = [Second("speak", "A long answer", audio=reply, speech_done=False, controls=(update(mode),))]
+            setting = cleaned_setting(mode, "aec3") if mode == "cancelled" and rate == 24000 else update(mode)
+            if not verify:
+                setting = cleaned_setting(mode, False, echo_verify=False)
+            steps = [Second("speak", "A long answer", audio=reply, speech_done=False, controls=(setting,))]
             for i, block in enumerate(np.split(mic, 4)):
                 report = dict(type="sage.playback", reply_id="item_1", played_ms=800+i*1000,
                               at_sample=(i+2)*rate, queued_ms=4200-i*1000)
-                steps.append(Second(mic=block, speech_done=i == 3, controls=(report,)))
+                steps.append(Second(mic=block, speech_done=i == 3, controls=(report,) if reports else ()))
             with patch.object(EchoCanceller, "process", partial):
                 events = replay(Scenario(steps, assists="client"), endpoint, session_factory=GatedSession)
             done, = [e for e in events if e["type"] == "sage.reply.done"]
@@ -511,7 +518,18 @@ def test_interrupts():
             units = [e for e in events if e["type"] in ("unit", "sage.unit")]
             assert units[-1]["client_samples"] == [4*rate, 5*rate]
             print(endpoint, mode, talk, done)
-            if mode == "raw" and not talk:
+            changes = [e for e in events if e["type"] == "sage.input.echo_changed"]
+            if mode == "cancelled" and not talk and verify:
+                change, = changes
+                assert change["reason"] == "claim_failed" and change["evidence"]["hits"] == 3
+                assert all(u["evidence"]["echo_guard"] and not u["evidence"]["aec"] for u in units[1:4])
+                assert units[4]["evidence"]["aec"]
+                if rate == 24000:
+                    chunks = [e for e in events if e["type"] == "input_audio_buffer.cleaned"]
+                    assert chunks[0]["client_samples"][0] == 4*rate and chunks[-1]["client_samples"][1] == 5*rate
+            else:
+                assert not changes
+            if not talk and verify:
                 if leak:
                     evidence = [u["evidence"] for u in units[1:4]]
                     assert all(not e["near_end"] and e["echo_guard"] for e in evidence)
@@ -524,7 +542,7 @@ def test_interrupts():
                 evidence = done["evidence"]
                 assert evidence == units[done["last_seq"] - 1]["evidence"]
                 assert evidence["aec"] == (mode == "raw")
-                assert evidence["playing"] and evidence["playing_source"] == "report"
+                assert evidence["playing"] and evidence["playing_source"] == ("report" if reports else "estimate")
                 assert evidence["plain_ms"] >= 200 and evidence["plain_probability"] >= .9
                 assert evidence["speech_probability"] > 0 and not evidence["echo_guard"]
                 assert (evidence["raw_rms"] != evidence["clean_rms"]) == (mode == "raw")

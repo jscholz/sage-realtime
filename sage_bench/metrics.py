@@ -81,7 +81,8 @@ def summarize(events, lines, played):
         latency.append(min((t-line["end"] for t in first if line["end"] <= t < until), default=None))
     waiting_lines = sum(any(start <= line["start"] and line["end"] <= answers.get(cid, -1)
                             for cid, start in calls.items()) for line in lines)
-    return dict(replies=sum(n > 0 for n in played.values()), handovers=len(calls),
+    changes = [dict(event, time=t) for t, event in events if event["type"] == "echo_changed"]
+    return dict(echo_changes=changes, replies=sum(n > 0 for n in played.values()), handovers=len(calls),
                 waiting_lines=waiting_lines, false_interrupts=sum(c["false"] for c in cuts), cuts=cuts, cut_evidence=evidence,
                 barge_ins_caught=len(caught), barge_ins_attempted=len(attempts),
                 reply_completeness=complete, time_to_first_audio=latency, decision_latency=decisions,

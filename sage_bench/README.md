@@ -12,9 +12,13 @@ python -m sage_bench --scenario double_talk_barge --echo cancelled > result.json
 python -m sage_bench --scenario meeting_handover --llm-url http://localhost:8000/v1 --model default
 ```
 
-Sage needs sage.2 client assists. The default `cancelled` setting bypasses
-server AEC even when the simulated mic contains echo. Use `raw` to exercise
-server AEC on a server with echo cancellation available. The phone renders
+Sage needs sage.2 client assists. The simulated room still leaks the reply
+when the phone claims `cancelled`. With the `echo_verify` capability, run
+`--scenario echo_only --echo cancelled --no-playback-reports` to exercise
+verification using estimated playback. Omit `--no-playback-reports` to send
+reports. Inspect `false_interrupts` and the timed `echo_changes` list in the
+JSON result. Use `--scenario double_talk_barge` to check real interruptions,
+or `--echo raw` to start with server cancellation. The phone renders
 100 ms at a time, adds near-end speech, room reflections and noise, then sends
 the mic block. A clear drops queued audio. Reflections from already played
 samples continue. Playback reports use cumulative played time per reply and
@@ -183,6 +187,7 @@ Yield ordered dictionaries with a `type` and the following fields.
 | --- | --- |
 | audio | reply_id, pcm (mono int16 array) |
 | transcript | reply_id, delta |
+| echo_changed | from, to, reason, evidence |
 | done | reply_id, reason (completed/interrupted/cancelled), optional text, cause, evidence and source.call_id |
 | result | reply_id, call_id for early result attribution |
 | unit | client_samples (optional capture span) |

@@ -36,8 +36,11 @@ def server(event_type, optional=(), **fields):
 def schemas():
     settings = dict(assists=choices("server", "client"), speak=choices("always", "never", "when_addressed"),
                     units=BOOL, mute=BOOL, input={"oneOf": [
-                        obj(("cleaned_audio",), echo={"const": "cancelled"}, cleaned_audio={"const": False}),
-                        obj(("cleaned_audio",), echo={"const": "raw"}, cleaned_audio={"enum": [False, True, "linear", "aec3"]})]})
+                        obj(("cleaned_audio", "echo_verify"), echo={"const": "cancelled"}, echo_verify=BOOL,
+                            cleaned_audio={"const": False}),
+                        obj(("echo_verify",), echo={"const": "cancelled"}, echo_verify={"const": True},
+                            cleaned_audio={"enum": [True, "linear", "aec3"]}),
+                        obj(("cleaned_audio", "echo_verify"), echo={"const": "raw"}, echo_verify=BOOL, cleaned_audio={"enum": [False, True, "linear", "aec3"]})]})
     protocol = {"const": wire.PROTOCOL}
     metadata = obj(("reply_id", "command_id"), origin=choices("model", "handover"), utterance_id=NULLABLE,
                    reply_id=ID, command_id=ID)
@@ -103,6 +106,9 @@ def schemas():
         server(wire.SAGE_COMMAND, ("reason", "reply_id", "call_id", "utterance_id", "text"), id=ID, input_seq=COUNT,
                status=choices("queued", "applied", "covered", "admitted", "expired", "rejected", "cancelled"),
                reason=STRING, reply_id=ID, call_id=ID, utterance_id=NULLABLE, text=STRING),
+        server(wire.SAGE_INPUT_ECHO_CHANGED, **{"from": choices("cancelled")}, to=choices("raw"),
+               reason=choices("claim_failed"), evidence=obj(hits=SEQ, window_s=SEQ, raw_rms=seconds,
+                                                           coherence=probability, near_end={"const": False})),
         server(wire.SAGE_UNIT, evidence=evidence, input_seq=SEQ, n=SEQ, source=choices("audio", "filler", "text"), client_samples=SAMPLES,
                voice_measured=BOOL, voice_ms=COUNT, user_speaking=BOOL, utterance_id=NULLABLE, reply_id=NULLABLE,
                action=STRING, text=STRING, end_of_turn=BOOL, speech_done=BOOL, queued_audio_ms=COUNT, quiet=BOOL,
