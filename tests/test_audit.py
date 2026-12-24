@@ -46,7 +46,7 @@ async def hear(a, words=QUESTION):
 
 
 async def actions():
-    a, _ = await session("say short\nParis.", result_filter=str.upper)
+    a, _ = await session("say short\nParis.", checks=True, result_filter=str.upper)
     await hear(a)
     inject, = a.link.of("sage.inject")
     assert inject["content"] == "PARIS." and "correction_of" not in inject
@@ -365,7 +365,7 @@ async def executor_kinds():
         ("unknown", [], []),
     ):
         for mode, expected in (("separate", separate), ("merged", merged)):
-            a, _ = await session(mode=mode)
+            a, _ = await session(mode=mode, checks=True)
             turn = a.turns["u"]
             turn.text = QUESTION
             a.quiet = kind == "resume" or (mode == "merged" and kind in ("answer", "unknown"))

@@ -76,7 +76,7 @@ hello or Realtime URL still controls the turn-taking nudge.
   Session names override these defaults. Wake matching runs only with
   `speak: "when_addressed"`, which requires a hosted transcriber and at
   least one name. The demo page requests this mode when both are configured.
-  The page's careful-check switch overrides `check_thinking`.
+  The page's “Careful answer checks” switch enables careful checks or disables checks.
   Fast checks use request fields from `assist.fast_check`. Enable `early_handoff`
   only if speculative demo agent calls are safe.
 * The browser gets the reference agent. On `/v1/realtime` the caller
@@ -163,7 +163,8 @@ rather than running out. Per second of conversation the 4090 took a median of
 | `"batching": true` | Runs every conversation's language-model and speech-token steps for the same moment in one GPU call. With one conversation it takes the same path as without, bit for bit. |
 | `"bits": 8` (or `SAGE_BITS=8`) | Loads the language model in 8 bits: about 5 conversations on a 32 GB card instead of 3, and it fits a 24 GB card. The voice is very slightly less precise; listeners preferred 16-bit by a small margin in blind tests. |
 | `"max_conversations": N` (or `SAGE_MAX_CONVERSATIONS`) | The hard ceiling. It is set by memory, so measure it for your GPU and precision (each conversation holds about 2.2 GB, plus about 1.9 GB while working). |
-| `assist.check_thinking: true` | When the voice model has already answered and the supervisor would hand the question over, the second model checks the answer instead (silent if right, a short correction if not). With thinking it caught every wrong answer in a 60-question test, in about 1.4 s; without thinking it took about 0.4 s but let 7 of 30 wrong answers through (`bench/check_eval.py`). The page's "Careful answer checks" switch picks this per conversation. |
+| `assist.checks` | Defaults to off in `always` calls and on in `never` and `when_addressed` meetings. Set a boolean to override the mode default. |
+| `assist.check_thinking: true` | When checks are enabled, use careful checking. Set to false to use `assist.fast_check` options. |
 | `"admit_busy_max": 0.9` | Turns a new caller away when the GPU's measured load over the last 10 s, scaled up by one more conversation, would go over this share. |
 | `"admit_wait_max": 0.5` | Turns a new caller away when, in the last minute, a second of audio waited longer than this (in seconds) for the GPU. |
 | `"admit_memory_margin_gib": 1.0` | Turns a new caller away, the first one included, when the GPU memory peak of the last minute or two plus one more conversation would come within this margin of what this server can use. Memory held by other programs on the same GPU is subtracted. |

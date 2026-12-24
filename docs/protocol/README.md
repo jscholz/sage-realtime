@@ -226,7 +226,7 @@ they finish. Commands with ids receive one or more `sage.command` events.
 | `sage.quiet {on}` | `applied` |
 | `sage.inject {query, content, status?, utterance_id?, expires_ms?, call_id?, correction_of?}` | `queued` -> `admitted` (the model took it; it usually speaks it next) / `expired` (reason `superseded`: a newer utterance than `utterance_id` began; or `timeout`) / `cancelled` |
 | `response.create {sage: {held_id?}}` (a grant) | `applied` / `rejected` reason `stale_held` (that offer expired, was dropped or was already granted) / `rejected` reason `not_needed` (speak is `always` or no offer matches) |
-| `sage.cancel {target}` | stops an active reply by `reply_id`, revokes a queued command by id (target gets `cancelled`) or abandons an outstanding call by call id or hand-over id. With `speak="always"`, a call ID can also cancel a previous utterance’s result until admission. Returns `applied` or `rejected` with reason `not_queued` |
+| `sage.cancel {target}` | stops an active reply by `reply_id`, revokes a queued command by id (target gets `cancelled`) or abandons an outstanding call by call id or hand-over id. Returns `applied` or `rejected` with reason `not_queued` |
 
 Abandoning a dispatched hand-over by either ID sends its owner a
 `cancelled` outcome with the original hand-over ID and `call_id`.
@@ -284,9 +284,11 @@ are never swallowed. Without `utterance_id` a hand-over is never covered.
 - `unless_replied: true` (with `utterance_id`): at the step where the hand-over
   would go out, if a reply **to that utterance** started, the server does not
   hand over and answers `covered` with that `reply_id` (and the text so far).
-  The client classifies the reply: a real answer -> check it (and
-  `sage.inject` a correction if needed); a promise ("let me check") -> send
-  the hand-over again with `unless_replied_after: <that reply_id>` — covered
+  With checks enabled (the default for `never` and `when_addressed`), Assist
+  can check an answer and send a correction with `sage.inject`. In default
+  `always` calls, Assist accepts a completed answer without checking it and
+  retries after an interrupted or cancelled reply. In either mode a promise
+  ("let me check") can trigger a retry. Retries use `unless_replied_after: <that reply_id>` — covered
   only by a reply that starts after it. Always (with or without these flags)
   a hand-over is `covered` if the model has already delegated for the same
   utterance, checked atomically when it is applied. A reply that starts while

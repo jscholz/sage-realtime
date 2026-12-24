@@ -79,11 +79,11 @@ class ConfigTests(unittest.TestCase):
         from sage_realtime.server.app import Service, SessionDriver
         from sage_realtime.server.hosted import Reference
 
-        async def exercise(typed):
+        async def exercise(typed, checks=None, override=None):
             options = dict(extra_body={"provider": None}, min_p=.1, repetition_penalty=1,
                            chat_template_kwargs={"vendor": [True, "x"]}, stop=["end"])
             source = dict(llm=dict(model="fake"), supervisor=options, audit="merged",
-                          auditor=dict(options=options), check_thinking=False, fast_check={"seed": 1})
+                          auditor=dict(options=options), checks=checks, check_thinking=False, fast_check={"seed": 1})
             decider = Mock()
 
             def factory(config):
@@ -93,11 +93,15 @@ class ConfigTests(unittest.TestCase):
 
             service = Service(dict(voice="voice", assist=source), runtime=Mock(details={}),
                               store_factory=Mock(), reference_factory=factory)
-            driver = SessionDriver(service, AsyncMock(realtime=True), {}, "test")
+            driver = SessionDriver(service, AsyncMock(realtime=override is None), dict(checks=override), "test")
             try:
                 decider.assert_called_once_with(model="fake")
                 await driver.set_hosted(True, ())
                 assist = driver.hosted.assist
+                expected = checks if override is None else override
+                self.assertEqual(assist.checks, bool(expected))
+                await assist.handle(dict(type="session.updated", session=dict(sage=dict(speak="never"))))
+                self.assertEqual(assist.checks, expected is not False)
                 for actual in (assist.supervisor_options, assist.audit_options, assist.check_options):
                     self.assertEqual(actual, options)
                     self.assertIsInstance(actual["repetition_penalty"], int)
@@ -108,6 +112,9 @@ class ConfigTests(unittest.TestCase):
 
         for typed in (True, False):
             asyncio.run(exercise(typed))
+            for enabled in (True, False):
+                asyncio.run(exercise(typed, enabled))
+                asyncio.run(exercise(typed, enabled, not enabled))
 
     def test_legacy(self):
         from sage_realtime.config import resolve
@@ -172,7 +179,7 @@ class ConfigTests(unittest.TestCase):
             playback_grace_s=.5, playback_lead_s=.2))
         self.assertEqual(HostedConfig().model_dump(), dict(
             llm=None, whisper=None, supervisor=None, auditor=None, fast_check=None, names=(), audit="separate",
-            check_thinking=True, checks=None, early_cut_s=3., early_handoff=False, judged_address=False, attention_s=20., plain_grant_delay_s=1.))
+            check_thinking=True, checks=None, early_handoff=False, judged_address=False, attention_s=20., plain_grant_delay_s=1.))
         self.assertEqual(Decision().model_dump(), dict(decode="greedy", temperature=.7, top_k=100,
                                                       top_p=.8, listen_scale=1., listen_top_k=None))
         self.assertEqual(Whisper(model="tiny").model_dump(),

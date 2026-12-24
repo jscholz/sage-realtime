@@ -23,6 +23,15 @@ keys directly under `assist` produce a warning and are ignored.
   `auditor.options` and `llm.extra` pass provider fields through unchanged,
   including nested options such as `chat_template_kwargs`. Keep secrets in environment variables named by `api_key_env`.
 
+### Hosted answer checks
+
+Omit `assist.checks` or set it to `null` to follow the speech mode. Checks
+are off in `always` calls and on in `never` and `when_addressed` meetings.
+Use `true` or `false` to keep checks enabled or disabled across mode changes.
+`assist.check_thinking` selects careful or fast checking when checks are enabled.
+The demo's “Careful answer checks” switch explicitly enables careful checks
+or disables checks for the next conversation.
+
 ## Startup silence
 
 `prime_silence_units` is a nonnegative integer process setting. It defaults to

@@ -2,11 +2,12 @@
 import asyncio
 import json
 from collections import deque
+from math import ceil
 from types import SimpleNamespace
 
 import numpy as np
 
-from test_assist import Link, LLM, QUESTION, settle
+from test_assist import Link, LLM, QUESTION, STT, settle
 from test_assist_v2 import ASK, CLAIM, reply
 from test_audit import session, hear, tool
 from trace_harness import Second, Session, dialogue
@@ -21,8 +22,8 @@ class BargeSession(Session):
         return unit
 
 
-async def incident(words, age=3, onset_first=False, early_cut_s=3, ready=False):
-    now = 0
+async def incident(words, age=3, onset_first=False, dispatched=False, ready=False):
+    start = now = 37.147
     steps, logs, requests = deque(), [], []
     server = dialogue.Dialogue(BargeSession(SimpleNamespace(steps=steps, llm=None), ""), clock=lambda: now)
     result = asyncio.get_running_loop().create_future()
@@ -33,7 +34,7 @@ async def incident(words, age=3, onset_first=False, early_cut_s=3, ready=False):
 
     link, llm = Link(), LLM(["delegate", "leave"])
     a = Assist(link, decider=llm, agent=agent, voice_filter=False, clock=lambda: now, log=logs.append,
-               check_options={"temperature": 0}, early_cut_s=early_cut_s)
+               check_options={"temperature": 0})
     cursor = 0
 
     async def flush():
@@ -46,9 +47,6 @@ async def incident(words, age=3, onset_first=False, early_cut_s=3, ready=False):
                 _, events = server.enqueue_handover(cmd["event_id"], cmd["query"], cmd["utterance_id"], now + 12,
                                                      unless_replied=cmd.get("unless_replied", False),
                                                      after=cmd.get("unless_replied_after"))
-            elif cmd["type"] == "sage.cancel":
-                status, events = server.cancel_target(cmd["target"])
-                assert status == "applied"
             else:
                 assert cmd["type"] == "conversation.item.create"
                 item = cmd["item"]
@@ -72,14 +70,22 @@ async def incident(words, age=3, onset_first=False, early_cut_s=3, ready=False):
         return events
 
     await step(user_speaking=True)
-    await step("speak", "The answer")
-    for now in range(1, age):
-        await step("speak", " is")
-        if now == 2:
+    if dispatched:
+        await step()
+        await a.transcript(Transcript("utt_1", QUESTION))
+        await flush()
+        await step()
+        assert len(requests) == 1
+    await step("speak", "Let me look" if dispatched else "The answer")
+    for second in range(1, ceil(age)):
+        now = start + second
+        await step("speak", " into that" if dispatched else " is")
+        if not dispatched and second == min(2, ceil(age) - 1):
+            now = start + min(2, age - .1)
             await a.transcript(Transcript("utt_1", QUESTION))
             await flush()
             assert len(a.covered) == 1, logs
-    now = age
+    now = start + age
     cut = await step("barge", user_speaking=onset_first)
     assert any(e.get("cause") == "barge_in" for e in cut)
     if not onset_first:
@@ -89,31 +95,33 @@ async def incident(words, age=3, onset_first=False, early_cut_s=3, ready=False):
         if ready:
             result.set_result("Paris.")
             await flush()
-        now = age + 2.2
+        now = start + age + 2.2
         await step(user_speaking=True)
     new = server.utterance_id
-    await step()
+    events = await step("result", end_of_turn=True) if ready else await step()
     if words:
         await a.transcript(Transcript(new, words))
         await flush()
-    now = age + 10.8
+    now = start + age + 10.8
     if not ready:
         result.set_result("Paris.")
     await flush()
-    if age <= early_cut_s:
-        assert len(requests) == len(link.of("conversation.item.create")) == 1
-        assert requests[0].utterance_id == "utt_1"
-        assert a.turns["utt_1"].text == " ".join(filter(None, [QUESTION, words]))
+    assert len(requests) == len(link.of("conversation.item.create")) == 1
+    assert requests[0].utterance_id == "utt_1"
+    assert a.turns["utt_1"].text == QUESTION and a.current == new != "utt_1"
+    assert [c["latest"] for c in llm.contexts] == [QUESTION] + ([words] if words else [])
+    if not dispatched:
+        assert link.of("sage.handover")[-1]["unless_replied_after"] == next(
+            e["reply_id"] for e in cut if e["type"] == "sage.reply.done")
+    if not ready:
         events = await step("result", end_of_turn=True)
-        done, = [e for e in events if e["type"] == "sage.reply.done"]
-        assert done["text"] == "Paris." and done["reason"] == "completed"
-        assert done["source"] == dict(kind="result", call_id=requests[0].call_id)
-        assert next(e for e in events if e["type"] == "unit")["admitted"] == [
-            dict(kind="result", id=requests[0].call_id)]
-    else:
-        assert llm.contexts[-1]["latest"] == words and a.current == new
-        assert not server.pending and not server.ready
-    await step()
+    events.extend(await step())
+    done, = [e for e in events if e["type"] == "sage.reply.done"]
+    assert done["text"] == "Paris." and done["reason"] == "completed"
+    assert done["source"] == dict(kind="result", call_id=requests[0].call_id)
+    assert [item for e in events if e["type"] == "unit" for item in e.get("admitted", ())] == [
+        dict(kind="result", id=requests[0].call_id)]
+    assert not server.pending and not server.ready and not link.of("sage.cancel")
     assert not llm.checks and not link.of("sage.inject")
     assert not [e for e in logs if e["type"] in ("assist.check_started", "assist.error")], logs
 
@@ -128,20 +136,21 @@ async def policy():
         await a.handle(reply(text))
         await hear(a, ASK)
         assert not link.sent and not llm.checks
-    # The cut can race an open consultation. The next supervisor sees both parts,
-    # including a revision, and only the combined question gets handed over.
-    a = Assist(Link(), decider=LLM(["leave", "leave", "delegate"]), clock=lambda: 0)
-    await a.handle(dict(type="sage.utterance", utterance_id="u", started_seq=1))
+    a, _ = await session("say short\nParis.")
     await hear(a)
-    await a.handle(dict(type="sage.unit", input_seq=2, action="speak", utterance_id="u", reply_id="r"))
-    await a.handle(dict(reply("The capital"), reason="interrupted"))
+    assert not a.link.sent
+
+    # Changing modes must preserve the current utterance and its chunk prefix.
+    a = Assist(Link(), transcriber=STT("please"), supervisor=False)
+    await a.handle(dict(type="sage.utterance", utterance_id="u", started_seq=1))
+    await a.handle(dict(reply("Partial"), reason="interrupted"))
     await a.handle(dict(type="sage.utterance", utterance_id="v", started_seq=3))
-    for words in ("In English.", "In French."):
-        await a.transcript(Transcript("v", words))
-        await settle()
-        assert a.decider.contexts[-1]["latest"] == QUESTION + " " + words
-    hand, = a.link.sent
-    assert hand["query"] == QUESTION + " In French." and hand["unless_replied_after"] == "r"
+    await a.observe_settings(dict(speak="never"))
+    assert a.current == "v"
+    await a.transcript(Transcript("v", "In French"))
+    await a.observe_settings(dict(speak="always"))
+    await a._listen(a.turns["v"], b"", None)
+    assert a.turns["v"].text == "In French please"
 
     for mode in ("always", "never", "when_addressed"):
         llm = LLM(answer="Actually, tomorrow.")
@@ -182,13 +191,12 @@ async def policy():
 
 def test_one_answer():
     asyncio.run(policy())
-    for words in ("", "I can try to do that."):
-        asyncio.run(incident(words))
-    asyncio.run(incident("In the afternoon.", onset_first=True))
-    asyncio.run(incident("What time is it?", age=6))
-    asyncio.run(incident("What time is it?", age=6, ready=True))
-    asyncio.run(incident("What time is it?", age=6, onset_first=True))
-    asyncio.run(incident("What time is it?", early_cut_s=2))
+    for age in (2., 2.9, 3., 3.05, 3.1, 6., 12.):
+        for onset_first in (True, False):
+            for words in ("", "I can try to do that."):
+                asyncio.run(incident(words, age, onset_first))
+    asyncio.run(incident("Okay, thanks.", 4, onset_first=True, dispatched=True))
+    asyncio.run(incident("What time is it?", 6, ready=True))
 
 
 if __name__ == "__main__":

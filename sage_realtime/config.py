@@ -153,7 +153,6 @@ class HostedConfig(Settings):
     audit: Literal["separate", "merged", "shadow"] = "separate"
     check_thinking: bool = True
     checks: bool | None = None
-    early_cut_s: Level = 3.
     early_handoff: bool = False
     judged_address: bool = False
     attention_s: Level = 20.
@@ -340,6 +339,7 @@ class SessionConfig:
     record: bool = False
     max_seconds: Integer = ProcessConfig().max_session_seconds
     check_thinking: bool = True
+    checks: bool | None = None
     owner: Literal["server", "client"] = "server"
     capture_mode: Literal["cancelled", "raw"] = "cancelled"
     cleaned_audio: bool | Literal["linear", "aec3"] | None = None
@@ -366,5 +366,6 @@ class SessionConfig:
             voice=hello.get("voice") if hello.get("voice") in voices else default_voice,
             record=hello["record"] if isinstance(hello.get("record"), bool) else cfg.record_default,
             max_seconds=limit, names=tuple(wake_names(hello.get("names", assist.names))),
+            checks=hello["checks"] if isinstance(hello.get("checks"), bool) else assist.checks,
             check_thinking=hello["check_thinking"] if isinstance(hello.get("check_thinking"), bool) else assist.check_thinking,
         )

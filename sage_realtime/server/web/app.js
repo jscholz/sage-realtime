@@ -115,6 +115,7 @@ $('precision').addEventListener('change', async () => {
 async function poll() {
   try {
     health = await (await fetch('api/health', { cache: 'no-store' })).json();
+    if (stored().checkThink === undefined) $('checkThink').checked = health.checks ?? !!health.wake_names;
     if (health && health.max_conversations) $('load').textContent = `${health.conversations || 0} of ${health.max_conversations} in use` + (health.load && health.load.busy !== undefined ? ` · GPU ${Math.round(health.load.busy * 100)}% busy` : '');
     $('name').textContent = health.name; document.title = health.name;
     showPrecision();
@@ -306,7 +307,7 @@ async function start() {
     const silent = ctx.createGain(); silent.gain.value = 0;
     ctx.createMediaStreamSource(mic).connect(node).connect(silent).connect(ctx.destination);
     ws = openSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}${location.pathname.replace(/[^/]*$/, '')}ws`);
-    ws.onopen = () => ws.send(JSON.stringify({ type: 'hello', sage: { input: { echo: $('raw').checked ? 'raw' : 'cancelled' } }, speak: health?.wake_names ? 'when_addressed' : undefined, camera: !!cam, tail: $('tail').value || undefined, assist: $('nudge').checked ? undefined : 0, echo: $('echo').checked, barge: $('barge').checked, supervisor: $('supervisor').checked, check_thinking: $('checkThink').checked, record: $('record').checked, voice: $('voice').value || undefined,
+    ws.onopen = () => ws.send(JSON.stringify({ type: 'hello', sage: { input: { echo: $('raw').checked ? 'raw' : 'cancelled' } }, speak: health?.wake_names ? 'when_addressed' : undefined, camera: !!cam, tail: $('tail').value || undefined, assist: $('nudge').checked ? undefined : 0, echo: $('echo').checked, barge: $('barge').checked, supervisor: $('supervisor').checked, checks: $('checkThink').checked, check_thinking: true, record: $('record').checked, voice: $('voice').value || undefined,
       page: { agent: navigator.userAgent, rate: ctx.sampleRate, mic: (mic.getAudioTracks()[0] || {}).label, cam: cam ? (cam.getVideoTracks()[0] || {}).label : null,
               processing: { echoCancellation: !$('raw').checked && $('aec').checked, noiseSuppression: $('ns').checked, autoGainControl: $('agc').checked }, frame_every: Number($('frameEvery').value || 1) } }));
     ws.onmessage = onMessage;

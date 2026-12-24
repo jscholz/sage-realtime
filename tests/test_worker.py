@@ -132,7 +132,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(health.pop("worker"), service.snapshot().as_dict())
         self.assertEqual(set(health), {
             "ready", "busy", "busy_reason", "reloading", "memory", "precision_switch", "conversations",
-            "max_conversations", "name", "runtime", "camera", "backend", "limits", "wake_names", "voices",
+            "max_conversations", "name", "runtime", "camera", "backend", "limits", "wake_names", "checks", "voices",
             "voice", "load", "transcribes_listener", "supervisor", "assist_bias", "tail", "served", "up_seconds",
             "token_required",
         })
