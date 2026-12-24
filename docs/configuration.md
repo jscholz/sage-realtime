@@ -23,6 +23,38 @@ keys directly under `assist` produce a warning and are ignored.
   `auditor.options` and `llm.extra` pass provider fields through unchanged,
   including nested options such as `chat_template_kwargs`. Keep secrets in environment variables named by `api_key_env`.
 
+## Known model limits
+
+The speech model can produce unintelligible audio while the text stays correct.
+GPU call traces checked against the audio showed clear speech through the last
+word in replies under roughly 1,100–1,600 positions. Without a reset, speech
+broke down around 1,600–1,800 positions. One reply deteriorated as it went
+from 1,600 to 1,874. Another reset at 1,590 and spoke clearly again. The
+cache grows by about 29 positions per second (text conditioning plus about
+25 speech tokens). Carrying over unfinished speech could explain failures
+only 20–30 seconds into a later reply.
+
+Each new reply starts with an empty speech cache. A listen pause continues
+the reply only while the thinker keeps its turn open. Results and injections
+wait through that pause and any closing speech. If the inbox forces admission
+at its hold deadline, the engine ends the old reply before injection.
+
+Two process settings control restarts within a reply.
+
+- `speech_context_limit` defaults to 900 positions. Above it, a piece ending
+  in a period, exclamation mark, question mark or paragraph break flushes
+  buffered sound and resets the speech cache and vocoder. The reply ID stays
+  the same. Set this to 0 to disable both long-reply thresholds.
+- `speech_context_max` defaults to 1,400 positions. The engine restarts before
+  a unit whose budget would exceed this ceiling, reserving room for the full
+  closing tail. Allow enough space for a text condition and its speech.
+  Very small ceilings can truncate speech or fail to fit the condition.
+
+In recorded units, each speech chunk logs `speech_position` after generation,
+before any end-of-chunk reset. `speech_restart: true` marks a reset before
+that chunk for lack of room or after it at a boundary. Check audio across
+both kinds of restart on a GPU for lost words, gaps and changes in voice.
+
 ## Startup silence
 
 `prime_silence_units` is a nonnegative integer process setting. It defaults to

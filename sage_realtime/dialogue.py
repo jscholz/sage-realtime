@@ -642,6 +642,12 @@ class Dialogue:
         unit = yield from session.step_g(samples, frames=frames, results=results, text=text, playing=playing,
                                          hold=silent, ask=asked.query if asked else None, interrupt=cancel, **options)
         self._speech(unit, out, text is not None)
+        if self.reply and getattr(unit, "previous_reply_ended", False):
+            # The engine ended the previous turn before acting on this input.
+            out.append(self.finish("completed"))
+            self.granted = False
+            allowed = self.may_speak()
+            self.turn_text = ""
         admitted = self._admitted(unit, allowed, now, out)
         out.extend(self.expire_results(self.clock()))
         self._hold(unit, blocked, out)
