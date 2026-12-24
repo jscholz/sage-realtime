@@ -115,6 +115,7 @@ class SpeechContext(unittest.TestCase):
         return self.session.step(SILENCE, **kwargs)
 
     def test_long_reply(self):
+        self.session.policy = Policy(speech_context_limit=900, speech_context_keep=500)
         limit = self.session.policy.speech_context_limit
         for _ in range(120):
             log = self.step(" another word").speech[0]
