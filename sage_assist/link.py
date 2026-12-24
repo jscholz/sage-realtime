@@ -63,6 +63,12 @@ class RealtimeLink:
                 if "profile" in requested:
                     del requested["profile"]
                     requested["profile_set"] = True
+                # Input receipts include effective defaults the client may have omitted.
+                if "input" in requested and "input" in actual:
+                    audio = dict(requested["input"])
+                    if audio.get("echo") == "raw":
+                        audio.pop("echo_warmup_ms", None)
+                    requested["input"] = {**actual["input"], **audio}
                 if any(actual.get(k) != v for k, v in requested.items()):
                     raise ValueError(f"Settings refused: {updated}")
             link.settings = actual

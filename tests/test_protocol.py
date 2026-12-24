@@ -52,7 +52,9 @@ def test_nullable_fields():
     inject = dict(type="sage.inject", event_id="i", query="question", content="answer")
     grant = dict(type="response.create", event_id="r", sage=dict(held_id=None))
     message = dict(type="message", role=None, content=[dict(type="input_text", text="hello")])
+    reset = dict(type="sage.input.reset", event_id="reset")
     valid = [
+        reset, dict(reset, reason="route change"),
         dict(handover, utterance_id=None, unless_replied_after=None),
         dict(inject, utterance_id=None, call_id=None, correction_of=None),
         grant,
@@ -64,6 +66,7 @@ def test_nullable_fields():
                     dict(sage=dict(protocol=None, names=None))):
         valid.append(dict(type="session.update", session=session))
     invalid = [
+        dict(reset, event_id=None), dict(reset, reason=1),
         dict(handover, event_id=None), dict(handover, ttl_ms=None), dict(handover, unless_replied=None),
         dict(inject, expires_ms=None), dict(inject, status=None),
         dict(type="session.update", session=dict(sage=dict(profile=None))),

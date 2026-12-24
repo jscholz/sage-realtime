@@ -73,6 +73,13 @@
         "evidence": {
           "type": "object",
           "properties": {
+            "warmup": {
+              "type": "boolean"
+            },
+            "warmup_played_ms": {
+              "type": "number",
+              "minimum": 0
+            },
             "playout_offset_ms": {
               "type": "number"
             },
@@ -490,6 +497,13 @@
             "evidence": {
               "type": "object",
               "properties": {
+                "warmup": {
+                  "type": "boolean"
+                },
+                "warmup_played_ms": {
+                  "type": "number",
+                  "minimum": 0
+                },
                 "playout_offset_ms": {
                   "type": "number"
                 },
@@ -852,6 +866,53 @@
             "sage": {
               "type": "object",
               "properties": {
+                "input": {
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "echo_warmup_ms": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 60000
+                        },
+                        "echo": {
+                          "const": "cancelled"
+                        },
+                        "cleaned_audio": {
+                          "const": false
+                        }
+                      },
+                      "required": [
+                        "echo"
+                      ]
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "echo_warmup_ms": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 60000
+                        },
+                        "echo": {
+                          "const": "raw"
+                        },
+                        "cleaned_audio": {
+                          "enum": [
+                            false,
+                            true,
+                            "linear",
+                            "aec3"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "echo"
+                      ]
+                    }
+                  ]
+                },
                 "protocol": {
                   "const": "sage.2"
                 },
@@ -988,6 +1049,11 @@
                     {
                       "type": "object",
                       "properties": {
+                        "echo_warmup_ms": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 60000
+                        },
                         "echo": {
                           "const": "cancelled"
                         },
@@ -1002,6 +1068,11 @@
                     {
                       "type": "object",
                       "properties": {
+                        "echo_warmup_ms": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 60000
+                        },
                         "echo": {
                           "const": "raw"
                         },

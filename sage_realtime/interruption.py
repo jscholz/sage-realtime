@@ -6,6 +6,11 @@ import numpy as np
 from .config import Policy
 
 
+def playback_deadline(previous, now, lead, duration):
+    """Apply device lead only when starting an empty output queue."""
+    return (previous if previous > now else now + lead) + duration
+
+
 @dataclass(frozen=True)
 class PlaybackState:
     playing: bool | None = None
@@ -34,9 +39,11 @@ class InterruptionPolicy:
         return play_until > 0 and now < play_until + self.policy.playback_grace_s
 
     def prepare(self, samples, levels, playing):
-        """Resolve deferred scoring once. Only confirmed residuals bypass VAD as silence."""
+        """Resolve deferred scoring once. Silence warm-up and confirmed residuals before VAD."""
         if callable(levels):
             levels = levels(playing)
+        if levels and levels.get("warmup"):
+            return np.zeros_like(samples), levels, False
         near_end = levels.get("near_end") if playing and levels else None
         if near_end is False:
             samples = np.zeros_like(samples)

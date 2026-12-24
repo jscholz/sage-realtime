@@ -9,7 +9,7 @@ from uuid import uuid4
 
 import numpy as np
 
-from sage_protocol.events import CAPABILITIES, ECHO_CAPABILITIES, HOSTED_CAPABILITY, PROTOCOL
+from sage_protocol.events import CAPABILITIES, ECHO_CAPABILITIES, HOSTED_CAPABILITY, PROTOCOL, SAGE_INPUT_RESET
 
 from .. import echo
 from ..config import ProcessConfig, query_options
@@ -35,7 +35,8 @@ def capabilities(service) -> list[str]:
 
 def _sage_view(service, max_seconds: int | None = None) -> dict:
     cfg = ProcessConfig.model_validate(service.cfg)
-    return dict(protocol=PROTOCOL, assists=["server", "client"], capabilities=capabilities(service), max_session_seconds=max_seconds or cfg.max_session_seconds, idle_seconds=cfg.idle_seconds)
+    return dict(protocol=PROTOCOL, input=dict(echo="cancelled", echo_warmup_ms=cfg.echo_warmup_ms),
+                assists=["server", "client"], capabilities=capabilities(service), max_session_seconds=max_seconds or cfg.max_session_seconds, idle_seconds=cfg.idle_seconds)
 
 
 def _created(service):
@@ -317,7 +318,13 @@ class RealtimeConversation(RealtimeEvents):
                         self.pending_owner = True
                     await self.driver.queue.put(dict(type="settings", options=options, event_id=m.get("event_id")))
                 elif kind in ("response.cancel", "response.create") or kind.startswith("sage."):
-                    await self.driver.queue.put(dict(command(m), received=received))
+                    message = dict(command(m), received=received)
+                    # A reset must precede conditioning any subsequent queued capture.
+                    if kind == SAGE_INPUT_RESET:
+                        message["_ready"] = asyncio.Event()
+                    await self.driver.queue.put(message)
+                    if ready := message.get("_ready"):
+                        await ready.wait()
                 elif kind in ("conversation.item.truncate", "input_audio_buffer.commit", "input_audio_buffer.clear"):
                     self.driver.trace.event("realtime", dict(type=kind))
                 # anything else: ignored, as the protocol asks

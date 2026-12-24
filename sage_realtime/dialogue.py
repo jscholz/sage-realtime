@@ -23,7 +23,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from .config import Policy
-from .interruption import InterruptionPolicy, PlaybackState
+from .interruption import InterruptionPolicy, PlaybackState, playback_deadline
 from .results import ReadyResult
 
 OPENERS = "'\"([{‘“-/"
@@ -691,7 +691,8 @@ class Dialogue:
                         gate=unit.gate, evidence=evidence, speech=unit.speech, quiet=self.quiet, forced=unit.forced))
         if unit.audio is not None and unit.audio.size:
             now = self.clock()
-            self.play_until = (self.play_until if self.play_until > now else now + self.policy.playback_lead_s) + unit.audio.size / 24000
+            self.play_until = playback_deadline(self.play_until, now, self.policy.playback_lead_s,
+                                                unit.audio.size / 24000)
             out.append(dict(type="audio", reply_id=rid, epoch=self.epoch, seconds=round(unit.audio.size / 24000, 3), samples=unit.audio))
         if unit.query:
             # Consume the exact request sent to the model before expiring other wants.

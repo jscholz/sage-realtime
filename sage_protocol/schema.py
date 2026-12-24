@@ -36,8 +36,10 @@ def server(event_type, optional=(), **fields):
 def schemas():
     settings = dict(assists=choices("server", "client"), speak=choices("always", "never", "when_addressed"),
                     units=BOOL, mute=BOOL, input={"oneOf": [
-                        obj(("cleaned_audio",), echo={"const": "cancelled"}, cleaned_audio={"const": False}),
-                        obj(("cleaned_audio",), echo={"const": "raw"}, cleaned_audio={"enum": [False, True, "linear", "aec3"]})]})
+                        obj(("cleaned_audio", "echo_warmup_ms"), echo_warmup_ms=dict(COUNT, maximum=60000),
+                            echo={"const": "cancelled"}, cleaned_audio={"const": False}),
+                        obj(("cleaned_audio", "echo_warmup_ms"), echo_warmup_ms=dict(COUNT, maximum=60000),
+                            echo={"const": "raw"}, cleaned_audio={"enum": [False, True, "linear", "aec3"]})]})
     protocol = {"const": wire.PROTOCOL}
     metadata = obj(("reply_id", "command_id"), origin=choices("model", "handover"), utterance_id=NULLABLE,
                    reply_id=ID, command_id=ID)
@@ -73,6 +75,7 @@ def schemas():
         client(wire.INPUT_AUDIO_BUFFER_COMMIT, ("event_id",)),
         client(wire.INPUT_AUDIO_BUFFER_CLEAR, ("event_id",)),
         client(wire.INPUT_AUDIO_BUFFER_APPEND, ("event_id",), audio=STRING),
+        client(wire.SAGE_INPUT_RESET, ("reason",), reason=STRING),
         client(wire.SAGE_PLAYBACK, ("event_id", "queued_ms"), reply_id=ID, at_sample=COUNT,
                played_ms=seconds, queued_ms=seconds),
         client(wire.SAGE_HANDOVER, ("utterance_id", "unless_replied", "unless_replied_after", "ttl_ms"),
@@ -90,7 +93,7 @@ def schemas():
                         profile=profile, names=dict(type=["array", "null"], items=STRING), **settings))),
     ]
     probability = dict(type="number", minimum=0, maximum=1)
-    detector = dict(playout_offset_ms=dict(type="number"), playout_offset_reports=COUNT,
+    detector = dict(warmup=BOOL, warmup_played_ms=seconds, playout_offset_ms=dict(type="number"), playout_offset_reports=COUNT,
                     echo_delay_ms=dict(type=["number", "null"]), echo_delay_confidence=probability,
                     render_rms=seconds, echo_fraction=probability, phase_peak=probability, near_end=BOOL,
                     coherence=probability, predicted_residual_rms=seconds, margin_db=dict(type="number"),
@@ -122,7 +125,7 @@ def schemas():
         server(wire.SAGE_CONTEXT_TRIMMED, dropped_items=COUNT, kept_items=COUNT, kept_tokens=COUNT),
         server(wire.SAGE_IDLE_WARNING, seconds_left=COUNT),
         server(wire.SAGE_SESSION_ENDING, reason=choices("idle", "max_seconds")),
-        server(wire.SESSION_CREATED, session=obj(sage=obj(protocol=protocol, capabilities=dict(type="array", items=ID),
+        server(wire.SESSION_CREATED, session=obj(sage=obj(("input",), input=settings["input"], protocol=protocol, capabilities=dict(type="array", items=ID),
                assists={"const": ["server", "client"]}, max_session_seconds=COUNT, idle_seconds=COUNT))),
         server(wire.SESSION_UPDATED, ("event_id",), event_id=ID, session=obj(
                audio=obj(input=obj(turn_detection=obj(interrupt_response=BOOL))),

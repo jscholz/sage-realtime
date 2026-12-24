@@ -8,7 +8,7 @@ import numpy as np
 
 from . import echo
 from .config import Policy
-from .interruption import PlaybackState
+from .interruption import PlaybackState, playback_deadline
 
 Levels = dict | Callable[[bool], dict]
 AEC3_DELAY = 224  # native latency at 24 kHz
@@ -35,13 +35,127 @@ class Resampler:
         return out.astype(np.float32)
 
 
+class Warmup:
+    """Track playout in ms, excluding idle gaps, queued audio and discarded tails."""
+
+    def __init__(self, policy):
+        # Mutations are serialized by InputConditioner.lock on the capture loop.
+        self.duration = policy.echo_warmup_ms
+        self.lead = policy.playback_lead_s
+        self.report_time = None
+        self.grace = policy.playback_grace_s * 1000
+        self.before = 0   # played before the current reply, for relative reports
+        self.sent = 0     # cumulative reference duration less flushed samples
+        self.until = 0    # snapshot of Dialogue.play_until in ms
+        self.previous = self.baseline = 0
+        self.complete = False
+        self.flushed_ms = None
+        self.last_progress = None
+
+    def played(self, playback, now):
+        estimate = max(self.before, self.sent - max(0, self.until - now))
+        if not playback.report:
+            return estimate
+        confirmed = min(self.sent, self.before + playback.report["played_ms"])
+        if playback.playing is not None:
+            return confirmed
+        # A stalled client's queue may lag the send clock by many seconds.
+        limit = confirmed + max(0, now - self.report_time)
+        return max(confirmed, min(estimate, limit))
+
+    def feed(self, playback, now, reply_id, duration, play_until):
+        if reply_id != playback.reply_id:
+            self.before = self.played(playback, now)
+            if playback.report:
+                self.sent = self.before
+        self.until = play_until * 1000
+        self.sent += duration
+
+    def flush(self, playback, now):
+        total = self.played(playback, now)
+        if playback.reply_id:
+            self.flushed_ms = total - self.before
+        self.last_progress = None
+        self.previous = self.before = self.sent = total
+        self.until = 0
+
+    def final_report(self, played_ms):
+        # Playback accepts one final report for the discarded reply, even
+        # after a new reply starts. Correct only that reply's contribution.
+        if self.flushed_ms is not None:
+            delta = played_ms - self.flushed_ms
+            self.before += delta
+            self.sent += delta
+            self.previous = max(self.baseline, self.previous + delta)
+            self.flushed_ms = None
+
+    def reset(self, playback, now):
+        self.last_progress = None
+        self.flushed_ms = None
+        self.baseline = self.previous = self.played(playback, now)
+        self.complete = False
+
+    def second(self, playback, now, end, levels):
+        # Protect the entire second that crosses the threshold. A final report
+        # can already say "drained" when that second reaches the model.
+        if self.complete:
+            return levels
+        start = self.previous
+        self.previous = self.played(playback, now)
+        report = playback.report
+        drained = bool(report and not report["queued_ms"]
+                       and report["played_ms"] >= playback.length * 1000 / playback.rate)
+        if not report:
+            # A gap between capture seconds may contain the entire reply.
+            start = max(start, self.played(playback, now - 1000))
+        grace = False
+        if playback.playing is not None:
+            at = report["at_sample"]
+            if self.previous > start:
+                self.last_progress = at
+            if at <= end - playback.rate or self.previous < start:
+                start = self.previous
+            # A confirmed drain needs only the overlapping second.
+            grace = (not drained and self.last_progress is not None
+                     and end - self.last_progress < self.grace * playback.rate / 1000)
+        overlap = self.previous > start or grace
+        elapsed = round(max(0, start - self.baseline), 3)
+        self.complete = elapsed >= self.duration
+        complete = self.complete
+
+        # Only this second's snapshot crosses to the model worker.
+        def resolve(playing):
+            if complete:
+                return dict(levels, warmup=False, warmup_played_ms=elapsed)
+            if overlap or (playing and not drained):
+                return dict(levels, warmup=True, warmup_played_ms=elapsed, near_end=False)
+            return levels
+        return resolve
+
+
 class InputConditioner(ABC):
     """Append returns capture-rate audio for observers and labeled cleaned events.
     Drain seconds after each append. Raw evidence resolves at consumption time,
     when the driver knows whether the reply was actually playing.
     """
 
+    @property
+    def echo_warmup_ms(self):
+        return self.warmup.duration if self.warmup else 0
+
+    def _now(self, remaining=0):
+        if self.clock:
+            return self.clock() * 1000 - remaining * 1000 / self.rate
+        return (self.playback.client_cursor - remaining) * 1000 / self.rate
+
+    async def reset_input(self):
+        async with self.lock:
+            if self.warmup:
+                self.warmup.reset(self.playback, self._now())
+
     def __init__(self, playback):
+        self.warmup = None
+        self.clock = None
         self.lock = asyncio.Lock()
         self.playback = playback
         self.rate = playback.rate
@@ -64,6 +178,10 @@ class InputConditioner(ABC):
             async with self.lock:
                 clean, self.clean_mic = self.clean_mic[:self.rate], self.clean_mic[self.rate:]
                 levels = self._levels(clean)
+                if self.echo_warmup_ms:
+                    remaining = self.clean_mic.size
+                    end = self.playback.client_cursor - remaining
+                    levels = self.warmup.second(self.playback, self._now(remaining), end, levels)
             if self.resample:
                 clean = np.clip(self.resample(clean), -1, 1)
             yield clean, levels
@@ -72,13 +190,26 @@ class InputConditioner(ABC):
     def _levels(self, clean):
         """Return evidence or a callable accepting the playback decision."""
 
-    async def feed_reply(self, reply_id: str, samples: np.ndarray, rate=24000) -> None:
+    async def feed_reply(self, reply_id: str, samples: np.ndarray, rate=24000, *, play_until=None) -> None:
         async with self.lock:
+            if self.echo_warmup_ms:
+                now = self._now()
+                duration = len(samples) / rate
+                if play_until is None:
+                    # Standalone conditioners have no Dialogue or output queue.
+                    play_until = playback_deadline(self.warmup.until / 1000, now / 1000, self.warmup.lead, duration)
+                self.warmup.feed(self.playback, now, reply_id, duration * 1000, play_until)
             self.playback.feed_reference(reply_id, samples, rate)
 
     async def note_playback(self, report: dict) -> bool:
         async with self.lock:
-            return self.playback.note_playback(report)
+            accepted = self.playback.note_playback(report)
+            if accepted and self.echo_warmup_ms:
+                if report["reply_id"] == self.playback.reply_id:
+                    self.warmup.report_time = self._now()
+                else:
+                    self.warmup.final_report(report["played_ms"])
+            return accepted
 
     async def snapshot(self) -> PlaybackState:
         async with self.lock:
@@ -87,6 +218,8 @@ class InputConditioner(ABC):
 
     async def flush(self) -> None:
         async with self.lock:
+            if self.echo_warmup_ms:
+                self.warmup.flush(self.playback, self._now())
             self.playback.flush()
 
     async def close(self) -> list[dict]:
@@ -94,8 +227,9 @@ class InputConditioner(ABC):
 
 
 class PassthroughConditioner(InputConditioner):
-    def __init__(self, rate):
+    def __init__(self, rate, policy=Policy()):
         super().__init__(echo.Playback(rate))
+        self.warmup = Warmup(policy)
 
     def _capture(self, pcm, events):
         start = self.playback.cursor
@@ -193,9 +327,25 @@ class ServerEchoConditioner(InputConditioner):
         return clean, original
 
 
-def input_conditioner(rate, mode, cleaned_audio=None, policy=Policy()) -> InputConditioner:
+def supported_input(audio, *, realtime):
+    if not isinstance(audio, dict) or audio.keys() - {"echo", "cleaned_audio", "echo_warmup_ms"}:
+        return False
+    duration = audio.get("echo_warmup_ms", 0)
+    if type(duration) is not int or not 0 <= duration <= 60000:
+        return False
+    stream = audio.get("cleaned_audio", False)
+    if not isinstance(stream, bool) and stream not in ("linear", "aec3"):
+        return False
+    if audio.get("echo") == "cancelled":
+        return not stream
+    return audio.get("echo") == "raw" and (not stream or realtime) and echo.available()
+
+
+def input_conditioner(rate, mode, cleaned_audio=None, policy=Policy(), *, echo_warmup_ms=None) -> InputConditioner:
     if mode == "raw":
         return ServerEchoConditioner(rate, cleaned_audio, policy)
     if mode == "cancelled":
-        return PassthroughConditioner(rate)
+        if echo_warmup_ms is not None:
+            policy = Policy(**dict(policy.model_dump(), echo_warmup_ms=echo_warmup_ms))
+        return PassthroughConditioner(rate, policy)
     raise ValueError("Unknown capture mode")
