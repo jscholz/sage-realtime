@@ -63,6 +63,34 @@ async def room(rate, delay, gain, reports):
     assert rms(observed) < .3*rms(part)
 
 
+async def verification_limits():
+    rate = 16000
+    ref = speech("charcoal", 2, rate)
+    # A coherent level jump isolates the margin check even when the
+    # double-talk detector continues to classify the signal as echo.
+    for gain, policy, expected in (
+        (.12, Policy(), (False, False)),
+        (.12, Policy(echo_verify_min_rms=.005), (True, False)),
+        (.3, Policy(), (True, False)),
+        (.3, Policy(echo_verify_margin_db=9), (True, True)),
+    ):
+        c = input_conditioner(rate, "cancelled", policy=policy)
+        await c.feed_reply("one", ref, rate)
+        for part, scale, silence in zip(np.split(ref, 2), (gain, .7), expected):
+            mic = part * scale
+            await c.append(mic)
+            x, levels = await anext(c.seconds())
+            audio, evidence, near = InterruptionPolicy(policy).prepare(x, levels, True)
+            assert abs(evidence["estimated_echo_rms"] - gain*rms(part)) < 1e-5
+            assert abs(evidence["mic_margin_db"] - 20*np.log10(scale/gain)) < .01
+            if silence:
+                assert near is False and not audio.any()
+            else:
+                assert near is None
+                np.testing.assert_array_equal(audio, mic)
+        assert len(c.hits) == (sum(expected) if gain == .3 else 0)
+
+
 async def window():
     rate = 24000
     policy = Policy(echo_verify_hits=2, echo_verify_window_s=3)
@@ -156,6 +184,7 @@ async def cost(rate):
 
 
 def test_verify():
+    asyncio.run(verification_limits())
     asyncio.run(window())
     asyncio.run(fragmented_switch())
     for rate in (16000, 24000):

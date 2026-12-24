@@ -90,6 +90,8 @@ class Policy(Settings):
     echo_verify_replies: Annotated[Integer, Field(gt=0)] = 2
     echo_verify_hits: Annotated[Integer, Field(gt=0)] = 3
     echo_verify_window_s: Annotated[Integer, Field(gt=0)] = 15
+    echo_verify_min_rms: Level = .01
+    echo_verify_margin_db: Level = 6.
     echo_verify_rms: Level = .015
     echo_verify_coherence: Probability = .45
     aec_search_rms: Level = .006

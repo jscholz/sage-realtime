@@ -53,7 +53,12 @@ Unit evidence keeps `aec:false` and equal `raw_rms` and `clean_rms`.
 A quiet mic, silent reference or unknown acoustic delay leaves the usual
 cancelled-mode gating and evidence unchanged. During playback with usable
 evidence, the server adds the raw-mode detector fields. The detector's
-residual estimates describe background AEC3 output. A `near_end:false`
+residual estimates describe background AEC3 output. During verification,
+`estimated_echo_rms` estimates echo at the mic from aligned reply power and
+the learned acoustic path. `mic_margin_db` measures how far the mic level
+is above that estimate. If the estimate is below 0.01 RMS or the margin
+exceeds 6 dB (defaults), an echo-only classification leaves `near_end`
+absent and normal cancelled-mode gating applies. A `near_end:false`
 second becomes silence before VAD and model input, with `echo_guard:true`.
 A `near_end:true` second keeps the usual cancelled-input RMS floor, echo
 guard and minimum speech duration. Raw-mode thresholds apply after the switch.
@@ -72,8 +77,10 @@ The event includes the triggering detector evidence and the count and window.
     "echo_delay_confidence": 1.0,
     "echo_delay_ms": 100.0,
     "echo_fraction": 1.0,
+    "estimated_echo_rms": 0.032806,
     "hits": 3,
     "margin_db": 0.0,
+    "mic_margin_db": 0.0,
     "near_end": false,
     "phase_peak": 1.0,
     "predicted_residual_rms": 0.032802,

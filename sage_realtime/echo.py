@@ -110,10 +110,11 @@ class DoubleTalk:
     def __init__(self, policy=Policy()):
         self.policy = policy
         self.loss = None
+        self.mic_loss = None
         self.tail = 0.
         self.speech_level = 0.     # clean level of the previous second if it was near-end speech, else 0
 
-    def score(self, coherence, peak, mic, render, residual, next_tail, *, unknown_power=None):
+    def score(self, coherence, peak, mic, render, residual, next_tail, *, unknown_power=None, observe=False):
         p = self.policy
         cold = self.loss is None
         quiet = unknown_power is None and render[0] < p.near_quiet_rms**2
@@ -139,10 +140,24 @@ class DoubleTalk:
         if not near and self.speech_level and clean >= max(p.near_continuity_rms, p.near_continuity_ratio * self.speech_level):
             near = True
         self.speech_level = clean if near else 0.
+        mic_loss = self.mic_loss
         if not quiet and unknown_power is None and coherence >= (p.near_cold_train_coherence if cold else p.near_train_coherence):
             observed = residual / np.maximum(render, p.near_train_rms**2)
             self.loss = observed if cold else .7 * self.loss + .3 * observed
-        return dict(coherence=round(coherence, 4), echo_fraction=round(coherence, 4),
+            if observe:
+                # The AEC residual trains loss, but verification passes raw mic
+                # audio. Learn its full-band power ratio on the same frames.
+                ratio = mic[0] / max(render[0], p.near_train_rms**2)
+                self.mic_loss = ratio if mic_loss is None else .7 * mic_loss + .3 * ratio
+        extra = {}
+        if observe:
+            # Use the previous path estimate so a new voice cannot raise its
+            # own veto threshold. Bootstrap only on a trainable second.
+            gain = self.mic_loss if mic_loss is None else mic_loss
+            power = gain * render[0] if gain is not None else 0.
+            margin = 10 * np.log10(max(mic[0], 1e-12) / max(power, 1e-12))
+            extra.update(estimated_echo_rms=float(np.sqrt(power)), mic_margin_db=float(margin))
+        return dict(**extra, coherence=round(coherence, 4), echo_fraction=round(coherence, 4),
                     phase_peak=round(peak, 4), near_end=bool(near),
                     residual_band=("full", "80-300", "300-600")[band],
                     predicted_residual_rms=round(float(np.sqrt(predicted[band])), 6),
@@ -494,7 +509,8 @@ class EchoCanceller(Playback):
         def resolve(playing):
             if not playing:
                 return passthrough if observe else base
-            return dict(**base, render_rms=render_rms, **detector.score(*measurements, unknown_power=unknown_power))
+            return dict(**base, render_rms=render_rms, **detector.score(
+                *measurements, unknown_power=unknown_power, observe=observe))
 
         return resolve
 

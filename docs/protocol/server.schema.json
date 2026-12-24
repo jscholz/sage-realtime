@@ -187,6 +187,13 @@
             "margin_db": {
               "type": "number"
             },
+            "estimated_echo_rms": {
+              "type": "number",
+              "minimum": 0
+            },
+            "mic_margin_db": {
+              "type": "number"
+            },
             "residual_band": {
               "enum": [
                 "full",
@@ -602,6 +609,13 @@
                   "minimum": 0
                 },
                 "margin_db": {
+                  "type": "number"
+                },
+                "estimated_echo_rms": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "mic_margin_db": {
                   "type": "number"
                 },
                 "residual_band": {

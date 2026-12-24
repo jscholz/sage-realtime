@@ -242,10 +242,19 @@ class VerifyingConditioner(ServerEchoConditioner):
         def resolve(playing):
             evidence = score(playing)
             p = self.playback.policy
+            if evidence.get("near_end") is False and not (
+                    evidence.get("echo_delay_confidence")
+                    and evidence["estimated_echo_rms"] >= p.echo_verify_min_rms
+                    and evidence["mic_margin_db"] <= p.echo_verify_margin_db):
+                # No veto. Leave the cancelled-mode barge thresholds in force.
+                del evidence["near_end"]
+            if "estimated_echo_rms" in evidence:
+                evidence["estimated_echo_rms"] = round(evidence["estimated_echo_rms"], 6)
+                evidence["mic_margin_db"] = round(evidence["mic_margin_db"], 2)
             # Per session, the driver resolves one second at a time and drains
             # events before resolving the next, even with queued Realtime audio.
             if (self.observing and not self.events and reply_id and playing
-                    and evidence.get("echo_delay_confidence") and evidence.get("near_end") is False
+                    and evidence.get("near_end") is False
                     and evidence["raw_rms"] >= p.echo_verify_rms
                     and evidence["coherence"] >= p.echo_verify_coherence):
                 while self.hits and self.hits[0][0] <= end - p.echo_verify_window_s * self.rate:

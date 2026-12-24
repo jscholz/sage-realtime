@@ -95,6 +95,7 @@ def schemas():
                     echo_delay_ms=dict(type=["number", "null"]), echo_delay_confidence=probability,
                     render_rms=seconds, echo_fraction=probability, phase_peak=probability, near_end=BOOL,
                     coherence=probability, predicted_residual_rms=seconds, margin_db=dict(type="number"),
+                    estimated_echo_rms=seconds, mic_margin_db=dict(type="number"),
                     residual_band=choices("full", "80-300", "300-600"))
     evidence = obj(tuple(detector), **detector,
                    raw_rms=seconds, clean_rms=seconds, speech_probability=probability,
