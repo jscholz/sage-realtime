@@ -38,8 +38,6 @@ def schemas():
                     units=BOOL, mute=BOOL, input={"oneOf": [
                         obj(("cleaned_audio", "echo_verify"), echo={"const": "cancelled"}, echo_verify=BOOL,
                             cleaned_audio={"const": False}),
-                        obj(("echo_verify",), echo={"const": "cancelled"}, echo_verify={"const": True},
-                            cleaned_audio={"enum": [True, "linear", "aec3"]}),
                         obj(("cleaned_audio", "echo_verify"), echo={"const": "raw"}, echo_verify=BOOL, cleaned_audio={"enum": [False, True, "linear", "aec3"]})]})
     protocol = {"const": wire.PROTOCOL}
     metadata = obj(("reply_id", "command_id"), origin=choices("model", "handover"), utterance_id=NULLABLE,

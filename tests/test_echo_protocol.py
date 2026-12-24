@@ -22,7 +22,7 @@ def update(mode, **extra):
 
 def test_settings():
     for available in [True, False]:
-        steps = [Second(controls=(update("unknown"), update("raw"))),
+        steps = [Second(controls=(update("unknown"), cleaned_setting("raw", False, echo_verify=False))),
                  Second(controls=(update("cancelled", mute=True), dict(type="session.update", session=dict(sage={}))))]
         with patch("sage_realtime.echo.available", return_value=available):
             events = replay(Scenario(steps, assists="client"), "/v1/realtime")
@@ -33,6 +33,8 @@ def test_settings():
         settings = [e["session"]["sage"] for e in events if e["type"] == "session.updated"]
         assert settings[0]["input"]["echo"] == "cancelled"
         assert settings[-1]["input"]["echo"] == ("raw" if available else "cancelled")
+        if available:
+            assert "echo_verify" not in settings[-1]["input"]
         assert not settings[-1]["mute"]
         assert [e["error"]["code"] for e in events if e["type"] == "error"] == ["unsupported_sage_setting"]*(3-available)
 
@@ -50,7 +52,7 @@ def test_cleaned_audio():
     unit = np.zeros(24001, np.float32)
     steps = [
         Second("speak", "Done", end_of_turn=True, audio=(.1,) * 2400, mic=unit,
-               controls=(cleaned_setting("cancelled", echo_verify=False), cleaned_setting(enabled=1), cleaned_setting())),
+               controls=(cleaned_setting("cancelled"), cleaned_setting(enabled=1), cleaned_setting())),
         Second(mic=unit, controls=(dict(type="mute", on=True), cleaned_setting(enabled=False))),
         Second(mic=unit, controls=(dict(type="quiet", on=True), dict(type="frames.clear"))),
     ]
@@ -290,10 +292,24 @@ def test_reports():
 
 def test_native_failure():
     steps = [Second(controls=(update("raw"), dict(type="session.update", session=dict(sage={}))))]
-    with patch("sage_realtime.echo.EchoCanceller.__init__", side_effect=RuntimeError("native failure")):
+    with (patch("sage_realtime.echo.EchoCanceller.__init__", side_effect=RuntimeError("native failure")),
+          patch("sage_realtime.conditioning.logger") as logger):
         events = replay(Scenario(steps, assists="client"), "/v1/realtime")
     assert [e["error"]["code"] for e in events if e["type"] == "error"] == ["unsupported_sage_setting"]
-    assert [e["session"]["sage"]["input"]["echo"] for e in events if e["type"] == "session.updated"][-1] == "cancelled"
+    logger.warning.assert_called_once()
+    assert "echo_verify" not in events[0]["session"]["sage"]["capabilities"]
+    assert all(e["session"]["sage"]["input"] == dict(echo="cancelled", echo_verify=False)
+               for e in events if e["type"] == "session.updated")
+
+    for path in ("/ws", "/v1/realtime"):
+        steps = [Second(controls=(update("cancelled"),))]
+        with patch("sage_realtime.echo.EchoCanceller") as native:
+            events = replay(Scenario(steps, assists="client"), path, cfg=dict(Service.cfg, echo_verify=False))
+            native.assert_not_called()
+        if path == "/v1/realtime":
+            assert "echo_verify" not in events[0]["session"]["sage"]["capabilities"]
+        settings = [e["session"]["sage"]["input"] for e in events if e["type"] == "session.updated"]
+        assert settings and all(s == dict(echo="cancelled", echo_verify=False) for s in settings)
 
 
 def test_tail_clock():
@@ -481,6 +497,19 @@ def test_interrupts():
             return unit
 
     for endpoint, rate in [("/v1/realtime", 24000), ("/ws", 16000)]:
+        # Four seconds of echo while the client converges, then clean speech
+        # while generation continues. Exercise the real VAD and interrupt path.
+        ref = speech("charcoal", 6, rate)
+        leak = microphone(np.pad(ref, (rate//5, 0)), np.zeros(4*rate), rate)
+        steps = [Second("speak", "Long reply", audio=speech("charcoal", 6), speech_done=False)]
+        steps.extend(Second(mic=x, speech_done=False) for x in np.split(leak, 4))
+        steps.append(Second(mic=speech("bread", 1, rate)))
+        events = replay(Scenario(steps, assists="client"), endpoint, session_factory=GatedSession)
+        assert not any(e["type"] == "sage.input.echo_changed" for e in events)
+        done, = [e for e in events if e["type"] == "sage.reply.done"]
+        assert done["cause"] == "barge_in" and done["last_seq"] == 6
+        assert not done["evidence"]["aec"]
+
         cases = [("raw", talk, leak, True, True) for talk in (False, True) for leak in (False, True)]
         cases.extend(("cancelled", talk, False, reports, True)
                      for talk in (False, True) for reports in (False, True))
@@ -503,7 +532,7 @@ def test_interrupts():
                     return voice + (samples-voice) * 10**(-5/20)
                 return clean
 
-            setting = cleaned_setting(mode, "aec3") if mode == "cancelled" and rate == 24000 else update(mode)
+            setting = update(mode)
             if not verify:
                 setting = cleaned_setting(mode, False, echo_verify=False)
             steps = [Second("speak", "A long answer", audio=reply, speech_done=False, controls=(setting,))]
@@ -519,16 +548,9 @@ def test_interrupts():
             assert units[-1]["client_samples"] == [4*rate, 5*rate]
             print(endpoint, mode, talk, done)
             changes = [e for e in events if e["type"] == "sage.input.echo_changed"]
+            assert not changes  # one reply, even with four seconds of leakage
             if mode == "cancelled" and not talk and verify:
-                change, = changes
-                assert change["reason"] == "claim_failed" and change["evidence"]["hits"] == 3
-                assert all(u["evidence"]["echo_guard"] and not u["evidence"]["aec"] for u in units[1:4])
-                assert units[4]["evidence"]["aec"]
-                if rate == 24000:
-                    chunks = [e for e in events if e["type"] == "input_audio_buffer.cleaned"]
-                    assert chunks[0]["client_samples"][0] == 4*rate and chunks[-1]["client_samples"][1] == 5*rate
-            else:
-                assert not changes
+                assert all(u["evidence"]["echo_guard"] and not u["evidence"]["aec"] for u in units[1:])
             if not talk and verify:
                 if leak:
                     evidence = [u["evidence"] for u in units[1:4]]

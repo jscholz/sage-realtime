@@ -47,8 +47,18 @@ estimated playback. With the AEC extra, cancelled sessions run the same
 canceller and double-talk detector in the background. A confirmed echo
 second is silenced before VAD. Repeated loud, coherent echo switches the
 session to raw processing and emits [`sage.input.echo_changed`](protocol/README.md#verifying-client-cancellation).
-Set `sage.input.echo_verify` to `false` before capture to disable this check.
-Without AEC support cancelled input passes through unchanged.
+The process setting `echo_verify` defaults to `true`. Set it to `false` to
+disable verification for all cancelled sessions. A client can opt out before
+capture with `sage.input.echo_verify: false`. Raw input ignores this option.
+If verification is disabled server-wide or AEC is unavailable, the server
+omits the `echo_verify` capability. If construction fails, it also logs a
+warning once for the session. In each case cancelled input passes through
+unchanged and `session.updated` reports `echo_verify: false`.
+
+Until the switch, speech still needs to meet the cancelled-mode barge RMS,
+echo guard and onset thresholds. The detector can silence an entire second
+of overlapping speech if it mistakes the mixture for echo. Run
+`python tests/measure_echo_verify.py` for a CPU replay at four residual gains.
 
 The optional Realtime
 cleaned stream uses the capture clock, including explicit gaps. Selecting
@@ -72,7 +82,7 @@ except `result_playback_slack` which is in seconds.
 | server/app.py and engine.py | `echo_guard_rms=.015`, `speaking_rms=.002` | Guard cutoff and speech floor after gating. Session can disable the guard. |
 | engine.py | `barge_rms=.02`, `barge_probability=.9`, `barge_plain_ms=200` | Ordinary interruption without near-end evidence. |
 | engine.py | `barge_near_rms=.025`, `barge_near_ms=96`, `barge_strong_probability=.98`, `barge_strong_ms=64` | Shorter onsets during double talk. |
-| conditioning.py | `echo_verify_hits=3`, `echo_verify_window_s=15` | Count echo-only playback seconds in a rolling window of capture time. Both values are positive integers. |
+| conditioning.py | `echo_verify_hits=3`, `echo_verify_replies=2`, `echo_verify_window_s=15` | Require this many echo-only seconds across at least this many distinct replies in a rolling capture window. Only seconds with a confident delay estimate count. All three settings are positive integers. |
 | conditioning.py | `echo_verify_rms=.015`, `echo_verify_coherence=.45` | Minimum mic RMS and coherence for an echo-only second to count toward switching. These thresholds do not control individual barge decisions. |
 | echo.py | `aec_delay_ms=180`, `aec_search_rms=.006` | Initial cancellation delay and loudness floor for delay search. |
 | echo.py | `near_quiet_rms=.01`, `near_quiet_clean_rms=.02`, `near_quiet_db=10` | Quiet render threshold and required residual level and margin during quiet playback. |

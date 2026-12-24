@@ -177,8 +177,8 @@ class Bench(unittest.TestCase):
         self.assertEqual(reply["ratio"], 1)
         self.assertEqual(self.echo["false_interrupts"], 0)
         self.assertEqual(self.echo["barge_ins_attempted"], 0)
-        change, = self.echo["echo_changes"]
-        self.assertEqual(change["reason"], "claim_failed")
+        # One four-second reply cannot establish a persistent leak.
+        self.assertEqual(self.echo["echo_changes"], [])
 
     def test_barge(self):
         reply, = self.barge["reply_completeness"].values()

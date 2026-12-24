@@ -1,6 +1,7 @@
 """CPU-only capture, evidence and cost of checking a cancelled microphone."""
 import asyncio
 from time import process_time
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -38,12 +39,15 @@ async def room(rate, delay, gain, reports):
     mic = microphone(ref, np.zeros_like(ref), rate, delay=delay, gain=gain)
     c = input_conditioner(rate, "cancelled")
     interruption = InterruptionPolicy(Policy())
-    await c.feed_reply("r", ref, rate)
+    await c.feed_reply("r", ref[:3*rate], rate)
     changes = []
     for i, part in enumerate(np.split(mic, 9)):
+        if i == 3:
+            assert not changes
+            await c.feed_reply("next", ref[3*rate:], rate)
         if reports:
-            assert await c.note_playback(dict(reply_id="r", at_sample=i*rate,
-                                             played_ms=max(0, (i-delay)*1000), queued_ms=(9-i)*1000))
+            assert await c.note_playback(dict(reply_id="r" if i < 3 else "next", at_sample=i*rate,
+                                             played_ms=max(0, (i-(3 if i >= 3 else 0)-delay)*1000), queued_ms=(9-i)*1000))
         observed, _ = await c.append(part)
         x, levels = await anext(c.seconds())
         playing = interruption.playing(await c.snapshot(), i+1, 9)
@@ -55,7 +59,7 @@ async def room(rate, delay, gain, reports):
             assert evidence["aec"]
         changes.extend(c.take_events())
     change, = changes
-    assert change["evidence"]["hits"] == 3 and change["to"] == "raw"
+    assert change["evidence"]["hits"] == 4 and change["to"] == "raw"
     assert rms(observed) < .3*rms(part)
 
 
@@ -64,35 +68,69 @@ async def window():
     policy = Policy(echo_verify_hits=2, echo_verify_window_s=3)
     c = input_conditioner(rate, "cancelled", policy=policy)
     ref = speech("charcoal", 6)
-    await c.feed_reply("r", ref)
     for i, part in enumerate(np.split(ref, 6)):
+        # The first reply expires at i=3. Two hits on the second reply
+        # alone cannot switch modes, even though the count is met.
+        await c.feed_reply("first" if i < 3 else "second" if i < 5 else "third", part)
         await c.append(part)
         _, resolve = await anext(c.seconds())
         evidence = resolve(i not in (1, 2))
         if i in (1, 2):
             assert evidence == echo.levels(part)
-        assert bool(c.take_events()) == (i == 4)
+        assert bool(c.take_events()) == (i == 5)
 
 
 async def fragmented_switch():
     rate = 24000
     ref = speech("charcoal", 3)
-    for stream in ("linear", "aec3"):
-        c = input_conditioner(rate, "cancelled", stream, policy=Policy(echo_verify_hits=1))
-        await c.feed_reply("r", ref)
-        start = rate + 117
-        first, events = await c.append(ref[:start])
-        assert len(first) == start and not events
-        _, resolve = await anext(c.seconds())
-        assert resolve(True)["near_end"] is False
-        assert len(c.take_events()) == 1
-        second, events = await c.append(ref[start:])
-        assert len(first) + len(second) == len(ref)
-        events.extend(await c.close())
-        for event in events:
-            assert not event.get("gap") and event["client_samples"][0] == start
-            start = event["client_samples"][1]
-        assert start == len(ref)
+    c = input_conditioner(rate, "cancelled", policy=Policy(echo_verify_replies=1, echo_verify_hits=1))
+    await c.feed_reply("r", ref)
+    start = rate + 117
+    first, events = await c.append(ref[:start])
+    assert len(first) == start and not events
+    _, resolve = await anext(c.seconds())
+    assert resolve(True)["near_end"] is False
+    assert len(c.take_events()) == 1
+    second, events = await c.append(ref[start:])
+    assert len(first) + len(second) == len(ref)
+    assert not events and not await c.close()
+
+
+async def converged(rate):
+    ref = speech("charcoal", 5, rate)
+    c = input_conditioner(rate, "cancelled")
+    plain = input_conditioner(rate, "cancelled", echo_verify=False)
+    policy = InterruptionPolicy(Policy())
+    for path in (c, plain):
+        await path.feed_reply("first", ref, rate)
+    leak = microphone(ref, np.zeros(4*rate), rate)
+    for part in np.split(leak, 4):
+        for path in (c, plain):
+            await path.append(part)
+            x, levels = await anext(path.seconds())
+            policy.prepare(x, levels, True)
+            assert not path.take_events()
+    assert c.playback.confidence and len(c.hits) == 4
+    voice = speech("bread", 1, rate)
+    outputs = []
+    for path in (c, plain):
+        observed, _ = await path.append(voice)
+        np.testing.assert_array_equal(observed, voice)
+        x, levels = await anext(path.seconds())
+        audio, evidence, near = policy.prepare(x, levels, True)
+        assert near is None and not path.take_events()
+        if path is c:
+            assert evidence["near_end"] is True
+        outputs.append(audio)
+        for level, ms, expected in ((.012, 300, False), (.019, 300, False),
+                                    (.03, 199, False), (.03, 200, True)):
+            wave = audio * (level / rms(audio))
+            vad = SimpleNamespace(audio=wave, speech=True, probability=1., longest_ms=ms,
+                                  plain_probability=1., plain_ms=ms)
+            chunk, _, _, cut = policy.gate(wave, vad, playing=True, near_end=near,
+                                          generating=True, barge_in=True, echo_guard_rms=.015)
+            assert cut == expected and bool(chunk.any()) == (level >= .015)
+    np.testing.assert_array_equal(*outputs)
 
 
 async def cost(rate):
@@ -122,6 +160,7 @@ def test_verify():
     asyncio.run(fragmented_switch())
     for rate in (16000, 24000):
         asyncio.run(clean(rate))
+        asyncio.run(converged(rate))
         for delay, gain in ((.1, .45), (.3, .75), (.5, 1.2)):
             for reports in (False, True):
                 asyncio.run(room(rate, delay, gain, reports))

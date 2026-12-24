@@ -55,14 +55,39 @@ cancelled-mode gating and evidence unchanged. During playback with usable
 evidence, the server adds the raw-mode detector fields. The detector's
 residual estimates describe background AEC3 output. A `near_end:false`
 second becomes silence before VAD and model input, with `echo_guard:true`.
-A `near_end:true` second can interrupt normally.
+A `near_end:true` second keeps the usual cancelled-input RMS floor, echo
+guard and minimum speech duration. Raw-mode thresholds apply after the switch.
 
-By default three echo-only seconds in 15 seconds with mic RMS at least
-0.015 and coherence at least 0.45 trigger one [mode change](traces/echo_changed.realtime.jsonl).
+By default three echo-only seconds across at least two distinct replies
+within 15 seconds, with a confident delay estimate, mic RMS at least
+0.015 and coherence at least 0.45, trigger one [mode change](traces/echo_changed.realtime.jsonl).
 The event includes the triggering detector evidence and the count and window.
 
 ```json
-{"type":"sage.input.echo_changed","seq":14,"from":"cancelled","to":"raw","reason":"claim_failed","evidence":{"hits":3,"window_s":15,"raw_rms":0.05,"clean_rms":0.05,"aec":false,"coherence":0.9,"near_end":false}}
+{
+  "evidence": {
+    "aec": false,
+    "clean_rms": 0.032806,
+    "coherence": 1.0,
+    "echo_delay_confidence": 1.0,
+    "echo_delay_ms": 100.0,
+    "echo_fraction": 1.0,
+    "hits": 3,
+    "margin_db": 0.0,
+    "near_end": false,
+    "phase_peak": 1.0,
+    "predicted_residual_rms": 0.032802,
+    "raw_rms": 0.032806,
+    "render_rms": 0.032808,
+    "residual_band": "full",
+    "window_s": 15
+  },
+  "from": "cancelled",
+  "reason": "claim_failed",
+  "seq": 34,
+  "to": "raw",
+  "type": "sage.input.echo_changed"
+}
 ```
 
 The server keeps its learned path and applies cancellation for the rest of
@@ -85,11 +110,8 @@ nonempty append.
 ```
 
 Check that `session.updated.session.sage.input.cleaned_audio` echoes the
-requested value. The stream defaults to off (`false`). With verified
-`cancelled` input you may request it in advance. Output then starts at
-the capture cursor when the mode changes, with no backfill. Use the
-original mic up to the first returned range. With verification disabled
-or unavailable, only raw input supports the stream.
+requested value. The stream defaults to off (`false`). Only raw Realtime input accepts
+a cleaned stream. Raw input ignores `echo_verify` and omits it from `session.updated`.
 Unknown modes or changes after capture starts return `unsupported_sage_setting`.
 
 * `true` selects `"linear"`, recommended for transcription based on the

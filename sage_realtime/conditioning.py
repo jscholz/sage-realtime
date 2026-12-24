@@ -1,6 +1,7 @@
 """Per-session capture, playback accounting and optional echo cancellation."""
 import asyncio
 import base64
+import logging
 from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import AsyncIterator, Callable
@@ -12,6 +13,8 @@ from sage_protocol.events import SAGE_INPUT_ECHO_CHANGED
 from . import echo
 from .config import Policy
 from .interruption import PlaybackState
+
+logger = logging.getLogger(__name__)
 
 Levels = dict | Callable[[bool], dict]
 AEC3_DELAY = 224  # native latency at 24 kHz
@@ -204,9 +207,8 @@ class ServerEchoConditioner(InputConditioner):
 class VerifyingConditioner(ServerEchoConditioner):
     """Run the raw path in shadow. Only the consumer knows which seconds played."""
 
-    def __init__(self, rate, cleaned_audio=None, policy=Policy()):
+    def __init__(self, rate, policy=Policy()):
         super().__init__(rate, policy=policy)
-        self.requested_stream = cleaned_audio
         self.observing = True
         self.hits = deque()
         self.events = []
@@ -234,18 +236,23 @@ class VerifyingConditioner(ServerEchoConditioner):
         original, self.raw_mic = self.raw_mic[:self.rate], self.raw_mic[self.rate:]
         remaining = self.clean_mic.size
         score = self.playback.prepare_levels(clean, original, remaining, observe=True)
+        reply_id = self.playback.reply_id
         end = self.playback.cursor - self.playback.pending.size - remaining
 
         def resolve(playing):
             evidence = score(playing)
             p = self.playback.policy
-            if (self.observing and not self.events and evidence.get("near_end") is False
+            # Per session, the driver resolves one second at a time and drains
+            # events before resolving the next, even with queued Realtime audio.
+            if (self.observing and not self.events and reply_id and playing
+                    and evidence.get("echo_delay_confidence") and evidence.get("near_end") is False
                     and evidence["raw_rms"] >= p.echo_verify_rms
                     and evidence["coherence"] >= p.echo_verify_coherence):
-                while self.hits and self.hits[0] <= end - p.echo_verify_window_s * self.rate:
+                while self.hits and self.hits[0][0] <= end - p.echo_verify_window_s * self.rate:
                     self.hits.popleft()
-                self.hits.append(end)
-                if len(self.hits) >= p.echo_verify_hits:
+                self.hits.append((end, reply_id))
+                if (len(self.hits) >= p.echo_verify_hits
+                        and len({rid for _, rid in self.hits}) >= p.echo_verify_replies):
                     summary = dict(evidence, hits=len(self.hits), window_s=p.echo_verify_window_s)
                     self.events.append({"type": SAGE_INPUT_ECHO_CHANGED, "from": "cancelled", "to": "raw",
                                         "reason": "claim_failed", "evidence": summary})
@@ -258,8 +265,6 @@ class VerifyingConditioner(ServerEchoConditioner):
         events, self.events = self.events, []
         if events:
             self.observing = False
-            self.cleaned_audio = self.requested_stream
-            self.cleaned_until = self.playback.client_cursor
             self.observer_overlap = self.playback.pending.size
         return events
 
@@ -271,11 +276,11 @@ def supported_input(audio, *, realtime):
     mode = audio.get("echo")
     verify = audio.get("echo_verify", True)
     stream = audio.get("cleaned_audio", False)
-    if mode not in ("raw", "cancelled") or not isinstance(verify, bool):
+    if mode not in ("raw", "cancelled") or (mode == "cancelled" and not isinstance(verify, bool)):
         return False
     if not isinstance(stream, bool) and stream not in ("linear", "aec3"):
         return False
-    if stream and (not realtime or (mode == "cancelled" and not verify)):
+    if stream and (not realtime or mode != "raw"):
         return False
     return (mode == "cancelled" and not stream) or echo.available()
 
@@ -284,10 +289,10 @@ def input_conditioner(rate, mode, cleaned_audio=None, policy=Policy(), *, echo_v
     if mode == "raw":
         return ServerEchoConditioner(rate, cleaned_audio, policy)
     if mode == "cancelled":
-        if echo_verify and echo.available():
+        if policy.echo_verify and echo_verify and echo.available():
             try:
-                return VerifyingConditioner(rate, cleaned_audio, policy)
-            except (ImportError, OSError, RuntimeError):
-                pass
+                return VerifyingConditioner(rate, policy=policy)
+            except Exception:
+                logger.warning("Could not initialize echo verification, using passthrough", exc_info=True)
         return PassthroughConditioner(rate)
     raise ValueError("Unknown capture mode")
