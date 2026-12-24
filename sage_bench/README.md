@@ -32,6 +32,7 @@ and other session data. Never commit them.
 ```sh
 python -m sage_bench --url "$SAGE_URL" --scenario echo_only --echo raw --save-capture runs/case
 python bench/replay_cut.py runs/case
+python bench/replay_cut.py runs/case --echo cancelled --vad
 ```
 
 Capture buffers the session in memory and writes mode 0600 files before checking
@@ -49,14 +50,20 @@ speaker samples before room simulation, including silence during gaps.
 * `playout.jsonl` preserves each playback report, including its jittered
   `at_sample`. The extra `sent_sample` locates it relative to microphone appends.
 
-Replay requires the `aec` extra and runs the raw conditioner with default policy,
-even for a `cancelled` run. It scores complete seconds overlapping speaker audio
-or reported as playing by the server. A star marks a near-end decision.
+Replay requires the `aec` extra and defaults to raw conditioning. Use
+`--echo cancelled` to verify the claim with the default policy. Replay feeds
+100 ms mic blocks, schedules reports by `sent_sample` and uses recorded unit
+playback state when available. Raw diagnostics also score partial seconds
+overlapping speaker audio. A star marks a near-end decision. Mode changes
+appear as separate JSON events.
+
 `plain_ms` comes from the matching server unit and is null if unavailable.
-Replay uses receipt as a proxy for server send time and only has the rendered
-portion of interrupted replies. Network timing and server-side float samples
-before PCM conversion can affect scores. It does not regenerate VAD or model
-decisions. A near-end mark alone does not imply a cut.
+Add `--vad` to run the CPU speech gate with the local or packaged Silero model.
+`replay_plain_ms` measures speech after conditioning. `would_barge` assumes
+generation and barge-in are enabled, even after a recorded cut. Replay uses
+receipt as a proxy for server send time and only has the rendered portion of
+interrupted replies. It cannot reconstruct subsequent generation. Network
+timing and server-side float samples before PCM conversion can affect scores.
 
 The WAV pair works with the bench `SAGE_ECHO_CASE` impulse-response test.
 `tests/test_echo_real.py` expects four specific replies, one start per reply,

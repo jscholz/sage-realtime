@@ -1,4 +1,4 @@
-"""Replay the raw echo path. A star marks near-end audio. plain_ms is recorded VAD."""
+"""Replay capture timing. A star marks near-end audio. With --vad, test barge eligibility assuming generation continues."""
 import argparse
 import asyncio
 import json
@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from sage_realtime.conditioning import ServerEchoConditioner
+from sage_realtime.conditioning import ServerEchoConditioner, VerifyingConditioner
 from sage_realtime.config import Policy
 from sage_realtime.interruption import InterruptionPolicy
 
@@ -23,7 +23,7 @@ def audio(path):
         return pcm.astype(np.float32) / 32768, stream.getframerate()
 
 
-async def replay(directory):
+async def replay(directory, echo="raw", vad=False):
     def records(name):
         with (directory / name).open() as file:
             yield from map(json.loads, file)
@@ -56,7 +56,16 @@ async def replay(directory):
             clears.add(event["at_sample"])
 
     policy = Policy()
-    conditioner = ServerEchoConditioner(rate, policy=policy)
+    factory = VerifyingConditioner if echo == "cancelled" else ServerEchoConditioner
+    conditioner = factory(rate, policy=policy)
+    if vad:
+        from importlib.util import find_spec
+        from sage_realtime.gate import InputGate
+
+        path = Path("weights/vad/silero_vad.onnx")
+        if not path.exists():
+            path = Path(find_spec("silero_vad").origin).parent / "data/silero_vad.onnx"
+        gate = InputGate(str(path))
     interruption = InterruptionPolicy(policy)
     step = rate // 10
     for i in range(0, len(mic), step):
@@ -71,9 +80,22 @@ async def replay(directory):
             start = i + step - rate
             recorded = units.get(start, {})
             playback = await conditioner.snapshot()
-            active = start // rate in playing or recorded.get("playing", playback.playing is True)
-            _, evidence, near = interruption.prepare(samples, resolve, active)
-            if active:
+            rendered = start // rate in playing
+            active = recorded.get("playing", playback.playing)
+            # Raw diagnostics also score partial seconds at playback boundaries.
+            if active is None or (echo == "raw" and rendered):
+                active = rendered
+            prepared, evidence, near = interruption.prepare(samples, resolve, active)
+            changes = conditioner.take_events()
+            if vad:
+                _, scores, _, cut = interruption.gate(
+                    prepared, gate(prepared), playing=active, near_end=near,
+                    generating=True, barge_in=True, echo_guard_rms=policy.echo_guard_rms)
+                evidence.update(would_barge=cut, replay_plain_ms=scores["plain_ms"])
+            if active or rendered or (vad and scores["speech"]) or changes:
+                evidence.update(playing=active, veto=near is False)
+                for change in changes:
+                    print(json.dumps(change))
                 evidence.update(playback.offsets, plain_ms=recorded.get("plain_ms"),
                                 recorded_near_end=recorded.get("near_end"),
                                 recorded_playing=recorded.get("playing"))
@@ -84,4 +106,6 @@ async def replay(directory):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
-    asyncio.run(replay(parser.parse_args().directory))
+    parser.add_argument("--echo", choices=("raw", "cancelled"), default="raw")
+    parser.add_argument("--vad", action="store_true", help="run the CPU speech gate")
+    asyncio.run(replay(**vars(parser.parse_args())))

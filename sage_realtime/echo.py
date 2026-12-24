@@ -152,9 +152,17 @@ class DoubleTalk:
         extra = {}
         if observe:
             # Use the previous path estimate so a new voice cannot raise its
-            # own veto threshold. Bootstrap only on a trainable second.
+            # own veto threshold.
             gain = self.mic_loss if mic_loss is None else mic_loss
-            power = gain * render[0] if gain is not None else 0.
+            if gain is not None:
+                power = gain * render[0]
+            elif not quiet and unknown_power is None and coherence >= .5:
+                # A diffuse path can give a confident delay without reaching
+                # the stricter training threshold. Approximate coherent mic
+                # power for this second only, without training on the mixture.
+                power = coherence * mic[0]
+            else:
+                power = 0.
             margin = 10 * np.log10(max(mic[0], 1e-12) / max(power, 1e-12))
             extra.update(estimated_echo_rms=float(np.sqrt(power)), mic_margin_db=float(margin))
         return dict(**extra, coherence=round(coherence, 4), echo_fraction=round(coherence, 4),
