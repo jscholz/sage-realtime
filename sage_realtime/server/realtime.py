@@ -9,7 +9,7 @@ from uuid import uuid4
 
 import numpy as np
 
-from sage_protocol.events import CAPABILITIES, ECHO_CAPABILITIES, HOSTED_CAPABILITY, PROTOCOL, SAGE_INPUT_RESET
+from sage_protocol.events import CAPABILITIES, ECHO_CAPABILITIES, HOSTED_CAPABILITY, PROTOCOL
 
 from .. import echo
 from ..config import ProcessConfig, query_options
@@ -318,13 +318,7 @@ class RealtimeConversation(RealtimeEvents):
                         self.pending_owner = True
                     await self.driver.queue.put(dict(type="settings", options=options, event_id=m.get("event_id")))
                 elif kind in ("response.cancel", "response.create") or kind.startswith("sage."):
-                    message = dict(command(m), received=received)
-                    # A reset must precede conditioning any subsequent queued capture.
-                    if kind == SAGE_INPUT_RESET:
-                        message["_ready"] = asyncio.Event()
-                    await self.driver.queue.put(message)
-                    if ready := message.get("_ready"):
-                        await ready.wait()
+                    await self.driver.queue.put(dict(command(m), received=received))
                 elif kind in ("conversation.item.truncate", "input_audio_buffer.commit", "input_audio_buffer.clear"):
                     self.driver.trace.event("realtime", dict(type=kind))
                 # anything else: ignored, as the protocol asks

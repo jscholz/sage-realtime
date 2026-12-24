@@ -1,14 +1,9 @@
-"""Stateless interruption decisions at the three stages of a model second."""
+"""Per-session interruption decisions at the three stages of a model second."""
 from dataclasses import dataclass, field
 
 import numpy as np
 
 from .config import Policy
-
-
-def playback_deadline(previous, now, lead, duration):
-    """Apply device lead only when starting an empty output queue."""
-    return (previous if previous > now else now + lead) + duration
 
 
 @dataclass(frozen=True)
@@ -30,6 +25,9 @@ class Decision:
 class InterruptionPolicy:
     def __init__(self, policy: Policy, *, tail_interrupt_rms=None, tail_min_remaining=None):
         self.policy = policy
+        self.echo_warmup_ms = policy.echo_warmup_ms
+        self.warm_units = 0
+        self.was_playing = self.was_warming = False
         self.tail_interrupt_rms = policy.tail_interrupt_rms if tail_interrupt_rms is None else tail_interrupt_rms
         self.tail_min_remaining = policy.tail_min_remaining_s if tail_min_remaining is None else tail_min_remaining
 
@@ -42,8 +40,18 @@ class InterruptionPolicy:
         """Resolve deferred scoring once. Silence warm-up and confirmed residuals before VAD."""
         if callable(levels):
             levels = levels(playing)
-        if levels and levels.get("warmup"):
-            return np.zeros_like(samples), levels, False
+        if self.echo_warmup_ms and levels and levels.get("aec") is False:
+            elapsed = self.warm_units * 1000
+            warming = elapsed < self.echo_warmup_ms
+            protected = warming and (playing or self.was_playing)
+            if self.was_warming and not warming:
+                levels = dict(levels, warmup=False, warmup_played_ms=elapsed)
+            self.was_playing, self.was_warming = playing, warming
+            if playing:
+                self.warm_units += 1
+            if protected:
+                levels = dict(levels, warmup=True, warmup_played_ms=elapsed, near_end=False)
+                return np.zeros_like(samples), levels, False
         near_end = levels.get("near_end") if playing and levels else None
         if near_end is False:
             samples = np.zeros_like(samples)

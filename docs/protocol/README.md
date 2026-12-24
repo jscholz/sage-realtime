@@ -42,14 +42,13 @@ checks still apply.
 
 ### Client canceller warm-up
 
-**During the first ~3 seconds of reply audio in a cancelled session the user
-cannot interrupt by voice.** Some devices play the reply straight back into
-the microphone while their echo canceller adapts. The server silences whole
-input seconds during playback and its short grace period before speech detection
-and model input. This includes real overlapping speech. It prevents both
-barge-in and tail cuts, even when the leak has low coherence. Speech between
-replies passes normally after the grace period. Explicit commands such as
-`response.cancel`, `sage.cancel` and `sage.mute` still work.
+**By default, you cannot interrupt by voice during the first three seconds
+of reply playback, counted in whole seconds across replies.** Some devices
+play the reply straight back into the microphone while their echo canceller
+adapts. The server silences protected microphone units before speech detection
+and model input. This blocks both barge-in and tail cuts, including those
+from real speech. Explicit commands such as `response.cancel`, `sage.cancel`
+and `sage.mute` still work.
 
 Check for `echo_warmup` in capabilities. `session.created` reports the default
 and `session.updated` reports the effective `session.sage.input.echo_warmup_ms`.
@@ -64,32 +63,24 @@ the value, ignore it and report zero.
 The server trusts the client’s cancellation setting. It runs no server canceller
 or double-talk detector for cancelled input.
 
-The counter adds played audio across replies using fresh `sage.playback`
-reports (`played_ms` is relative to each reply) or the server playback estimate.
-If reports stop, estimated progress cannot exceed the last reported playhead
-plus wall time since receipt, or the audio sent for that reply. A stall that
-continues without reports is indistinguishable from resumed playback.
+Each one-second input unit uses the same `playing` decision as interruption
+detection. The server uses playback reports when available and otherwise
+uses its playback estimate plus `playback_grace_s`. Each playing unit adds
+1000 ms to the counter after the unit is evaluated. For example, a setting
+of 1500 protects two playing units.
 
-Warm-up silences a whole one-second mic block if playback advances within it,
-including the block that crosses the threshold. A report confirming all sent
-audio played and an empty queue ends grace immediately. Without reports, the
-server also silences blocks whose **end** falls before the estimated playback
-end plus `playback_grace_s` (default 0.5 s). Grace is checked at block end,
-so it adds no full block after the last overlapping block at the default.
-With continuous capture and accurate timing, less than one second of speech
-after playback ends can be lost. A longer configured grace can extend that
-loss to just under the grace duration. Estimate error or late reports can
-shift the boundary relative to the actual sound.
-
-For example, if a reply plays from 0.2 to 1.2 s and the user starts at 1.1 s,
-both the 0–1 and 1–2 s blocks are silenced. The first 0.8 s of speech after
-playback ends is lost. Continuing speech passes from 2 s onward.
+While the counter is below the setting, the server silences a unit if it
+or the previous unit was playing. This one-unit hangover covers the reply
+tail. **During warm-up, up to one extra second after a reply ends is not
+heard.** Continuing speech passes through after that. The hangover and
+gaps between replies do not advance the counter.
 
 Protected `sage.unit` evidence includes
 `warmup:true`, `warmup_played_ms` at the start of the second, `near_end:false`
 and `echo_guard:true`.
-The next audio unit carries `warmup:false` and the elapsed count once, if
-units are enabled. No separate completion event is sent.
+The first audio unit after the counter reaches the setting carries
+`warmup:false` and the elapsed count once, if units are enabled.
+No separate completion event is sent.
 
 After a route change or audio unit restart, send a new command ID before
 the next audio append. Keep the capture sample clock and reply playhead
