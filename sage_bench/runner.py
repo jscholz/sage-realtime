@@ -65,7 +65,8 @@ async def run(case, transport: Transport, *, tts: TTS | None = None, voice=None,
             capture.report(args)
 
     async def answer(cid):
-        agent = case["agent"]
+        # A model may delegate in a scenario with no scripted backend.
+        agent = case.get("agent") or dict(delay=1, answer="No backend is available for that request.")
         await asyncio.sleep(agent["delay"])
         events.append((elapsed(), dict(type="answered", call_id=cid)))
         await transport.answer_call(cid, agent["answer"])
