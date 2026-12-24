@@ -17,6 +17,8 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from bench.speech_score import transcribe
+from bench.speech_pacing import fill_trace, pacing
+from bench.uplink import Uplink
 from sage_bench.capture import Capture
 from sage_bench.runner import run
 from sage_bench.speech import RATE
@@ -104,7 +106,8 @@ async def capture(case, args, tts):
         recorder = ReplyCapture()
         try:
             await run(scenario, SageRealtimeTransport(args.url), tts=tts, voice=args.tts_voice,
-                      capture=recorder, stop_after_reply=True)
+                      capture=recorder, stop_after_reply=True,
+                      uplink=Uplink(args.uplink, args.seed, args.uplink_always, args.room_noise))
             return recorder.collect()
         except InvalidStatus as exc:
             if exc.response.status_code != 503:
@@ -132,16 +135,12 @@ def evaluate(reply, case, args, model, tts):
     deltas = reply["deltas"]
     transcript = [d for d in deltas if "transcript" in d["type"]]
     text = "".join(d["delta"] for d in transcript or deltas)
+    if not deltas:
+        text = "".join(u.get("text") or "" for u in reply["units"])
     audio, positions = timeline(reply)
     reply.update(transcribe(audio, text, model, args.window, positions))
     reply["pcm16le"] = base64.b64encode(audio).decode()
-    reply["speech_seconds"] = sum(c["samples"] for c in reply["chunks"])/RATE
-    for bucket in reply["buckets"]:
-        lo = bucket["start"]*RATE
-        hi = lo + 10*RATE
-        bucket["speech_seconds"] = sum(
-            max(0, min(hi, c["offset"]+c["samples"]) - max(lo, c["offset"]))
-            for c in reply["chunks"])/RATE
+    pacing(reply)
     reply["short"] = reply["speech_seconds"] < case.get("min_seconds", 0)
     if args.reference_tts and text.strip():
         clean = tts.synthesize(text, args.tts_voice)
@@ -170,13 +169,16 @@ async def benchmark(args, model=None, tts=None):
             raise ValueError("Server truncates results over 700 characters")
         if c["kind"] == "prompt" and c["min_seconds"] <= 0:
             raise ValueError("Expected positive min_seconds")
-    config = dict(label=args.label, stt_model=args.stt_model, window=args.window,
+    config = dict(label=f"{args.label} [{args.uplink}]", uplink=args.uplink,
+                  uplink_always=args.uplink_always, seed=args.seed, room_noise=args.room_noise,
+                  trace_dir=str(args.trace_dir) if args.trace_dir else None,
+                  stt_model=args.stt_model, window=args.window,
                   rate=RATE, tts_voice=args.tts_voice, reference_tts=args.reference_tts,
                   timeout=args.timeout, route="sage.inject", query=QUERY)
     data = dict(**config, runs=[])
     if args.output.exists():
         data = json.loads(args.output.read_text())
-        if any(data[k] != v for k, v in config.items()):
+        if any(data.get(k) != v for k, v in config.items()):
             raise ValueError("Run configuration changed, use a new output")
     done = {(r["case"]["id"], r["repeat"]): r["case"] for r in data["runs"]}
     tts = tts or PiperCommand()
@@ -195,6 +197,7 @@ async def benchmark(args, model=None, tts=None):
                 data["health"] = await health(args.health)
             print(*key, file=sys.stderr)
             session, replies = await capture(case, args, tts)
+            fill_trace(args.trace_dir, session, replies)
             for reply in replies.values():
                 evaluate(reply, case, args, model, tts)
             data["runs"].append(dict(case=case, repeat=repeat, session_id=session, replies=replies))
@@ -217,13 +220,55 @@ def groups(data):
     return rows
 
 
+def number(value):
+    return "-" if value is None else f"{value:.1f}"
+
+
 def stats(rows):
     def total(field):
         return sum(r[field] for r in rows)
     seconds = sum(r.get("speech_seconds", r["seconds"]) for r in rows)
     wer = f'{total("errors")/total("words"):.1%}' if total("words") else "-"
     slips = f'{60*total("slips")/seconds:.2f}' if seconds else "-"
-    return f'{len(rows):4} {seconds:7.1f} {wer:>7} {slips:>8} {total("derails"):7}'
+    rates = [r["chars_per_second"] for r in rows if r.get("chars_per_second") is not None]
+    pace = [sum(rates)/len(rates), min(rates), max(rates)] if rates else [None]*3
+    zero = sum(r["zero_text_units"] for r in rows) if rates else "-"
+    peak = max((r for r in rows if r.get("max_lag_chars") is not None),
+               key=lambda r: r["max_lag_chars"], default={})
+    return (f'{len(rows):4} {seconds:7.1f} {wer:>7} {slips:>8} {total("derails"):7} '
+            + " ".join(f"{number(x):>6}" for x in pace) + f" {zero:>5}"
+            + "".join(f" {number(peak.get(key)):>8}" for key in ("max_lag_chars", "max_lag_seconds", "max_lag_at")))
+
+
+def details(data):
+    bands = {"pace": ["<9", "9-12", "12-16.5", ">16.5"], "lag(chars)": ["<15", "15-30", ">=30"]}
+    pooled = defaultdict(list)
+    print(data["label"], "error spans (preceding 10s)")
+    print("case repeat reply source kind start end chars/s max_lag_chars")
+    for run in data["runs"]:
+        for rid, reply in run["replies"].items():
+            for source, r in (("server", reply), ("reference", reply.get("reference") or {})):
+                for span in r.get("spans", []):
+                    print(run["case"]["id"], run["repeat"], rid, source, span["kind"],
+                          number(span["start"]), number(span["end"]),
+                          number(span.get("prior_chars_per_second")), number(span.get("prior_max_lag_chars")))
+            for w in reply.get("window_metrics", []):
+                rate, lag = w["chars_per_second"], w["lag_chars"]
+                if rate is not None:
+                    index = (rate >= 9) + (rate >= 12) + (rate > 16.5)
+                    pooled["pace", index].append(w)
+                if lag is not None:
+                    index = (lag >= 15) + (lag >= 30)
+                    pooled["lag(chars)", index].append(w)
+    for field, labels in bands.items():
+        cells = []
+        for i, label in enumerate(labels):
+            rows = pooled[field, i]
+            words = sum(w["words"] for w in rows)
+            errors = sum(w["errors"] for w in rows)
+            wer = f"{errors/words:.1%}" if words else "-"
+            cells.append(f"{label} {wer} (n={len(rows)})")
+        print(data["label"], "window WER by", field, " | ".join(cells))
 
 
 def table(*datasets):
@@ -235,12 +280,17 @@ def table(*datasets):
               sum(r["short"] for r in replies), "short,",
               sum(r["audio_after_text_ended"] for r in replies), "tail chunks")
     tables = list(map(groups, datasets))
-    print(" "*25, " | ".join(f'{d["label"]:^37}' for d in datasets))
-    print(f'{"source / kind / second":25}', " | ".join(["   n seconds     WER slip/min derails"]*len(tables)))
+    print("Pace in chars/s, zero-text units with audio, peak lag and its playback time")
+    header = "   n seconds     WER slip/min derails   mean    min    max  zero  lag(ch)   lag(s)    at(s)"
+    width = len(header)
+    print(" "*25, " | ".join(f'{d["label"]:^{width}}' for d in datasets))
+    print(f'{"source / kind / second":25}', " | ".join([header]*len(tables)))
     for key in sorted(set().union(*tables)):
         source, kind, t = key
         label = f'{source} {kind} {t if t >= 0 else ""}'
-        print(f'{label:25}', " | ".join(stats(rows[key]) if key in rows else " "*37 for rows in tables))
+        print(f'{label:25}', " | ".join(stats(rows[key]) if key in rows else " "*width for rows in tables))
+    for d in datasets:
+        details(d)
 
 
 def parse(argv=None):
@@ -258,7 +308,17 @@ def parse(argv=None):
     p.add_argument("--stt-model", default=os.getenv("SAGE_BENCH_STT_MODEL", "small.en"))
     p.add_argument("--tts-voice", default=os.getenv("SAGE_BENCH_TTS_VOICE"))
     p.add_argument("--reference-tts", action="store_true")
+    p.add_argument("--trace-dir", type=Path)
+    p.add_argument("--uplink", default="clean", metavar="MODE",
+                   help="clean, loss:P:MS, conceal:P:MS or jitter:MS during playback")
+    p.add_argument("--uplink-always", action="store_true")
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--room-noise", type=float, metavar="DB")
     args = p.parse_args(argv)
+    try:
+        Uplink(args.uplink, args.seed, args.uplink_always, args.room_noise)
+    except (ValueError, OverflowError) as exc:
+        p.error(str(exc))
     if args.window < 1 or args.repeats < 1 or (args.timeout is not None and args.timeout < 1):
         p.error("window, repeats and timeout must be at least one")
     return args

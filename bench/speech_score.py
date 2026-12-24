@@ -1,4 +1,5 @@
 """Offline English speech scoring. Times are relative to the first reply sample."""
+from bisect import bisect_right
 import math
 import re
 
@@ -49,11 +50,19 @@ def cardinal(n):
             return cardinal(q) + [name] + (cardinal(r) if r else [])
 
 
-def tokens(text):
-    text = re.sub(r"(?<=\d),(?=\d{3}\b)", "", text.casefold())
-    text = text.replace("%", " percent ").replace("’", "").replace("'", "")
-    words = []
-    for token in re.findall(r"\d+(?:\.\d+)?|[^\W\d_]+", text):
+def indexed_tokens(text):
+    """Keep original character endpoints through normalization and expansion."""
+    chars, ends = [], []
+    commas = {m.start() for m in re.finditer(r"(?<=\d),(?=\d{3}\b)", text)}
+    for i, char in enumerate(text):
+        if i in commas or char in "’'":
+            continue
+        part = " percent " if char == "%" else char.casefold()
+        chars.extend(part)
+        ends.extend([i+1] * len(part))
+    for match in re.finditer(r"\d+(?:\.\d+)?|[^\W\d_]+", "".join(chars)):
+        token = match.group()
+        words = []
         if token[0].isdigit():
             integer, _, decimal = token.partition(".")
             words.extend(cardinal(int(integer)))
@@ -62,7 +71,12 @@ def tokens(text):
                 words.extend(_SMALL[int(d)] for d in decimal)
         else:
             words.append(_UNITS.get(token, token))
-    return words
+        for word in words:
+            yield word, ends[match.end()-1]
+
+
+def tokens(text):
+    return [w for w, _ in indexed_tokens(text)]
 
 
 def normalize(text):
@@ -120,9 +134,10 @@ def align(text, heard):
     return edits[::-1]
 
 
-def score(text, timed, duration, positions=()):
+def score(text, timed, duration, positions=(), cuts=()):
     """timed is a list of (normalized heard word, start second) pairs."""
-    path = align(normalize(text), [w for w, _ in timed])
+    reference = simplify(list(indexed_tokens(text)))
+    path = align([w for w, _ in reference], [w for w, _ in timed])
     anchors = [i for i, (_, b) in enumerate(path) if b]
     # Spread missing text through the interval between known timestamps.
     times = np.interp(range(len(path)), [-1, *anchors, len(path)],
@@ -133,12 +148,25 @@ def score(text, timed, duration, positions=()):
     def bucket(t):
         return buckets[min(int(t//10), len(buckets)-1)]
 
+    metrics = [dict(start=a/RATE, end=b/RATE, words=0, errors=0) for a, b in cuts]
+    starts = [m["start"] for m in metrics]
     spans = []
+    alignment = []
+    cursor = 0
     for i, (a, b) in enumerate(path):
-        row = bucket(times[i])
-        row["words"] += bool(a)
-        row["errors"] += a != b
+        rows = [bucket(times[i])]
+        if metrics:
+            rows.append(metrics[bisect_right(starts, times[i])-1])
+        for row in rows:
+            row["words"] += bool(a)
+            row["errors"] += a != b
+        # A free join can consume several normalized words.
+        remaining = len(a)
+        while remaining:
+            remaining -= len(reference[cursor][0])
+            cursor += 1
         if a == b:
+            alignment.append([times[i], reference[cursor-1][1]])
             continue
         if not i or path[i-1][0] == path[i-1][1]:
             spans.append(dict(start=times[i], text=[], heard=[]))
@@ -156,9 +184,10 @@ def score(text, timed, duration, positions=()):
             span["speech_position"] = next((p for t, p in reversed(positions) if t <= span["start"]), None)
             bucket(span["start"])[kind+"s"] += 1
     totals = {key: sum(b[key] for b in buckets) for key in ("words", "errors", "slips", "derails")}
-    for row in [*buckets, totals]:
+    for row in [*buckets, *metrics, totals]:
         row["wer"] = row["errors"]/row["words"] if row["words"] else None
-    return dict(**totals, seconds=duration, spans=spans, buckets=buckets)
+    return dict(**totals, seconds=duration, spans=spans, buckets=buckets, alignment=alignment,
+                window_metrics=metrics)
 
 
 def transcribe(audio, text, model, seconds=15, positions=()):
@@ -171,8 +200,8 @@ def transcribe(audio, text, model, seconds=15, positions=()):
                                        word_timestamps=True)
         for seg in segments:
             for word in seg.words:
-                t = min(hi/RATE, lo/RATE + max(0, word.start))
+                t = min((hi-1)/RATE, lo/RATE + max(0, word.start))
                 raw.append((word.word, t))
     timed = simplify([(w, t) for token, t in raw for w in tokens(token)])
     return dict(text=text, windows=cuts, stt_words=list(map(list, raw)),
-                heard=list(map(list, timed)), **score(text, timed, len(audio)/RATE, positions))
+                heard=list(map(list, timed)), **score(text, timed, len(audio)/RATE, positions, cuts))

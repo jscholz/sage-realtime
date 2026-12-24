@@ -295,3 +295,59 @@ words on either side and under ten seconds. Longer spans and unrecovered
 tails count as derails, including a final isolated mismatch. Inspect the
 stored spans, raw STT words and reference scores before attributing an
 error to synthesis.
+
+### Pacing and uplink experiments
+
+To compare clean room tone with packet concealment, keep the seed, noise
+level and cases fixed. Use separate output files for each condition.
+
+```sh
+python bench/speech_fidelity.py --only prompt --room-noise -48 --seed 7 \
+  --uplink clean --output runs/clean.json
+python bench/speech_fidelity.py --only prompt --room-noise -48 --seed 7 \
+  --uplink conceal:0.1:20 --output runs/conceal.json
+python bench/speech_fidelity.py --compare runs/clean.json runs/conceal.json
+```
+
+Only the microphone samples during reply playback are affected by default.
+`--uplink-always` includes prompts and idle time. `--room-noise DB` mixes
+white noise at the given RMS dBFS before impairment (off by default).
+The random streams restart each session with `--seed` (default 0).
+
+- `clean` is the default. It passes the microphone signal through.
+- `loss:P:MS` independently replaces each MS-millisecond packet with silence
+  with probability P between 0 and 1.
+- `conceal:P:MS` repeats the previous output packet with a linear fade to
+  half amplitude on each loss. The first missing packet uses silence.
+- `jitter:MS` holds microphone blocks for up to MS milliseconds. Blocks
+  arriving during the hold leave together in order. The runner drains
+  pending audio before disconnecting. Speaker playback and acknowledgements
+  stay on the device clock.
+
+The JSON stores unit and reply character counts including whitespace,
+produced audio seconds, text and speech token counts, and speech diagnostics.
+Text tokens exclude the audio-start row of each nonempty condition. For
+recorded sessions, `--trace-dir DIR` fills missing speech records from
+`DIR/<session id>/events.jsonl` by reply ID and unit number. Missing counts
+and incomplete totals remain null. Wire records take precedence.
+
+Pace divides characters by received audio seconds. A unit crossing a bucket
+or transcription boundary contributes in proportion to its audio samples.
+The tables show mean, minimum and maximum chars/s across contributing
+replies, the count of units with audio and no text (including tails), and
+peak lag in characters. `stretches` merges overlapping five-second intervals
+below 9 or above 16.5 chars/s, checked every second and at reply end.
+
+At each transcription window end, `lag_curve` subtracts the original text
+position of the last correctly aligned word from cumulative characters
+received on the device clock. An unmatched window carries the previous
+position forward. `max_lag_at` is relative to first playback. Estimated lag
+seconds divide peak characters by overall reply pace. Word starts, queued
+audio, punctuation and recognition errors can all affect this estimate.
+A bucket with no window ending in it has no lag sample. Each error row
+uses up to ten preceding seconds of pace and peak lag, also sampling lag
+just before the error. Reference TTS has no unit timing.
+
+The window summaries pool errors and reference words by pace and by lag
+(under 15, 15 to under 30, and at least 30 characters). Counts are windows.
+These associations alone cannot establish what caused a slip or derail.
