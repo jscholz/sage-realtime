@@ -55,7 +55,10 @@ cancelled-mode gating and evidence unchanged. During playback with usable
 evidence, the server adds the raw-mode detector fields. The detector's
 residual estimates describe background AEC3 output. During verification,
 `estimated_echo_rms` estimates echo at the mic from aligned reply power and
-the learned acoustic path. `mic_margin_db` measures how far the mic level
+the learned acoustic path. Before a path is learned, a confident alignment
+with coherence of at least 0.5 allows a one-second estimate of coherent
+mic power (mic power times coherence). This estimate does not train the
+path. `mic_margin_db` measures how far the mic level
 is above that estimate. If the estimate is below 0.01 RMS or the margin
 exceeds 6 dB (defaults), an echo-only classification leaves `near_end`
 absent and normal cancelled-mode gating applies. A `near_end:false`

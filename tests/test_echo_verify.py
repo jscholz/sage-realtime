@@ -63,6 +63,40 @@ async def room(rate, delay, gain, reports):
     assert rms(observed) < .3*rms(part)
 
 
+async def reflected_startup():
+    # A strong late reflection falls outside the detector's 40 ms windows.
+    # The direct path is clear, but coherence is too low to train mic loss.
+    rate = 24000
+    step = rate // 10
+    policy = Policy()
+    c = input_conditioner(rate, "cancelled", policy=policy)
+    rng = np.random.default_rng(42)
+    ref = rng.normal(0, .08, 3 * rate).astype(np.float32)
+    direct = np.pad(ref, (int(.316 * rate), 0))[:len(ref)]
+    mic = .4 * direct + .32 * np.pad(direct, (int(.06 * rate), 0))[:len(ref)]
+    changes = []
+    bursts = {0: 0, 9: rate, 20: 2 * rate}
+    for i, block in enumerate(np.split(mic, 30)):
+        rid = "one" if i < 20 else "two"
+        if i in bursts:
+            start = bursts[i]
+            await c.feed_reply(rid, ref[start:start + rate])
+        assert await c.note_playback(dict(reply_id=rid, played_ms=(i % 20) * 100,
+                                          at_sample=i * step + (-1)**i * 240, queued_ms=200))
+        await c.append(block)
+        async for samples, resolve in c.seconds():
+            playing = (await c.snapshot()).playing
+            audio, e, near = InterruptionPolicy(policy).prepare(samples, resolve, playing)
+            assert .5 < e["coherence"] < policy.near_cold_train_coherence
+            assert e["echo_delay_confidence"] and c.playback.detector.mic_loss is None
+            assert abs(e["estimated_echo_rms"] - e["raw_rms"] * np.sqrt(e["coherence"])) < 1e-5
+            assert near is False and not audio.any()
+            changes.extend(c.take_events())
+            assert bool(changes) == (rid == "two")
+    change, = changes
+    assert change["to"] == "raw" and change["evidence"]["hits"] == 3
+
+
 async def verification_limits():
     rate = 16000
     ref = speech("charcoal", 2, rate)
@@ -184,6 +218,7 @@ async def cost(rate):
 
 
 def test_verify():
+    asyncio.run(reflected_startup())
     asyncio.run(verification_limits())
     asyncio.run(window())
     asyncio.run(fragmented_switch())
