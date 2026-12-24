@@ -23,6 +23,9 @@ keys directly under `assist` produce a warning and are ignored.
   `auditor.options` and `llm.extra` pass provider fields through unchanged,
   including nested options such as `chat_template_kwargs`. Keep secrets in environment variables named by `api_key_env`.
 
+By default, `unprompted_replies` is false, so the model waits for speech, live text, a result or an explicit request before starting a reply or delegation.
+Set it to true to let the model start a turn during silence without a prompt.
+
 ## Startup silence
 
 `prime_silence_units` is a nonnegative integer process setting. It defaults to
