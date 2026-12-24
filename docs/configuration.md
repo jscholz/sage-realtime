@@ -29,8 +29,10 @@ Omit `assist.checks` or set it to `null` to follow the speech mode. Checks
 are off in `always` calls and on in `never` and `when_addressed` meetings.
 Use `true` or `false` to keep checks enabled or disabled across mode changes.
 `assist.check_thinking` selects careful or fast checking when checks are enabled.
-The demo's “Careful answer checks” switch explicitly enables careful checks
-or disables checks for the next conversation.
+The demo's “Check answers afterwards (legacy)” switch sends `checks` for the
+next conversation only after someone has changed it in that browser. Until
+then the page omits the field and these defaults apply. The page no longer
+sends `check_thinking`.
 
 ## Startup silence
 

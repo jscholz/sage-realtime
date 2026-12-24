@@ -76,7 +76,7 @@ hello or Realtime URL still controls the turn-taking nudge.
   Session names override these defaults. Wake matching runs only with
   `speak: "when_addressed"`, which requires a hosted transcriber and at
   least one name. The demo page requests this mode when both are configured.
-  The page's “Careful answer checks” switch enables careful checks or disables checks.
+  The page's “Check answers afterwards (legacy)” switch overrides `assist.checks` once changed in that browser.
   Fast checks use request fields from `assist.fast_check`. Enable `early_handoff`
   only if speculative demo agent calls are safe.
 * The browser gets the reference agent. On `/v1/realtime` the caller

@@ -205,11 +205,12 @@ audio starts leave the voice model's existing context intact.
 The client tracks completed, interrupted and cancelled model replies per
 utterance. If another speaker cuts off a promise or refusal, the client
 immediately requests help for the original utterance. A completed promise or
-refusal can still trigger a hand-over after another reply. A claim about
-personal data gets an answer check even when the supervisor chose to leave
-the turn alone. The English patterns cover common sources such as mail and
-calendar entries and use the abilities text for extra topics. The checker
-also runs for granted meeting replies.
+refusal can still trigger a hand-over after another reply. When checks are
+on, a claim about personal data gets an answer check even when the supervisor
+chose to leave the turn alone, and the checker also runs for granted meeting
+replies. The English patterns cover common sources such as mail and
+calendar entries and use the abilities text for extra topics. Checks are off
+in default calls. See [Answer checks in calls](#answer-checks-in-calls).
 
 ## Replay a call
 
@@ -287,7 +288,8 @@ directly to the link. Unknown IDs are dropped. Text submitted before
 the last unit waits up to 30 seconds. Text can also arrive after another
 utterance. A revision supersedes an unfinished decision. It cannot recall a
 grant or a request already sent. Send stable text for actions with side effects.
-Late delegates for a previous utterance carry `ttl_ms=2000`.
+Late delegates for a previous utterance carry `ttl_ms=2000`. A call-mode
+retry after a cut reply keeps the default 12 seconds instead.
 Only the current utterance gets one retry on expiry.
 
 For live typed messages sent after audio starts, keep the sent texts in
@@ -334,13 +336,30 @@ model answer covers a supervisor delegation. A promise such as “let me
 check” still gets the usual retry. If the server reports coverage while
 the reply is in progress, Assist waits for `sage.reply.done`. An interrupted
 or cancelled reply lets the hand-over proceed with the original query.
-A call already dispatched keeps its call ID.
+That retry keeps the default 12-second lifetime, so it can wait out a
+reply to the next utterance. A call already dispatched keeps its call ID.
+A reply that ended before the user finished the utterance, such as a
+backchannel, does not cover it (compared by `last_seq` and `ended_seq`).
 
 Each utterance gets its own transcript and supervision. A new utterance
 does not cancel a dispatched hand-over, regardless of how long the voice
 spoke before the interruption. As with existing hand-overs, the result can
 be spoken after the user has moved on. If the model answers the follow-up
 itself, the user can hear two answers.
+
+Accepted consequences in default calls:
+
+* A wrong or made-up completed answer stands. No backend call follows it.
+* A result can be spoken after the user has moved on.
+* The user can hear two answers if the model also answers a follow-up itself.
+* With `audit="merged"`, a `tool` decision that arrives after the next
+  utterance began is not sent. This is unchanged.
+
+The log shows each case. A delegation that a completed reply covers is an
+`assist.decision` with decision `covered`, reason `model_replied` and the
+`reply_id`. A suppressed merged `say` is an `assist.dropped` with reason
+`call_mode`. A retry after a cut reply has decision `retry` and the reply's
+end reason. Set `checks=True` to restore checks and corrections.
 
 This follows three call failures. Twice a correction arrived during playback
 and became part of the answer. In a third call, a reply cut after three

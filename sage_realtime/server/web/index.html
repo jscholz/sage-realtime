@@ -62,8 +62,8 @@
           <input type="checkbox" id="barge" checked><span class="track"></span><span>Voice interrupts it</span><span class="q">?</span></label>
         <label class="toggle assist" data-tip="The backend LLM reads what you say (as text, about three seconds after you stop) and can make the voice model hand a question over, or keep it silent after 'be quiet'. Why: on its own this model handed over 3 of 8 questions it should have, and would not stay quiet. Cost: a second decider, a delay, and a dependence on the transcript.">
           <input type="checkbox" id="supervisor" checked><span class="track"></span><span>Supervisor</span><span class="q">?</span></label>
-        <label class="toggle assist" data-tip="When the voice model has already answered and the supervisor would hand the question over, the backend LLM checks the answer instead: silent if it is right, a short correction if not. Careful: the backend LLM may think first (about 1.4 s; caught every wrong answer in a 60-question test). Off disables answer checks and corrections.">
-          <input type="checkbox" id="checkThink"><span class="track"></span><span>Careful answer checks</span><span class="q">?</span></label>
+        <label class="toggle assist" data-tip="Legacy. On: after the voice model has answered, the backend LLM checks the answer and may speak a short correction. Off: no checks or corrections; a question is answered by the voice model or by a spoken hand-over result. Untouched, the server setting decides: off in calls, on when the model speaks only when addressed.">
+          <input type="checkbox" id="answerChecks"><span class="track"></span><span>Check answers afterwards (legacy)</span><span class="q">?</span></label>
         <p class="fine">Apply from the next conversation.</p>
       </details>
 

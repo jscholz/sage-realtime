@@ -829,8 +829,8 @@ class Assist:
             after, turn.waiting_handover = turn.waiting_handover, None
             await self._handover(turn, after or None, granted=True)
 
-    def _decision(self, turn, kind, reason, query=""):
-        event = dict(type="assist.decision", utterance_id=turn.uid, decision=kind, query=query, reason=reason)
+    def _decision(self, turn, kind, reason, query="", **fields):
+        event = dict(type="assist.decision", utterance_id=turn.uid, decision=kind, query=query, reason=reason, **fields)
         if (self.audit == "shadow" and kind in ("delegate", "quiet", "resume", "inject", "confirmed", "leave", "answer")
                 and (kind not in ("leave", "answer") or turn.separate_ms is None)):
             turn.separate_outcome = {"delegate": "tool", "inject": "say", "confirmed": "leave",
@@ -879,7 +879,7 @@ class Assist:
             decision = Decision("delegate", text)
         await self._execute(turn, Consultation(decision, reason, text, promised, cut))
 
-    async def _handover(self, turn, after=None, granted=False):
+    async def _handover(self, turn, after=None, granted=False, cut=False):
         if self.turns.get(turn.uid) is not turn or (turn.asked and not after):
             return
         # While the model may not speak (speak "never" / "when_addressed"), nothing goes to the agent
@@ -891,7 +891,9 @@ class Assist:
         turn.asked = True
         turn.after = after
         condition = dict(unless_replied_after=after) if after else dict(unless_replied=True)
-        if turn.uid != self.current:
+        # A retry after a cut reply keeps the default lifetime. It must outlast
+        # a reply to the next utterance, and nothing retries it on expiry.
+        if turn.uid != self.current and not cut:
             condition["ttl_ms"] = 2000
         try:
             revision = turn.revision
@@ -965,8 +967,10 @@ class Assist:
                 # The conditional command never ran. Retain the original query.
                 reason = kind if promise and reply["text"].strip() else reply["reason"]
                 self._decision(turn, "retry", reason if cut else "promise", turn.decision.query)
-                await self._handover(turn, rid)
-            elif not self._unchecked_call and turn.audit_context and turn.audited_reply != rid:
+                await self._handover(turn, rid, cut=cut)
+            elif self._unchecked_call:
+                self._decision(turn, "covered", "model_replied", turn.decision.query, reply_id=rid)
+            elif turn.audit_context and turn.audited_reply != rid:
                 turn.asked = False
                 self._audit(turn, reply)
             return
@@ -981,7 +985,10 @@ class Assist:
                 await self._handover(turn, next(reversed(turn.replies)))
                 return
         kind = self._classify(turn, reply, covered=True)
-        if kind in ("answer", "fabrication-risk"):
+        if self._unchecked_call:
+            if turn.decision:
+                self._decision(turn, "covered", "model_replied", turn.decision.query, reply_id=reply["reply_id"])
+        elif kind in ("answer", "fabrication-risk"):
             self._schedule_check(turn, reply, kind)
 
     async def _filter_result(self, text):
@@ -1155,6 +1162,7 @@ class Assist:
 
         kind = decision.decision
         if merged and self._unchecked_call and kind == "say":
+            self._log_say_drop(turn, rid, "call_mode")
             return
         self._decision(turn, kind, reason, decision.query)
         if merged:
@@ -1181,10 +1189,14 @@ class Assist:
         if kind in ("delegate", "tool"):
             if not merged and not self._consult_current(turn, result):
                 return
-            if self._unchecked_call and turn.replies and not promised:
+            last = next(reversed(turn.replies.values()), None)
+            # A reply that ended before the user finished, such as a backchannel, answers nothing.
+            early = bool(self._unchecked_call and last and not promised and turn.end is not None
+                         and last.get("last_seq", turn.end) < turn.end)
+            if self._unchecked_call and last and not promised and not early:
                 turn.decision = Decision("delegate", decision.query) if merged else decision
                 turn.asked = True
-                await self._covered_reply(turn, next(reversed(turn.replies.values())))
+                await self._covered_reply(turn, last)
                 return
             if promised or (merged and rid):
                 reply_id = promised["reply_id"] if promised else rid
@@ -1199,7 +1211,7 @@ class Assist:
                 turn.asked = True
                 await self._covered_reply(turn, next(reversed(turn.replies.values())))
             else:
-                await self._handover(turn, next(reversed(turn.replies)) if promised else None)
+                await self._handover(turn, next(reversed(turn.replies)) if promised or early else None)
         elif kind == "leave" and not promised and turn.waiting_handover is None:
             turn.decision = decision
         elif kind == "say":
@@ -1277,9 +1289,10 @@ class Assist:
                              correction_of=reply["reply_id"])
 
     async def _say(self, turn, decision, revision, rid):
-        content = await self._filter_result(decision.query) if self.result_filter else decision.query
         if self._unchecked_call:
+            self._log_say_drop(turn, rid, "call_mode")
             return
+        content = await self._filter_result(decision.query) if self.result_filter else decision.query
         if rid is None and (turn.granted or turn.held in self.grants):
             self._log_say_drop(turn, rid, "awaiting_voice")
             return
