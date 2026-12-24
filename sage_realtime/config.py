@@ -45,8 +45,8 @@ class Settings(BaseModel):
 
 
 class Policy(Settings):
-    speech_context_limit: Count = 900
-    speech_context_keep: Integer = Field(500, ge=1)
+    speech_context_limit: Count = 1300
+    speech_context_keep: Integer = Field(600, ge=1)
     prime_silence_units: Count = 2
     echo_guard_rms: Level = .015
     speaking_rms: Level = .002

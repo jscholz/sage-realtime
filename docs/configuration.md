@@ -41,9 +41,9 @@ at its hold deadline, the engine ends the old reply before injection.
 
 Within a reply the speech model uses a sliding window. After each chunk,
 including a closing tail, the engine checks `speech_context_limit` (default
-900 positions). Set it to 0 for an unbounded cache. Above the limit, the
+1300 positions, about 45 seconds of speech). Set it to 0 for an unbounded cache. Above the limit, the
 engine removes the oldest groups until at most `speech_context_keep`
-positions remain (default 500, capped at the limit). Each group contains
+positions remain (default 600, capped at the limit). Each group contains
 the text condition, audio start marker and corresponding speech tokens.
 The newest group stays intact even if larger than the target, unless it
 alone exceeds the limit. In that case the engine keeps its most recent
