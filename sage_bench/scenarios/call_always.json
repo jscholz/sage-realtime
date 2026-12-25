@@ -19,7 +19,7 @@
     }
   ],
   "agent": {
-    "answer": "The meeting starts at noon.",
+    "answer": "Paris is the capital of France, and Rome is the capital of Italy.",
     "delay": 1
   },
   "acoustics": {

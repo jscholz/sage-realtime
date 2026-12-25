@@ -64,7 +64,7 @@ class SageRealtimeTransport:
         self.assist = await Assist.connect(
             self.url, self.transcripts, self.decider if active else None,
             names=self.names if wake else (), settings=options,
-            supervisor=active, promises=active, checks=active,
+            supervisor=active, promises=active, checks=None if active else False,
             on_receive=self.capture.receive if self.capture else None,
             on_event=self.queue.put_nowait, log=log)
         self.link = self.assist.link

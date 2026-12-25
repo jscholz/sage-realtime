@@ -55,7 +55,7 @@ def main():
         decider = None
         if args.llm_url:
             decider = OpenAICompatibleDecider(args.llm_url, args.model, api_key_env=args.llm_key_env)
-        transport = SageRealtimeTransport(args.url, decider, active_assist=args.active_assist)
+        transport = SageRealtimeTransport(args.url, decider, active_assist=args.active_assist or bool(case.get("active_assist")))
     try:
         result = asyncio.run(run(case, transport, tts=PiperCommand(args.tts_command), voice=args.tts_voice,
                                  save_capture=args.save_capture))
