@@ -125,6 +125,9 @@ See [configuration scopes and policy defaults](docs/configuration.md) for
 the server thresholds and session overrides. The following deprecated keys
 are translated at startup with a warning. Supplying both spellings is an error.
 
+[Known limits of the speech stream](docs/model-limits.md) records what was
+measured on a running server and the rules that follow from it.
+
 | Old service key | Current key |
 | --- | --- |
 | `backend` | `assist.llm` |
