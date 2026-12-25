@@ -401,7 +401,8 @@ comparison, local test included, against a real decider. It exits nonzero
 if any answer that should be spoken was withheld.
 
 Run `python bench/supervisor_eval.py --llm-url URL --model NAME` to score the
-supervisor's routing decision (leave, answer, delegate, quiet, resume) on
+supervisor's routing decision (leave, answer, delegate, quiet, resume, and
+steer or cancel in the cases with a running request) on
 `bench/supervisor_cases.json`. A request that needed the agent and was not
 delegated is the dangerous error, because whatever the voice says then stands;
 any such error makes the exit status nonzero. `--prompt FILE` scores another
@@ -607,6 +608,80 @@ held one as `held_utterance_id`). A held request that is not sent logs
 `assist.dropped` with `decision: "hold"` and the reason `muted`, `quiet`
 or `superseded`. `assist.transcript` keeps the words of each utterance as
 spoken.
+
+## Steering and cancelling a running request
+
+An agent can take a while. Meanwhile the user may change the request
+("actually make it Friday", "also include the weekend") or withdraw it
+("never mind", "forget it"). By default such words are judged as a new
+request. Give Assist one or both of these hooks, next to `agent`, and the
+supervisor can route them to the request that is still running:
+
+```python
+async def on_steer(request, text) -> bool: ...   # may also be a plain function
+async def on_cancel(request) -> None: ...
+
+assist = Assist(link, stt, llm, agent=agent, on_steer=on_steer, on_cancel=on_cancel)
+```
+
+`request` is the same `Request` object the `agent` callable received for
+that call, and `text` is the user's change as a short instruction.
+
+A request is running from the moment Assist awaits `agent(request)` until
+that returns or raises. When a new utterance is judged in a call
+(`speak: "always"`, separate supervisor, not muted, not quiet) while a
+request for an earlier utterance is running, the supervisor's note gains
+`"running"` (the query of the most recent running request, as it was asked,
+before any `request_wrapper`) and its prompt gains a passage
+(`prompts/steer.txt`) that offers two more decisions:
+
+* `steer`: the latest words change, narrow or add to the running request.
+  Assist logs `assist.decision` `steer` with `call_id` and `text` and calls
+  `on_steer(request, text)`. **Return true only if the single answer your
+  agent callable returns for that `call_id` will reflect the change.** The
+  new utterance then gets no hand-over of its own: the answer arrives
+  through the running call. Return false if you cannot promise that.
+  Assist then cancels the running call as below (calling `on_cancel` if
+  given) and hands over a new request for the new utterance, whose query is
+  the original query followed by the change (`delegate`, reason
+  `steer_restart`). A hook that raises counts as false and logs
+  `assist.warning`.
+* `cancel`: clear intent to withdraw the running request, not a mere
+  "stop", "thanks" or "wait". Assist logs `assist.decision` `cancel` with
+  `call_id`, calls `on_cancel(request)`, sends `sage.cancel` for the call
+  and abandons it: if the agent callable still returns, its answer is not
+  sent, compared or logged, and if it raises, nothing is reported.
+
+`steer` is offered only with `on_steer`, `cancel` only with `on_cancel`. A
+decision that was not offered counts as `leave`, like any invalid one.
+Without either hook nothing changes: the prompt, the note and the schema
+are the same as before, to the byte.
+
+There is one answer per `call_id`, always: the running call's after a
+steer, none after a cancel, and the new call's after a restart.
+
+The limits:
+
+* If the running call finishes while the supervisor is deciding, no hook is
+  called: `steer` becomes an ordinary `delegate` of the user's words and
+  `cancel` becomes `leave` (both with reason `call_finished`). A call that
+  finishes while `on_steer` is still deciding and then refuses is not
+  cancelled either: its answer is out, and the new request follows.
+* An answer that is being compared with the voice's reply, or filtered, has
+  left the agent: it is no longer running and can be neither steered nor
+  cancelled.
+* After a steer the answer still belongs to the first utterance: it is
+  compared with what the voice said to that one, and it is read on in parts
+  under that one, so the reading stops at the next utterance as usual.
+* Calls you answer yourself with `answer_call` are not tracked, nor is an
+  early hand-off (`early_handoff`): for those nothing is offered.
+* A new request about the user's own data is handed over on its transcript
+  without the supervisor, also while another request runs: it is a new
+  request, never a steer.
+* The voice model is not told. It may acknowledge the change in its own
+  words, or ask the agent again by itself.
+* Meetings (`speak: "never"` or `"when_addressed"`) and the merged and
+  shadow audits never offer these decisions.
 
 ## How much of an answer is spoken
 

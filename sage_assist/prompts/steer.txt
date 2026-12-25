@@ -1,0 +1,4 @@
+"running" is a request the agent is still working on. While it runs, these decisions are also possible:
+- steer: "latest" changes, narrows or adds to the running request ("actually make it Friday", "also include the weekend"). Set query to the change alone as a short standalone instruction.
+- cancel: "latest" clearly withdraws the running request ("never mind", "forget it"). Not for ending a reply, thanking or pausing ("stop", "thanks", "wait"): those stay leave or quiet.
+A new request that does not touch the running one is judged as before.

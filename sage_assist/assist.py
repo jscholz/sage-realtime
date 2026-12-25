@@ -18,7 +18,7 @@ from .playback import valid_playback, wire_playback
 from .self_speech import SelfSpeechFilter
 from .shaping import shape
 from .profile import DEFAULT_USER_NAME, Profile
-from .supervisor import (CHECK, HANDOFF, Decision, adds_to_reply, check_question, check_verdict, classify_reply, consult,
+from .supervisor import (CHECK, HANDOFF, STEERING, Decision, adds_to_reply, check_question, check_verdict, classify_reply, consult,
                          consult_context, personal_request)
 from .transcribe import AudioChunk, ExternalTranscripts, Transcriber, Transcript, UtteranceCutter, plausible_transcript
 from .wake import addressed, dismissed, follow_up, unfinished
@@ -103,6 +103,7 @@ class Consultation:
     text: str
     promised: dict | None
     cut: bool | None
+    running: str | None = None  # the call that steer and cancel were offered for
 
 
 @dataclass(frozen=True)
@@ -174,7 +175,8 @@ class Assist:
             raise
 
     def __init__(self, link: SageLink, transcriber: Transcriber | ExternalTranscripts | None = None,
-                 decider: Decider | None = None, *, agent: Agent | None = None, names: Sequence[str] | None = None,
+                 decider: Decider | None = None, *, agent: Agent | None = None, on_steer=None, on_cancel=None,
+                 names: Sequence[str] | None = None,
                  profile: Profile | None = None, attention_s: float | None = None, on_decision=None, result_filter=None, request_wrapper=None,
                  supervisor: bool = True, checks: bool | None = None, promises: bool = True, early_handoff: bool = False,
                  personal_handover: bool = True, judged_address: bool = False,
@@ -215,6 +217,9 @@ class Assist:
         if names is None:
             names = profile.names if profile else ()
         self.agent, self.names, self.log = agent, tuple(names), log
+        self.on_steer, self.on_cancel = on_steer, on_cancel
+        self.running: dict[str, tuple[Request, str]] = {}  # call id -> the request the agent is answering, and its plain query
+        self.abandoned: set[str] = set()                   # cancelled calls whose agent has not returned yet
         self.wake_enabled = True  # Hosted sessions may use names solely as transcription hints.
         self.supervisor, self._checks, self.promises = supervisor, checks, promises
         self.early_handoff, self.voice_filter, self.camera = early_handoff and self.audit != "merged", voice_filter, camera
@@ -1016,17 +1021,70 @@ class Assist:
         return await self._transform("request_wrapper", query, context)
 
     async def _consult(self, turn, text, lines, promised=None):
+        cid = self._steerable(turn)
         context = consult_context(text, lines, camera=self.camera, quiet=self.quiet, attention=self._attentive(turn),
-                                  promised=promised["text"] if promised else None)
+                                  promised=promised["text"] if promised else None,
+                                  running=self.running[cid][1] if cid else None)
         reason = self._classify(turn, promised) if promised else "supervisor"
         cut = promised and promised["reason"] != "completed"
         if promised and (cut or not self.decider or reason == "decline-or-deflect" or HANDOFF.search(promised["text"])):
             decision = Decision("delegate", text)
         else:
-            decision = await consult(self.decider, context, self.supervisor_options, profile=self.profile)
+            offered = tuple(kind for kind in STEERING if getattr(self, "on_" + kind)) if cid else ()
+            decision = await consult(self.decider, context, self.supervisor_options, profile=self.profile,
+                                     offered=offered)
         if promised and decision.decision == "leave":
             decision = Decision("delegate", text)
-        await self._execute(turn, Consultation(decision, reason, text, promised, cut))
+        await self._execute(turn, Consultation(decision, reason, text, promised, cut, cid))
+
+    def _steerable(self, turn):
+        """The latest running call for an earlier utterance, in a call whose integrator can steer or cancel."""
+        if (not (self.on_steer or self.on_cancel) or self.speak != "always" or self.audit != "separate"
+                or self.muted or self.quiet):
+            return None
+        order = list(self.turns)
+        earlier = set(order[:order.index(turn.uid)]) if turn.uid in order else set()
+        # A call without a known utterance (the voice asked by itself, or its utterance was evicted) counts as earlier.
+        return next((cid for cid, (request, _) in reversed(self.running.items())
+                     if request.utterance_id in earlier or request.utterance_id not in order), None)
+
+    async def _hook(self, name, *args):
+        try:
+            result = getattr(self, name)(*args)
+            return await result if isawaitable(result) else result
+        except Exception as error:
+            self.log(dict(type="assist.warning", hook=name, error=str(error)))
+
+    async def _abandon(self, cid):
+        """Withdraw a running call: whatever its agent still returns is dropped (see _respond)."""
+        request, _ = self.running.pop(cid)
+        self.abandoned.add(cid)
+        self.lines.append((None, "[backend request cancelled]"))
+        if self.on_cancel:
+            await self._hook("on_cancel", request)
+        await self._send("sage.cancel", target=cid)  # The server neither waits for the result nor reports a timeout.
+
+    async def _steer(self, turn, result):
+        kind, text, cid = result.decision.decision, result.decision.query, result.running
+        if cid not in self.running:
+            # The call finished while the supervisor was thinking: its answer is on its way, nothing to change.
+            late = Decision("delegate", text, result.decision.form) if kind == "steer" else Decision("leave")
+            return await self._execute(turn, replace(result, decision=late, reason="call_finished", running=None))
+        request, original = self.running[cid]
+        self._decision(turn, kind, result.reason, text, call_id=cid, **(dict(text=text) if kind == "steer" else {}))
+        turn.asked = True  # Answered through the running call, or withdrawn: no hand-over, no promise retry.
+        if kind == "cancel":
+            return await self._abandon(cid)
+        if await self._hook("on_steer", request, text):
+            return
+        if cid in self.running:  # Not if the call finished during the hook: that answer is already out.
+            await self._abandon(cid)
+        # The agent could not take the change: ask again, with the change, on behalf of the new utterance.
+        stop = "" if original.rstrip().endswith((".", "!", "?")) else "."
+        turn.asked = False
+        turn.decision = Decision("delegate", f"{original.rstrip()}{stop} {text}", request.form)
+        self._decision(turn, "delegate", "steer_restart", turn.decision.query, call_id=cid)
+        await self._handover(turn)
 
     async def _handover(self, turn, after=None, granted=False):
         if self.turns.get(turn.uid) is not turn or (turn.asked and not after):
@@ -1208,15 +1266,28 @@ class Assist:
         return True
 
     async def _respond(self, request, early, turn, wrapped):
+        cid = request.call_id
         try:
+            plain = turn.decision.query if wrapped and turn.decision else request.query  # as asked, before any wrapper
             if not early and not wrapped and self.request_wrapper:
                 request = replace(request, query=await self._wrap(request.query, turn))
-            reply = await (early or self.agent(request))
-            if self.result_filter:
+            if not early:  # An early answer was asked for under another id: it cannot be steered.
+                self.running[cid] = (request, plain)
+            try:
+                reply = await (early or self.agent(request))
+            finally:
+                self.running.pop(cid, None)
+            if self.result_filter and cid not in self.abandoned:
                 reply = await self._filter_result(reply)
         except Exception as error:
+            if cid in self.abandoned:  # A withdrawn call owes no answer, so its failure is none either.
+                self.abandoned.discard(cid)
+                return
             self.log(dict(type="assist.error", call_id=request.call_id, error=str(error)))
             await self._output(request.call_id, dict(error="The agent did not answer."))
+            return
+        if cid in self.abandoned:
+            self.abandoned.discard(cid)
             return
         if wrapped and await self._repeats(turn, request.call_id, reply):
             return
@@ -1335,10 +1406,13 @@ class Assist:
             rid, revision = result.rid, result.revision
             promised = None
         else:
-            if result.decision.decision not in ("leave", "answer", "delegate", "quiet", "resume"):
+            offered = STEERING if result.running else ()  # consult() already refused a kind that was not offered.
+            if result.decision.decision not in ("leave", "answer", "delegate", "quiet", "resume", *offered):
                 return
             if not self._consult_current(turn, result):
                 return
+            if result.decision.decision in offered:
+                return await self._steer(turn, result)
             decision, reason, promised = result.decision, result.reason, result.promised
             if turn.prefix and decision.decision in ("leave", "answer") and not promised:
                 # The first half was already judged to need the backend. A joined

@@ -46,7 +46,7 @@ def right(case, _prompt=None):
 
 
 def test_cases():
-    assert 55 <= len(CASES) <= 70
+    assert 55 <= len(CASES) <= 85
     kinds = Counter(case["category"] for case in CASES)
     assert set(kinds) == set(ev.CATEGORIES) and kinds["backend"] >= 25 and kinds["voice"] >= 12, kinds
     assert all(kinds[c] >= 5 for c in ev.CATEGORIES), kinds
@@ -89,10 +89,13 @@ async def requests():
     assert len(stub.requests) == len(CASES) and all(d == [c["accept"][0]] for c, d, _, _ in rows)
     for case, (messages, schema, options, timeout_s) in zip(CASES, stub.requests):
         system, user = messages
-        assert (system["role"], user["role"]) == ("system", "user") and schema == SCHEMA and timeout_s == 12
+        running = "running" in case["context"]  # Only such a case is offered steer and cancel; the others are sent as ever.
+        assert (system["role"], user["role"]) == ("system", "user") and timeout_s == 12
+        assert schema == (supervisor.schema(supervisor.STEERING) if running else SCHEMA)
+        assert (supervisor.STEER in system["content"]) == running == ("running" in json.loads(user["content"]))
         assert options == {"temperature": 0, "max_tokens": 1000}
         profile = PROFILES[case["profile"]]
-        assert system["content"].startswith(LIBRARY) and (system["content"] == LIBRARY) == (profile is None)
+        assert system["content"].startswith(LIBRARY) and (system["content"] == LIBRARY) == (profile is None and not running)
         if profile:
             assert f"This is a {profile.context}." in system["content"] or "This is a meeting." in system["content"]
         note = json.loads(user["content"])
