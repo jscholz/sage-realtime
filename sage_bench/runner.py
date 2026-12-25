@@ -20,6 +20,14 @@ from .transport import DeciderSink, SageRealtimeTransport, TranscriptSink, Trans
 BLOCK = RATE // 10
 
 
+
+def scripted_answer(agent, query):
+    """A scenario can script one answer per request. A query can mention earlier questions too (a
+    follow-up resolved against them), so the entry whose text occurs last in it is the one asked about."""
+    text = (query or "").lower()
+    found = [(text.rfind(a["match"].lower()), a["answer"]) for a in agent.get("answers", ())]
+    return max(found, default=(-1, None))[1] if any(at >= 0 for at, _ in found) else agent["answer"]
+
 async def run(case, transport: Transport, *, tts: TTS | None = None, voice=None, save_capture=None,
               capture=None, stop_after_reply=False, uplink=None):
     cfg = case["acoustics"]
@@ -70,9 +78,7 @@ async def run(case, transport: Transport, *, tts: TTS | None = None, voice=None,
         agent = case.get("agent") or dict(delay=1, answer="No backend is available for that request.")
         await asyncio.sleep(agent["delay"])
         events.append((elapsed(), dict(type="answered", call_id=cid)))
-        # A scenario can script one answer per request: the first entry whose text occurs in the query.
-        said = next((a["answer"] for a in agent.get("answers", ()) if a["match"].lower() in (query or "").lower()),
-                    agent["answer"])
+        said = scripted_answer(agent, query)
         if await transport.answer_call(cid, said) is False:
             events.append((elapsed(), dict(type="withheld", call_id=cid)))  # the voice had already said it
 

@@ -382,5 +382,15 @@ class Acoustics(unittest.TestCase):
         self.assertTrue(np.isfinite(h).all() and np.any(h))
 
 
+class ScriptedAnswers(unittest.TestCase):
+    def test_last_mentioned_question_is_the_one_asked(self):
+        from sage_bench.runner import scripted_answer
+        agent = dict(answer="default", answers=[dict(match="france", answer="Paris"), dict(match="ital", answer="Rome")])
+        self.assertEqual(scripted_answer(agent, "What is the capital of France?"), "Paris")
+        self.assertEqual(scripted_answer(agent, "After the capital of France: what is the capital of Italy?"), "Rome")
+        self.assertEqual(scripted_answer(agent, "Something else"), "default")
+        self.assertEqual(scripted_answer(dict(answer="default"), None), "default")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

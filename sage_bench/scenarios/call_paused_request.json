@@ -1,0 +1,38 @@
+{
+  "seconds": 34,
+  "settings": {
+    "speak": "always",
+    "input": {
+      "echo": "cancelled"
+    },
+    "interrupt_response": true
+  },
+  "acoustics": {
+    "mode": "none",
+    "gain": 0.6,
+    "delay": 0,
+    "jitter_ms": 100
+  },
+  "active_assist": true,
+  "lines": [
+    {
+      "at": 1,
+      "text": "Can you check my calendar for Thursday and",
+      "decision": "delegate"
+    },
+    {
+      "at": 5.2,
+      "text": "tell me what time my dentist appointment is?",
+      "decision": "delegate"
+    }
+  ],
+  "agent": {
+    "answer": "Your dentist appointment is on Thursday at half past two in the afternoon.",
+    "delay": 4
+  },
+  "expect": {
+    "replies_min": 1,
+    "false_interrupts_max": 0,
+    "handover_spoken_within_s": 14
+  }
+}
