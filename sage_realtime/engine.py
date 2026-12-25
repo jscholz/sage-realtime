@@ -173,6 +173,7 @@ class SessionOperations:
         self._inbox = inbox if inbox is not None else ResultInbox()
         self._tail_open = False
         self.owed_result = False  # a result or inject was admitted and has not been voiced yet
+        self.spoken_ms, self.played_before = 0.0, False  # speech in the current utterance; playback last second
 
     @property
     def turn_ended(self) -> bool:
@@ -409,9 +410,19 @@ class Session(SessionOperations):
             yield from thinker.hear_g(embeds, images)
             if speaking:
                 self.heard_ms = max(self.heard_ms if self.since_user == 0 else 0.0, float(evidence.get("longest_ms", 1000)))
-                self.since_user, self.awaiting = 0, True
+                # A click, a breath or the tail of the model's own voice can open an utterance. It is
+                # owed a reply only once it holds real speech, and right after playback only if it is
+                # as loud as an interruption must be (25 Dec: "Sure." said to a 224 ms blip, and its
+                # echo answered in the next second).
+                self.spoken_ms = (self.spoken_ms if self.since_user == 0 else 0.0) + float(evidence.get("plain_ms", 1000))
+                level = float(evidence.get("rms", 1.0))
+                floor = self.policy.barge_rms if playing or self.played_before else self.policy.reply_min_rms
+                self.since_user = 0
+                if self.spoken_ms >= self.policy.reply_min_speech_ms and level >= floor:
+                    self.awaiting = True
             else:
                 self.since_user += 1
+            self.played_before = bool(playing)
             bias = self.assist_bias if (self.awaiting and not speaking and thinker.turn_ended and not self.tail_open
                                         and self.heard_ms >= self.assist_min_speech_ms
                                         and self.assist_after <= self.since_user < self.assist_after + self.assist_units) else 0.0

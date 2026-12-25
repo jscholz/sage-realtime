@@ -25,7 +25,8 @@ class PromptedReplies(unittest.TestCase):
         s.heard_ms, s.assist_min_speech_ms = 0, 0
         s.frames_when, s.allow_interruption = "always", True
         s.listener, s.router = Mock(), None
-        s.gate_input = lambda samples, *_: (samples, {}, self.second.user_speaking, False)
+        self.evidence = {}
+        s.gate_input = lambda samples, *_: (samples, dict(self.evidence), self.second.user_speaking, False)
         s._speak = Mock(return_value=())
         s._continue_tail = Mock(return_value=())
         self.dialogue = dialogue.Dialogue(s)
@@ -91,6 +92,41 @@ class PromptedReplies(unittest.TestCase):
         d.ready.append(engine.ReadyResult("call", "question", "answer"))
         d.step(self.samples, filler=True)
         self.assertEqual(self.session.thinker.inject_g.call_count, 2)
+
+    def heard(self, plain_ms, rms, **kwargs):
+        self.evidence = dict(plain_ms=plain_ms, rms=rms, longest_ms=plain_ms)
+        unit = self.step(speaking=True, **kwargs)
+        self.evidence = {}
+        return unit
+
+    def test_weak_sounds_are_not_owed_a_reply(self):
+        # A blip, a click and a quiet breath open an utterance. The model may not answer them.
+        for plain_ms, rms in ((224, .0024), (64, .0144), (64, .0029), (900, .003)):
+            self.heard(plain_ms, rms)
+            self.assertEqual(self.step("speak").forced, "listen", (plain_ms, rms))
+            self.step()
+            self.step()
+
+    def test_real_speech_is_owed_a_reply(self):
+        for plain_ms, rms in ((300, .03), (616, .0306), (968, .0815)):  # a quick "yes" and two real one-second utterances
+            self.heard(plain_ms, rms)
+            self.assertEqual(self.step("speak").action, "speak", (plain_ms, rms))
+            self.step()
+        # Speech that starts late in one second and carries on is counted together.
+        self.heard(136, .0181)
+        self.heard(200, .02)
+        self.assertEqual(self.step("speak").action, "speak")
+
+    def test_the_seconds_after_playback_need_an_interruption_level(self):
+        # The tail of the model's own voice returns just after playback ends.
+        self.step(playing=True)
+        self.heard(416, .0142)
+        self.assertEqual(self.step("speak").forced, "listen")
+        self.step()
+        # The listener answering at once is louder than that.
+        self.step(playing=True)
+        self.heard(616, .0306)
+        self.assertEqual(self.step("speak").action, "speak")
 
     def test_model_may_decline_when_disabled(self):
         self.session.policy = self.session.policy.model_copy(update=dict(speak_admitted=False))
