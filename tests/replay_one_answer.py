@@ -248,8 +248,12 @@ def compare(before, after, case):
         if e["type"] == "assist.command" and e["event"]["type"] == "conversation.item.create":
             continue
         e = deepcopy(e)
-        if e["type"] == "assist.command":
+        if e["type"] == "assist.command" and e["event"]["type"] == "sage.handover":
             e["event"].pop("unless_replied", None)
+            # A retry after a promise or a cut reply is unconditional too, with the default lifetime.
+            if e["event"].pop("unless_replied_after", None):
+                counts["retry_unconditional"] += 1
+            e["event"].pop("ttl_ms", None)
         expected.append(e)
 
     # One hand-over for the utterance, whatever the voice said. It is applied, and the agent answers.

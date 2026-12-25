@@ -20,11 +20,16 @@ def load(name):
 class ScriptedDecider:
     def __init__(self, lines):
         self.script = {line["text"]: line.get("decision", "leave") for line in lines}
+        self.compared = []
 
     async def complete(self, messages, **kwargs):
         request = json.loads(messages[-1]["content"])
         if request.get("task_id", "").startswith("check_"):
             return Completion(json.dumps(dict(content="CONFIRMED")))
+        if "backend" in request:
+            # A backend answer is compared with the voice's own reply before it is spoken.
+            self.compared.append(request)
+            return Completion(json.dumps(dict(speak=request["voice"] != request["backend"])))
         text = request["latest"]
         decision = self.script.get(text, "leave")
         return Completion(json.dumps(dict(decision=decision, query=text if decision == "delegate" else "")))

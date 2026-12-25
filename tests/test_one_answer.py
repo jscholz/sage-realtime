@@ -481,7 +481,7 @@ async def policy():
     await a.handle(dict(type="sage.command", status="covered", reason="model_replied",
                         id=hand["event_id"], reply_id="r"))
     await a.handle(dict(reply("Partial"), reason="cancelled"))
-    assert a.link.sent[-1]["unless_replied_after"] == "r"
+    assert len(a.link.sent) == 2 and set(a.link.sent[-1]) == PLAIN
 
 
 def test_one_answer():

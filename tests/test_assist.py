@@ -442,7 +442,7 @@ async def failures():
                  source=dict(kind="model"), text="Let me check.")
     link = Link(speech() + [reply])
     await Assist(link, decider=llm, promise_delay=0).run()
-    assert llm.contexts[0]["latest"] == reply["text"] and link.sent[0]["unless_replied_after"] == "r"
+    assert llm.contexts[0]["latest"] == reply["text"] and set(link.sent[0]) == {"type", "event_id", "utterance_id", "query"}
 
     stopped = asyncio.Event()
 

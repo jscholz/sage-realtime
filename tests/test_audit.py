@@ -116,7 +116,7 @@ async def guards():
     await a.handle(reply("Sure,"))
     await settle()
     retry = a.link.of("sage.handover")[1]
-    assert retry["unless_replied_after"] == "r" and retry["query"] == "lookup"
+    assert set(retry) == {"type", "event_id", "utterance_id", "query"} and retry["query"] == "lookup"
 
     # Inside the attention window the audit's judgment decides: "leave" (people talking to each other) grants nothing.
     a, _ = await session("leave", names=["Helper"])

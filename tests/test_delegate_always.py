@@ -224,7 +224,35 @@ async def one_handover():
     assert r.decisions() == [("leave", "supervisor"), ("delegate", "promise")]
     await r.hear("utt_1", QUESTION + " Please.")
     hand = await done(r, 1)
-    assert hand["unless_replied_after"] and len(r.llm.contexts) == 2  # the promise retry keeps its condition
+    assert set(hand) == PLAIN and len(r.llm.contexts) == 2  # the promise retry is unconditional too
+
+    # Two promises in a row. The second finds the first call outstanding, or already answered.
+    for answered in (False, True):
+        r = Rig(("leave", "leave", "leave"), promise_delay=.02)
+        await r.step(user_speaking=True, dt=0)
+        await r.step()
+        await r.hear("utt_1")
+        await r.step("speak", "Let me check.", end_of_turn=True)
+        await asyncio.sleep(.06)
+        await r.flush()
+        await r.step()
+        assert len(r.requests) == 1 and r.receipts == ["applied"]
+        if answered:
+            await r.finish()
+        await r.step("speak", "I'll check.", end_of_turn=True)
+        assert model(r) == ["Let me check.", "I'll check."]
+        hand = await done(r, 1)
+        assert set(hand) == PLAIN and r.decisions() == [("leave", "supervisor"), ("delegate", "promise")]
+        assert r.llm.compared[0]["voice"] == ("Let me check." if answered else "Let me check. I'll check.")
+
+    # A request about the user's data, then a promise.
+    r = Rig(promise_delay=.02)
+    await r.step(user_speaking=True, dt=0)
+    await r.step()
+    await r.hear("utt_1", DENTIST)
+    await r.step()
+    await r.step("speak", "Let me check.", end_of_turn=True)
+    assert set(await done(r, 1)) == PLAIN and r.decisions() == [("delegate", "personal-request")]
 
     # A cut promise and a delegation, in either order.
     for first in ("delegate", "cut"):
@@ -308,6 +336,22 @@ async def later_events():
     r.llm.gate.set()
     await r.flush()
     assert len(r.link.of("conversation.item.create")) == 1 and not r.link.of("sage.cancel")
+
+    # An integrator that answers the call itself (answer_call) gets the same comparison.
+    for speak in (False, True):
+        r = Rig(("delegate",), speak=speak)
+        r.a.agent = None
+        await replied(r, "It is Lyon.")
+        await r.step()
+        call, = r.server.pending
+        await r.a.answer_call(call, "It is Lyon.")
+        await r.flush()
+        assert len(r.llm.compared) == 1 and not r.server.pending
+        assert [c["target"] for c in r.link.of("sage.cancel")] == ([] if speak else [call])
+        assert len(r.link.of("conversation.item.create")) == speak
+    # A call it does not know is answered as before.
+    await r.a.answer_call("other", "Yes.")
+    assert r.link.sent[-1]["item"]["call_id"] == "other" and len(r.llm.compared) == 1
 
     # The request wrapper is told what the voice has said so far, in a call only.
     seen = []

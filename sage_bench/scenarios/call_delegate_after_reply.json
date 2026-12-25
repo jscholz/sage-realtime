@@ -1,0 +1,34 @@
+{
+  "seconds": 32,
+  "settings": {
+    "speak": "always",
+    "input": {
+      "echo": "cancelled"
+    },
+    "interrupt_response": true
+  },
+  "acoustics": {
+    "mode": "none",
+    "gain": 0.6,
+    "delay": 0,
+    "jitter_ms": 100
+  },
+  "active_assist": true,
+  "transcript_delay": 2.5,
+  "lines": [
+    {
+      "at": 1,
+      "text": "What do the buttons on this device do?",
+      "decision": "delegate"
+    }
+  ],
+  "agent": {
+    "answer": "The left button plays or pauses, and the two on the right turn the volume up and down.",
+    "delay": 6
+  },
+  "expect": {
+    "replies_min": 1,
+    "false_interrupts_max": 0,
+    "handover_spoken_within_s": 20
+  }
+}

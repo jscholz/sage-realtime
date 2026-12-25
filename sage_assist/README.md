@@ -290,7 +290,7 @@ the last unit waits up to 30 seconds. Text can also arrive after another
 utterance. A revision supersedes an unfinished decision. It cannot recall a
 grant or a request already sent. Send stable text for actions with side effects.
 Late delegates for a previous utterance carry `ttl_ms=2000`. In default
-calls a supervisor delegation keeps the default 12 seconds instead.
+calls every hand-over keeps the default 12 seconds instead.
 Only the current utterance gets one retry on expiry.
 
 For live typed messages sent after audio starts, keep the sent texts in
@@ -352,9 +352,10 @@ rule is: the voice answers, and when the supervisor delegates, the backend is
 always asked. Its answer is spoken unless the voice already gave it.
 Assist skips answer checks and never sends `correction_of`.
 
-A supervisor delegation (`delegate`, or `tool` from the merged audit) is sent
-as a plain `sage.handover`, without `unless_replied` or `unless_replied_after`
-and with the default 12-second lifetime. It goes out whether the voice is
+Every hand-over Assist sends in such a call (a supervisor `delegate`, a `tool`
+from the merged audit, a personal request, a retry after a promise or a cut
+reply) is a plain `sage.handover`, without `unless_replied` or
+`unless_replied_after` and with the default 12-second lifetime. It goes out whether the voice is
 silent, speaking, cut off or finished, and whatever it said. No reply covers
 it. The server applies it when the voice is not speaking. Each utterance
 gets one hand-over. If one is already out (a personal request, a promise
@@ -387,10 +388,12 @@ The `request_wrapper` context has `voice_reply`, the completed replies so
 far, in calls.
 
 A promise such as “let me check” that the supervisor left alone still gets
-the usual retry, and so does a promise or refusal that was cut. That retry
-keeps `unless_replied_after`, so a later reply to the same utterance can
-still cover it, and for a previous utterance it carries `ttl_ms=2000` as
-before. Their answers go through the same comparison.
+the usual retry, and so does a promise or refusal that was cut. The voice
+has made a commitment, so that retry is unconditional too: a later filler
+does not cancel it. A second promise for the same utterance sends nothing
+while the first call is outstanding or after it was answered. Their answers
+go through the same comparison. `answer_call` runs the comparison as well,
+for integrators that answer `ask_agent` themselves.
 
 Each utterance gets its own transcript and supervision. A new utterance
 does not cancel a dispatched hand-over, regardless of how long the voice
