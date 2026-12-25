@@ -39,6 +39,21 @@ class Auditor:
         return Completion("say short\nParis." if step == "say" else "leave")
 
 
+class Scripted(LLM):
+    """The scripted decider also compares an agent answer with the voice's reply. The check verdict decides."""
+
+    def __init__(self, decisions, answer):
+        super().__init__(decisions, answer)
+        self.compared = []
+
+    async def complete(self, messages, **kwargs):
+        note = json.loads(messages[-1]["content"])
+        if "backend" not in note:
+            return await super().complete(messages, **kwargs)
+        self.compared.append(note)
+        return Completion(json.dumps(dict(speak=self.answer != "CONFIRMED")))
+
+
 # Generate ordered versions of the review fuzz events. A receipt must refer
 # to a real command, and only a reply to the same utterance can cover it.
 def generate(rng):
@@ -65,7 +80,7 @@ def original(case):
 
 async def replay(cls, modes, options, case, mix):
     decisions = (["leave"] if case.revision else []) + [case.decision, "leave"]
-    link, llm, logs, ids = Link(), LLM(decisions, case.verdict), [], count()
+    link, llm, logs, ids = Link(), Scripted(decisions, case.verdict), [], count()
     now = 11.347
     gate = asyncio.Event()
     if case.audit == "merged":
@@ -181,6 +196,10 @@ async def replay(cls, modes, options, case, mix):
     await settle()
     assert not any(e["type"] == "assist.error" for e in logs), logs
     assert [e["event"] for e in logs if e["type"] == "assist.command"] == link.sent
+    # At most one comparison per agent call, each about a completed reply, and only in a call.
+    assert len(llm.compared) <= sum(applied.values()) and (not llm.compared or a.speak == "always")
+    assert all(note["voice"] == case.text.strip() != "" and case.reason == "completed" for note in llm.compared)
+    mix["compared"] += len(llm.compared)
     mix["merged audit"] += case.audit == "merged"
     for cmd in link.sent:
         mix[cmd["type"]] += 1
@@ -209,7 +228,7 @@ def compare(before, after, case):
     counts = Counter(no_check=len(checks))
     assert len(checks) == sum(e["type"] == "assist.check_started" for e in logs)
     # Remove just the check lifecycle, including its logged wire command.
-    expected = []
+    expected, retried = [], False
     for e in logs:
         if e["type"] in ("assist.check_started", "assist.check"):
             continue
@@ -218,42 +237,39 @@ def compare(before, after, case):
         if e["type"] == "assist.command" and e["event"].get("correction_of") == "r":
             counts["no_correction"] += 1
             continue
-        expected.append(deepcopy(e))
+        # The baseline sent the delegation again after a reply had covered it. Now nothing covers it.
+        if e.get("decision") == "retry":
+            retried = True
+            continue
+        if e["type"] == "assist.command" and e["event"]["type"] == "sage.handover" and retried:
+            retried = False
+            continue
+        # The agent's answer is predicted below.
+        if e["type"] == "assist.command" and e["event"]["type"] == "conversation.item.create":
+            continue
+        e = deepcopy(e)
+        if e["type"] == "assist.command":
+            e["event"].pop("unless_replied", None)
+        expected.append(e)
 
-    # Predict the outcome of a covered command from the baseline receipt, independently of the new logs.
-    initial = [c for c in old if c.get("unless_replied")]
-    retried = any(c.get("unless_replied_after") for c in old)
-    covered = bool(initial) and not retried and case.receipt != "dispatch"
-    if covered and case.reason != "completed":
-        hand, = initial
-        retry = dict(type="assist.decision", utterance_id="u", decision="retry",
-                     reason=case.reason, query=hand["query"])
-        i = next((i for i, e in enumerate(expected) if e.get("utterance_id") == "v"), len(expected))
-        # The retry keeps the default lifetime even after the next utterance began.
-        command = dict(type="sage.handover", event_id=None,
-                       utterance_id="u", query=hand["query"], unless_replied_after="r")
-        expected[i:i] = [retry, dict(type="assist.command", event=command, speak="always")]
-        item = dict(type="function_call_output", call_id="c_u_0", output=json.dumps(dict(reply="Agent answer")))
-        expected.append(dict(type="assist.command", speak="always", event=dict(
-            type="conversation.item.create", event_id=None, item=item)))
-        counts["unfinished"] += 1
-    # The baseline already retried a covered command after a cut promise, with two seconds to live
-    # once the next utterance began. That is the same cut reply, so it gets the default lifetime too.
-    for i, e in enumerate(expected):
-        if e.get("decision") == "retry" and case.reason != "completed":
-            if expected[i + 1]["event"].pop("ttl_ms", None):
-                counts["retry_lifetime"] += 1
-    # A completed reply stands. The only trace is one log entry that names it.
-    notes = [e for e in actual if e.get("decision") == "covered"]
-    actual = [e for e in actual if e.get("decision") != "covered"]
-    if covered and case.reason == "completed":
-        hand, = initial
-        assert notes == [dict(type="assist.decision", utterance_id="u", decision="covered",
-                              reason="model_replied", query=hand["query"], reply_id="r")]
-        counts["covered"] += 1
-    else:
-        assert not notes
-    # IDs shift when a correction disappears or a retry is added.
+    # One hand-over for the utterance, whatever the voice said. It is applied, and the agent answers.
+    hands = [e["event"] for e in expected if e["type"] == "assist.command" and e["event"]["type"] == "sage.handover"]
+    assert len(hands) <= 1 and not [e for e in actual if e.get("decision") in ("covered", "retry")]
+    for hand in hands:
+        counts["delegate_reaches_backend"] += not outputs(old)
+        if case.reason == "completed" and case.text.strip() and case.verdict == "CONFIRMED":
+            # The voice had answered and the comparison found nothing to add: the call is withdrawn.
+            expected.append(dict(type="assist.decision", utterance_id="u", decision="confirmed", query=hand["query"],
+                                 reason="backend_agrees", call_id="c_u_0"))
+            expected.append(dict(type="assist.command", speak="always", event=dict(
+                type="sage.cancel", event_id=None, target="c_u_0")))
+            counts["confirmed_not_spoken"] += 1
+        else:
+            item = dict(type="function_call_output", call_id="c_u_0", output=json.dumps(dict(reply="Agent answer")))
+            expected.append(dict(type="assist.command", speak="always", event=dict(
+                type="conversation.item.create", event_id=None, item=item)))
+            counts["spoken"] += 1
+    # IDs shift when a correction or a retry disappears.
     for i, cmd in enumerate(e["event"] for e in expected if e["type"] == "assist.command"):
         cmd["event_id"] = str(i)
     assert expected == actual
@@ -284,15 +300,22 @@ def classify(before, after, case, strict=True):
         if e["type"] == "assist.dropped" and e.get("reason") == "call_mode":
             assert case.audit == "merged"
             counts["say_dropped"] += 1
-    if missing := outputs(old) - outputs(new):
-        # The merged baseline sent a tool decision after a completed reply. That reply now stands.
-        assert case.audit == "merged" and case.reason == "completed" and counts["covered"] and missing.total() == 1
+    # One agent call per utterance at most. It is answered or withdrawn, never both and never twice.
+    calls = outputs(new) + withdrawn(new)
+    assert not outputs(new) & withdrawn(new) and all(n == 1 and call.endswith("_0") for call, n in calls.items())
+    for e in actual:
+        if e.get("reason") == "backend_agrees":
+            # Only a completed reply can make an agent answer redundant, and only if the comparison says so.
+            assert e["decision"] == "confirmed" and withdrawn(new)[e["call_id"]] and e["utterance_id"] == "u"
+            assert case.reason == "completed" and case.text.strip() and case.verdict == "CONFIRMED"
+            counts["confirmed_not_spoken"] += 1
+    assert counts["confirmed_not_spoken"] == withdrawn(new).total()
+    if missing := outputs(old) - calls:
+        # A conditional command sent in a meeting was covered by a completed reply once the session was a call.
+        assert not strict and case.reason == "completed" and counts["covered"] and missing.total() == 1
         counts["answer_stands"] += 1
-    extra = outputs(new) - outputs(old)
-    if extra:
-        # Only an unfinished reply can add an agent answer, and only one.
-        assert case.reason != "completed" and extra.total() == 1 and outputs(new).total() == 1
-        counts["unfinished"] += 1
+    # A delegation that a reply used to cover now reaches the agent.
+    counts["delegate_reaches_backend"] += (calls - outputs(old)).total()
     if strict:
         assert not ran
         assert neutral(logs) == neutral(actual)
@@ -303,6 +326,17 @@ def unconditional(command):
     return command["type"] == "sage.handover" and not (command.get("unless_replied") or command.get("unless_replied_after"))
 
 
+def withdrawn(commands):
+    return Counter(c["target"] for c in commands if c["type"] == "sage.cancel")
+
+
+def personal_requests(after):
+    """Utterances handed over on their transcript, as the log names them."""
+    new, actual, _ = after
+    named = {e["utterance_id"] for e in actual if e.get("reason") == "personal-request"}
+    return [uid for uid in dict.fromkeys(c["utterance_id"] for c in new if unconditional(c)) if uid in named]
+
+
 def personal(after):
     """A request about the user's own data goes to the agent on its transcript, once, whatever the voice says."""
     new, actual, _ = after
@@ -310,7 +344,7 @@ def personal(after):
     # A switch to a meeting brings its checks back. A call has none.
     assert not [e for e in actual if e.get("speak") == "always" and (
         e["type"] == "assist.check_started" or e["type"] == "assist.command" and e["event"]["type"] == "sage.inject")]
-    for uid in dict.fromkeys(c["utterance_id"] for c in new if unconditional(c)):
+    for uid in personal_requests(after):
         mine = [e for e in actual if e.get("utterance_id") == uid or (
             e["type"] == "assist.command" and e["event"].get("utterance_id") == uid)]
         hands = [e for e in mine if e["type"] == "assist.command" and e["event"]["type"] == "sage.handover"]
@@ -324,8 +358,10 @@ def personal(after):
         later = decisions[decisions.index(("delegate", "personal-request")) + 1:]
         assert later == [("retry", "expired")] * (len(hands) - 1) and len(hands) <= 2, decisions
         counts["personal_handover"] += 1
-    assert outputs(new).total() == len(outputs(new)) <= counts["personal_handover"] + sum(
-        c["type"] == "sage.handover" and not unconditional(c) for c in new)
+    # Each call is answered or withdrawn, once.
+    assert not outputs(new) & withdrawn(new)
+    assert (outputs(new) + withdrawn(new)).total() == len(outputs(new) + withdrawn(new)) <= sum(
+        c["type"] == "sage.handover" for c in new)
     return counts
 
 
@@ -336,7 +372,7 @@ def neutral(logs):
         if e["type"] == "assist.transcript":
             kept.append(e)
         elif e["type"] == "assist.command" and e["event"]["type"] not in (
-                "sage.handover", "sage.inject", "conversation.item.create"):
+                "sage.handover", "sage.inject", "sage.cancel", "conversation.item.create"):
             kept.append(dict(e, event=dict(e["event"], event_id=None)))
         elif (e["type"] == "assist.decision" and e["reason"] not in ("audit", "audit_error")
               and e["decision"] in ("grant", "quiet", "resume", "leave", "answer", "delegate")):
@@ -365,7 +401,7 @@ async def main(ref):
             before = await replay(base, order, options, case, mix)
             after = await replay(Assist, order, options, case, Counter())
             counts["different"] += before != after
-            if expect != same and any(map(unconditional, after[0])):
+            if expect != same and personal_requests(after):
                 # Check the hand-over itself, then every other class with the option off.
                 try:
                     counts.update(personal(after))
@@ -373,7 +409,7 @@ async def main(ref):
                     failures.append((name, i, "personal"))
                     counts["unexpected"] += 1
                 after = await replay(Assist, order, dict(options, personal_handover=False), case, Counter())
-            counts["missing_outputs"] += (outputs(before[0]) - outputs(after[0])).total()
+            counts["missing_outputs"] += (outputs(before[0]) - outputs(after[0]) - withdrawn(after[0])).total()
             try:
                 if expect == same:
                     assert before == after

@@ -521,7 +521,9 @@ async def streaming():
     await assist.handle(dict(speech()[0], source="text"))
     await assist.handle(speech("v")[0])
     await settle()
-    assert llm.contexts[0]["latest"] == QUESTION and link.sent[-1]["ttl_ms"] == 2000
+    # In a call a late delegation keeps the default lifetime, and no reply covers it.
+    assert llm.contexts[0]["latest"] == QUESTION
+    assert set(link.sent[-1]) == {"type", "event_id", "utterance_id", "query"}
     await assist.handle(dict(type="sage.command", id=link.sent[-1]["event_id"], status="expired"))
     assert len(link.of("sage.handover")) == 1
     for i in range(300):

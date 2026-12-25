@@ -1,4 +1,5 @@
 """Decide when to ask for help and check what the voice model said."""
+import asyncio
 import json
 import re
 from dataclasses import dataclass
@@ -9,6 +10,7 @@ from .profile import prompt
 
 SUPERVISOR = (PROMPTS / "supervisor.txt").read_text()
 CHECK = (PROMPTS / "check.txt").read_text()
+COMPARE = (PROMPTS / "compare.txt").read_text()
 DECISIONS = ["leave", "answer", "delegate", "quiet", "resume"]
 SCHEMA = schema_for(decision=dict(type="string", enum=DECISIONS), query=dict(type="string", maxLength=300),
                     form=dict(type="string", enum=["short", "long"]))
@@ -39,6 +41,22 @@ async def consult(llm: Decider, context: dict, options: dict | None = None, *, s
         if strict:  # Offline evaluation must distinguish a failed call from a leave decision.
             raise
         return Decision("leave")
+
+
+async def adds_to_reply(llm: Decider, question: str, voice: str, backend: str, options: dict | None = None) -> bool:
+    """Whether a backend answer is still worth speaking after the voice's own reply. Any failure means yes."""
+    try:
+        note = dict(question=question, voice=voice, backend=backend)
+        messages = [dict(role="system", content=COMPARE),
+                    dict(role="user", content=json.dumps(note, ensure_ascii=False, separators=(",", ":")))]
+        defaults = {"temperature": 0, "max_tokens": 1000}
+        async with asyncio.timeout(8):
+            result = await llm.complete(messages, schema=schema_for(speak=dict(type="boolean")),
+                                        options={**defaults, **(options or {})}, timeout_s=6)
+        text = result.text
+        return json.loads(text[text.find("{"):text.rfind("}") + 1])["speak"] is not False
+    except Exception:
+        return True
 
 
 PROMISE = re.compile(r"\b(let me (check|look|find|see|get|ask|start|write|think)|(?:i'?ll|i will) (check|look|find|get|ask|start|write|have|dictate|read|put)|(?:i'?m|i am) (checking|looking|asking|writing|working on)|(one|just a) (moment|second|sec)|here (it|they) (comes?|are|is))\b", re.I)

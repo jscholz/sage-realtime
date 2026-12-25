@@ -6,7 +6,7 @@ from collections import Counter
 
 from test_assist import Link, LLM, ROOT, QUESTION, settle
 from test_assist_v2 import ASK
-from test_one_answer import Rig
+from test_one_answer import PLAIN, Judge, Rig
 import replay_one_answer as replay
 from sage_assist import Assist, Profile, Transcript
 
@@ -15,7 +15,7 @@ INVENTED = "Your appointment is at 10:30 a.m."
 BASE = "6d0f5c2"  # the last commit before this rule
 
 
-class Slow(LLM):
+class Slow(Judge):
     """A supervisor whose verdict arrives when the test releases it."""
 
     def __init__(self, decisions=()):
@@ -36,7 +36,7 @@ def rig(*decisions, **options):
 def once(r, uid="utt_1", query=DENTIST):
     """One unconditional command, one decision that names the reason, one spoken agent answer."""
     hand, = r.link.of("sage.handover")
-    assert set(hand) == {"type", "event_id", "utterance_id", "query"}, hand
+    assert set(hand) == PLAIN, hand
     assert (hand["utterance_id"], hand["query"]) == (uid, query)
     assert [d for d in r.decisions() if d[0] != "leave"] == [("delegate", "personal-request")], r.decisions()
     assert r.receipts == ["applied"] and [q.query for q in r.requests] == [query]
@@ -148,19 +148,20 @@ async def other_replies():
 
 
 async def unchanged():
-    # Any other question keeps the one-answer rule: the completed reply covers the delegation.
+    # Any other question waits for the supervisor. Its delegation reaches the agent as well,
+    # although the voice has completed a reply.
     for question, options in ((QUESTION, {}), (DENTIST, dict(personal_handover=False))):
         r = Rig(**options)
         await r.step(user_speaking=True, dt=0)
-        done = await r.step("speak", "It is Lyon.", end_of_turn=True)
-        rid, = [e["reply_id"] for e in done if e["type"] == "sage.reply.done"]
+        await r.step("speak", "It is Lyon.", end_of_turn=True)
         await r.step()
         await r.hear("utt_1", question)
+        hand, = r.link.of("sage.handover")
+        assert set(hand) == PLAIN and hand["query"] == question
+        await r.step()
         await r.finish()
-        assert not r.link.sent and not r.requests
-        assert r.decisions() == [("delegate", "supervisor"), ("covered", "model_replied")]
-        assert [e["reply_id"] for e in r.logs if e.get("decision") == "covered"] == [rid]
-        r.quiet()
+        r.answered()
+        assert r.decisions() == [("delegate", "supervisor")]
 
     async def heard(words, speak="always", **options):
         link, llm = Link(), LLM()
@@ -189,33 +190,32 @@ async def unchanged():
     await a.handle(dict(type="sage.utterance", utterance_id="u", started_seq=1))
     await a.transcript(Transcript("u", ASK))
     await settle()
-    assert [c["type"] for c in link.sent] == ["sage.quiet", "sage.handover"] and link.sent[1]["unless_replied"]
+    assert [c["type"] for c in link.sent] == ["sage.quiet", "sage.handover"] and set(link.sent[1]) == PLAIN
 
 
 async def same_as_base():
-    """Meetings, explicit checks and the option turned off send and log exactly what the base revision does."""
+    """Meetings and explicit checks send and log exactly what the base revision does."""
     if subprocess.run(["git", "rev-parse", "-q", "--verify", BASE + "^{commit}"], cwd=ROOT,
                       capture_output=True).returncode:
         print("SKIP comparison: no", BASE)
         return
     base, rng = replay.baseline(BASE), random.Random(731)
     cases = [replay.generate(rng) for _ in range(256)]
-    on, off = dict(checks=True), dict(personal_handover=False)
+    on = dict(checks=True)
     for modes, options in [(("never",), {}), (("when_addressed",), {}), (("never", "when_addressed"), {}),
-                           (("always",), on), (("always", "never"), on), (("always", "when_addressed"), on),
-                           (("always",), off), (("always", "never"), off)]:
+                           (("always",), on), (("always", "never"), on), (("always", "when_addressed"), on)]:
         for i, case in enumerate(cases):
             order = modes if i % 2 else modes[::-1]
             before = await replay.replay(base, order, options, case, Counter())
             after = await replay.replay(Assist, order, options, case, Counter())
             assert before == after, (modes, options, i, case)
-    # The option is what differs in a call, and only for requests about the user's data.
+    # In a call, a request about the user's data is handed over on its transcript, once.
+    # (Other delegations in a call now reach the agent too: see test_delegate_always.py.)
     changed = Counter()
     for case in cases:
-        before = await replay.replay(base, ("always",), {}, case, Counter())
         after = await replay.replay(Assist, ("always",), {}, case, Counter())
-        if before != after:
-            assert ASK in (case.question, case.follow) and any(map(replay.unconditional, after[0])), case
+        if replay.personal_requests(after):
+            assert ASK in (case.question, case.follow), case
             changed.update(replay.personal(after))
     assert changed["personal_handover"]
 
