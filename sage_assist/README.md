@@ -450,8 +450,16 @@ The limits:
   such as “Tell me what this is for.”, is handed over up to
   `continuation_s` later.
 * If the voice answers during the wait, that answer stands and nothing is
-  handed over. If it starts a promise and the speaker goes on over it, the
-  retry sends the half sentence and the rest follows as a second request.
+  handed over.
+* After a join or a revision, the supervisor's verdict on the fuller words
+  decides. If it says the whole sentence needs no hand-over, none is sent,
+  even when the voice had started a promise that the speaker cut.
+* The wait starts at the supervisor's decision, not at the pause. If the
+  next utterance has already begun by then and has no words yet, the
+  request still joins it, and waits up to 8 seconds for those words. A
+  noise that opens an utterance without words costs the same 8 seconds.
+* The words that follow are joined without checking that they belong to
+  the same request.
 
 The log has two `assist.decision` entries with reason `trailing_word`:
 `hold` (after the `delegate` entry it holds back, with the held query) and

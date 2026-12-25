@@ -347,14 +347,53 @@ def pauses(off, on, case, modes):
         assert (note["held_utterance_id"], note["utterance_id"]) == ("u", "v") and held != note["query"]
         assert not on[2] or off[2]
         assert ("u", held) not in after and {q for uid, q in after if uid == "v"} <= {note["query"]}
+        # The supervisor's decision on the joined words is final, also when the held request was the retry of a
+        # cut promise: if it delegates them they go out, or wait for a grant after a switch to a meeting.
+        verdict = [e for e in decisions if e["utterance_id"] == "v" and e["reason"] in ("supervisor", "awaiting_grant")]
+        if ("v", note["query"]) not in after:
+            assert verdict[-1]["decision"] in ("leave", "answer") or (verdict[-1]["decision"] == "held" and len(modes) > 1)
+            return f"joined: {len(before)} -> {len(after)} hand-overs, the supervisor kept the joined words from the agent"
         return f"joined: {len(before)} -> {len(after)} hand-overs"
-    # Not continued. The window invents no request and no agent answer: what goes out, went out without it too.
-    assert set(after) <= set(before) and not outputs(on[0]) - outputs(off[0])
+    # Not continued. The window invents no agent answer.
+    assert not outputs(on[0]) - outputs(off[0])
     held = [e for e in decisions if e["utterance_id"] == "u"]
-    held = held[next(i for i, e in enumerate(held) if e["decision"] == "hold") + 1:]
+    start = next(i for i, e in enumerate(held) if e["decision"] == "hold")
+    retry, first = held[start - 1], held[start]["query"]
+    if (retry["decision"], retry["query"]) == ("delegate", first) and retry["reason"] != "supervisor" and first != case.question:
+        # The hold began at the retry after a reply the user cut, while only the first words of the utterance were
+        # known. Without the window those words went out at once and the full transcript came too late to matter.
+        # Now the request waits for it, and the first words are never sent.
+        assert case.reason != "completed" and ("u", first) in before and ("u", first) not in after
+        sent = [c for c in on[0] if c["type"] == "sage.handover" and c["utterance_id"] == "u"]
+        if not sent:
+            # The supervisor did not hand the full words over, so the retry for the first words is dropped. Here
+            # the window removes a request: without it the cut reply was retried at once, whatever came later.
+            full = [e for e in held[start:] if e["reason"] == "supervisor" and e["query"] == case.question]
+            drop, = [e for e in on[1] if e["type"] == "assist.dropped" and e.get("decision") == "hold"]
+            assert full and full[-1]["decision"] in ("leave", "answer") and drop["reason"] == "superseded"
+            assert not [c for c in on[0] if c["type"] == "sage.handover"]
+            return "held at the retry after a cut reply: dropped, the supervisor kept the full words from the agent"
+        # Every request carries the full words and yields to a reply. One goes out, and one more per logged retry of
+        # a request that did not run (covered or expired, as without the window). At most one reaches the agent.
+        assert all(c["query"] == case.question and (c.get("unless_replied") or c.get("unless_replied_after") == "r") for c in sent)
+        assert len(sent) - sum(e["decision"] == "retry" for e in held[start:]) in (0, 1)
+        assert sum(n for call, n in outputs(on[0]).items() if call.startswith("c_u_")) <= 1
+        # The scripted supervisor answers in order, so the extra consultation for the full words takes the
+        # decision that the next utterance got before: every request of that utterance now missing was left alone.
+        rest = [e for e in decisions if e["utterance_id"] == "v" and e["reason"] == "supervisor"]
+        assert all(pair in before for pair in after if pair[0] != "u")
+        assert all(rest and rest[-1]["decision"] == "leave" for pair in set(before) - set(after) if pair[0] != "u")
+        return "held at the retry after a cut reply: sent with the full words, not the first ones"
+    # Otherwise what goes out, went out without the window too.
+    assert set(after) <= set(before)
+    held = held[start + 1:]
     if [e for e in held if e["decision"] == "delegate" and e["reason"] != "supervisor"]:
-        # The retry is the conditional request that follows the voice's reply. It went out when the reply ended.
+        # The retry is the conditional request that follows the voice's reply, with the held words. After a promise
+        # that finished it went out when the reply ended. A reply the user cut leaves the hold in place.
         assert ("u", case.question) in after
+        if case.reason != "completed":
+            assert any(c.get("unless_replied_after") == "r" for c in on[0] if c.get("query") == case.question)
+            return "held across a cut reply: retried when the wait ended, with the held words"
         return "ended by a retry: sent at once, with the held words"
     if ("u", case.question) not in after:
         if drop := [e for e in on[1] if e["type"] == "assist.dropped" and e.get("decision") == "hold"]:
