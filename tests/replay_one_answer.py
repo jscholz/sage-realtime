@@ -357,4 +357,5 @@ async def main(ref):
 
 
 if __name__ == "__main__":
-    asyncio.run(main(sys.argv[1] if len(sys.argv) > 1 else "origin/main"))
+    # The baseline is the last commit before the one-answer rule.
+    asyncio.run(main(sys.argv[1] if len(sys.argv) > 1 else "176de30"))

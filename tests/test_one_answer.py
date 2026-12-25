@@ -294,6 +294,23 @@ async def coverage():
                            reason="model_replied", query=QUESTION, reply_id=rid)
     r.quiet()
 
+    # A short answer can finish before the server closes the utterance, about a
+    # second after the speech stops. It still covers: the user had stopped talking.
+    r = Rig()
+    await r.step(user_speaking=True, dt=0)
+    await r.step(user_speaking=True)
+    done = await r.step("speak", "Rome.", end_of_turn=True)
+    quick, = [e for e in done if e["type"] == "sage.reply.done"]
+    await r.step()
+    await r.step()
+    turn = r.a.turns["utt_1"]
+    assert turn.end is None or quick["last_seq"] <= turn.end
+    await r.hear("utt_1")
+    await r.finish()
+    assert not r.link.of("sage.handover") and not r.requests
+    assert [e["reply_id"] for e in r.logs if e.get("decision") == "covered"] == [quick["reply_id"]]
+    r.quiet()
+
     # A backchannel that ended while the user was still asking is not an answer.
     for text in ("Mm-hm, go on.", "Okay."):
         r = Rig()
@@ -303,7 +320,7 @@ async def coverage():
         for _ in range(4):
             await r.step(user_speaking=True)
         await r.step()
-        assert early["last_seq"] < r.a.turns["utt_1"].end
+        assert early["last_seq"] < r.a.turns["utt_1"].spoke
         await r.hear("utt_1", "So I was thinking about the trip. " + QUESTION)
         hand, = r.link.of("sage.handover")
         assert hand["unless_replied_after"] == early["reply_id"] and "unless_replied" not in hand

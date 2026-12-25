@@ -59,6 +59,7 @@ class Turn:
     partial: str = ""
     short: bool = False
     end: int | None = None
+    spoke: int | None = None        # last second in which the listener was speaking
     listening: asyncio.Task | None = None
     retried: bool = False
     plain_scheduled: bool = False   # a plain grant is pending in case no held reply arrives
@@ -536,6 +537,8 @@ class Assist:
                 turn.short = turn.end - turn.start <= 1 and event.get("source") != "text"
         elif kind == "sage.unit":
             self.second = event.get("input_seq")
+            if turn and event.get("user_speaking") and self.second is not None:
+                turn.spoke = self.second
             for admitted in event.get("admitted", ()):
                 if admitted.get("kind") == "result":
                     for pending in self.turns.values():
@@ -1190,9 +1193,11 @@ class Assist:
             if not merged and not self._consult_current(turn, result):
                 return
             last = next(reversed(turn.replies.values()), None)
-            # A reply that ended before the user finished, such as a backchannel, answers nothing.
-            early = bool(self._unchecked_call and last and not promised and turn.end is not None
-                         and last.get("last_seq", turn.end) < turn.end)
+            # A reply that ended while the user was still talking, such as a backchannel,
+            # answers nothing. The utterance itself closes about a second after the
+            # speech stops, by which time a short answer may already be finished.
+            early = bool(self._unchecked_call and last and not promised and turn.spoke is not None
+                         and last.get("last_seq", turn.spoke) < turn.spoke)
             if self._unchecked_call and last and not promised and not early:
                 turn.decision = Decision("delegate", decision.query) if merged else decision
                 turn.asked = True
