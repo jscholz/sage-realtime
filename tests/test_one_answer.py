@@ -395,7 +395,7 @@ async def policy():
     # Each completed claim is still playing out when a checker could have intervened.
     for text in (CLAIM, "Your next appointment starts at noon."):
         link, llm = Link(), LLM(["delegate"], "Actually, tomorrow.")
-        a = Assist(link, decider=llm)
+        a = Assist(link, decider=llm, personal_handover=False)
         await a.handle(dict(type="sage.utterance", utterance_id="u", started_seq=1))
         await a.handle(dict(type="sage.unit", input_seq=2, action="speak", utterance_id="u", reply_id="r"))
         await a.handle(reply(text))
@@ -437,7 +437,7 @@ async def policy():
     assert not a.link.sent and not a.checks
 
     for mode in ("merged", "shadow"):
-        a, logs = await session("leave", "say short\nActually, tomorrow.", mode=mode)
+        a, logs = await session("leave", "say short\nActually, tomorrow.", mode=mode, personal_handover=False)
         await hear(a, ASK)
         await a.handle(reply(CLAIM))
         await settle()

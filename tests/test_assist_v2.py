@@ -48,11 +48,11 @@ async def policy():
         assert classify_reply(text) == reason
         decisions = []
         link = Link(speech() + [reply(text)])
-        await Assist(link, STT(ASK), LLM(), promise_delay=0, on_decision=decisions.append).run()
+        await Assist(link, STT(ASK), LLM(), promise_delay=0, personal_handover=False, on_decision=decisions.append).run()
         assert link.sent[0]["unless_replied_after"] == "r" and link.sent[0]["query"] == ASK
         assert decisions[-1]["reason"] == reason
         link = Link()
-        assist = Assist(link, STT(ASK), LLM(), promise_delay=0)
+        assist = Assist(link, STT(ASK), LLM(), promise_delay=0, personal_handover=False)
         for event in speech():
             await assist.handle(event)
         await settle()

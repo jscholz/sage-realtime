@@ -364,9 +364,27 @@ spoke before the interruption. As with existing hand-overs, the result can
 be spoken after the user has moved on. If the model answers the follow-up
 itself, the user can hear two answers.
 
+Requests about the user's own data are the exception. When a transcript, or
+a revision of it, passes the local test that meetings already use at the
+grant (`personal_request`: calendar, mail, files and similar words, or a
+topic named in the profile's `abilities`, asked about as the user's own),
+Assist hands it over at once, without waiting for the supervisor and without
+`unless_replied`. No reply covers that command, and the supervisor is not
+asked about the utterance. The backend's answer is spoken at the next reply
+boundary even if the voice has already answered. The voice model cannot know
+this data, and the supervisor needs a second or two, by which time a
+completed invented answer would cover the hand-over and stand. The log shows
+decision `delegate` with reason `personal-request`. Each utterance gets one
+such command: a later revision does not send another, and the agent keeps
+the words of the first. The accepted cost is two spoken answers when the
+voice also answered, the second being the backend's. Set
+`personal_handover=False` to turn this off, together with the meeting
+hand-over at the grant.
+
 Accepted consequences in default calls:
 
-* A wrong or made-up completed answer stands. No backend call follows it.
+* A wrong or made-up completed answer to any other question stands. No
+  backend call follows it.
 * A result can be spoken after the user has moved on.
 * The user can hear two answers if the model also answers a follow-up itself.
 * With `audit="merged"`, a `tool` decision that arrives after the next
@@ -398,7 +416,8 @@ the default intact. Hosted configurations may set `assist.checks`.
 
 ## Offline tests
 
-Run `python tests/test_one_answer.py` for the incident and admission tests.
+Run `python tests/test_one_answer.py` for the incident and admission tests
+and `python tests/test_personal_handover.py` for requests about the user's data.
 `python tests/replay_one_answer.py origin/main` compares seeded event
 sequences with the specified Git revision. The difference counts can overlap.
 
