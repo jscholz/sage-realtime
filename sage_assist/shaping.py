@@ -14,8 +14,11 @@ def shape(text: str, words: int, note: str = "", *, closing: bool = True, chars:
     if words <= 0 or (len(text.split()) <= words and len(text) <= chars):
         return text, ""
     parts = [part.strip() for part in _SENTENCE.split(text) if part and part.strip()]
+    def fits(question):  # A question that would take most of the part is text like any other.
+        return len(question.split()) <= words // 2 and len(question) <= chars // 2
+
     # A text that is read on in further parts keeps its question for the last of them (closing=False).
-    last = parts.pop() if closing and len(parts) > 1 and _QUESTION.search(parts[-1]) and len(parts[-1]) < chars // 2 else ""
+    last = parts.pop() if closing and len(parts) > 1 and _QUESTION.search(parts[-1]) and fits(parts[-1]) else ""
     tail = ([note] if note else []) + ([last] if last else [])
     budget = max(words - sum(len(part.split()) for part in tail), words // 3)
     room = chars - sum(len(part) + 1 for part in tail)

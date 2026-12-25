@@ -20,6 +20,7 @@ def load(name):
 class ScriptedDecider:
     def __init__(self, lines):
         self.script = {line["text"]: line.get("decision", "leave") for line in lines}
+        self.forms = {line["text"]: line["form"] for line in lines if "form" in line}
         self.compared = []
 
     async def complete(self, messages, **kwargs):
@@ -32,4 +33,5 @@ class ScriptedDecider:
             return Completion(json.dumps(dict(speak=request["voice"] != request["backend"])))
         text = request["latest"]
         decision = self.script.get(text, "leave")
-        return Completion(json.dumps(dict(decision=decision, query=text if decision == "delegate" else "")))
+        return Completion(json.dumps(dict(decision=decision, query=text if decision == "delegate" else "",
+                                           form=self.forms.get(text, "short"))))

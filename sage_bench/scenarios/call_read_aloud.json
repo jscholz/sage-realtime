@@ -1,0 +1,33 @@
+{
+  "seconds": 170,
+  "settings": {
+    "speak": "always",
+    "input": {
+      "echo": "cancelled"
+    },
+    "interrupt_response": true
+  },
+  "acoustics": {
+    "mode": "none",
+    "gain": 0.6,
+    "delay": 0,
+    "jitter_ms": 100
+  },
+  "active_assist": true,
+  "lines": [
+    {
+      "at": 1,
+      "text": "Please read me the note about the garden project.",
+      "decision": "delegate",
+      "form": "long"
+    }
+  ],
+  "agent": {
+    "answer": "The garden project began in early spring when the neighbours agreed to share the empty lot behind the bakery. In the first week they cleared the weeds, carried away three trailers of rubble and marked out twelve beds with string. Maria brought seedlings from her greenhouse, mostly tomatoes, beans and a few rows of lettuce. The children painted the fence in bright colours and built a small house for the hedgehogs. By the end of April the first shoots were showing and someone had to water every evening. A rota was pinned to the gate, and for a while it worked better than anyone had expected. In June the tomatoes grew so tall that the canes had to be replaced with longer ones. There was a dry spell in July, and the water barrel ran empty twice before the rain came back. The first harvest supper was held on a long table between the beds, with soup, bread and far too many courgettes. Old Mister Hale played the accordion until the lamps were lit. In autumn the beds were covered with leaves and straw, and the tools were oiled and hung in the shed. The group met once more before winter to decide what to plant next year. They agreed on more beans, fewer courgettes and a proper bench by the gate. Everyone signed the plan, and the lot behind the bakery was quiet again until March. Would you like me to send you the planting plan as well?",
+    "delay": 2
+  },
+  "expect": {
+    "replies_min": 3,
+    "false_interrupts_max": 0
+  }
+}

@@ -634,6 +634,12 @@ what it left out. Hand it the whole answer.
   a pointer to where the full answer can be read. None by default.
 * `spoken_words=0` switches all of this off.
 
+Hand Assist plain text. Markdown is not removed here: list numbers such as
+"1." count as sentence ends, and emphasis marks, code fences and links are
+passed on as they are. A closing question longer than half the budget is
+treated as ordinary text. An answer the supervisor speaks itself (`say`,
+outside calls) is shaped the same way and logged without a `call_id`.
+
 For every answer delivered, Assist logs `assist.result` with `call_id`,
 `utterance_id` (when known), `spoken`, `remainder` and `truncated`, and
 `part` from the second part of a reading on. The

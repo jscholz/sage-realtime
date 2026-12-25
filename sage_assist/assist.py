@@ -1478,6 +1478,7 @@ class Assist:
             self._log_say_drop(turn, rid, "call_mode")
             return
         content = await self._filter_result(decision.query) if self.result_filter else decision.query
+        content = content and self._shape(None, turn.uid, content)
         if rid is None and (turn.granted or turn.held in self.grants):
             self._log_say_drop(turn, rid, "awaiting_voice")
             return

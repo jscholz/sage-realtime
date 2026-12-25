@@ -59,6 +59,10 @@ def test_shape():
     assert len(spoken) <= 700 and words(spoken) < 90 and spoken.endswith("down. " + QUESTION) and rest
     assert len(shape(" ".join(["extraordinarily"] * 80), 90)[0]) <= 700
     assert all(len(s) <= 700 for s in (shape("x" * 650 + ". " + "y" * 650 + "?", 90)))
+    # A question that would take most of the part is text like any other: the budget holds.
+    endless_q = "Short. Is it " + " ".join(["really"] * 120) + " true?"
+    spoken, rest = shape(endless_q, 90)
+    assert words(spoken) <= 90 and rest
     # Closing quotes and brackets belong to their sentence.
     quoted = 'He said "stop." ' + LONG
     assert shape(quoted, 30)[0].startswith('He said "stop." Point 1')
