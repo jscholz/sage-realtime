@@ -18,7 +18,7 @@ from .playback import valid_playback, wire_playback
 from .self_speech import SelfSpeechFilter
 from .profile import DEFAULT_USER_NAME, Profile
 from .supervisor import (CHECK, HANDOFF, Decision, adds_to_reply, check_question, check_verdict, classify_reply, consult,
-                         personal_request)
+                         consult_context, personal_request)
 from .transcribe import AudioChunk, ExternalTranscripts, Transcriber, Transcript, UtteranceCutter, plausible_transcript
 from .wake import addressed, dismissed, follow_up
 
@@ -900,11 +900,8 @@ class Assist:
         return await self._transform("request_wrapper", query, context)
 
     async def _consult(self, turn, text, lines, promised=None):
-        context = dict(camera=self.camera, quiet=self.quiet, conversation=lines, latest=text)
-        if self._attentive(turn):
-            context["attention"] = True
-        if promised:
-            context["promised"] = promised["text"]
+        context = consult_context(text, lines, camera=self.camera, quiet=self.quiet, attention=self._attentive(turn),
+                                  promised=promised["text"] if promised else None)
         reason = self._classify(turn, promised) if promised else "supervisor"
         cut = promised and promised["reason"] != "completed"
         if promised and (cut or not self.decider or reason == "decline-or-deflect" or HANDOFF.search(promised["text"])):

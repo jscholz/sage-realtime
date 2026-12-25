@@ -400,6 +400,19 @@ Run `python bench/compare_eval.py --llm-url URL --model NAME` to score the
 comparison, local test included, against a real decider. It exits nonzero
 if any answer that should be spoken was withheld.
 
+Run `python bench/supervisor_eval.py --llm-url URL --model NAME` to score the
+supervisor's routing decision (leave, answer, delegate, quiet, resume) on
+`bench/supervisor_cases.json`. A request that needed the agent and was not
+delegated is the dangerous error, because whatever the voice says then stands;
+any such error makes the exit status nonzero. `--prompt FILE` scores another
+prompt on the same cases. The supervisor prompt tells the decider that the
+voice cannot look anything up or identify a specific product or device, and to
+delegate when unsure: in a call a redundant delegation is withheld by the
+comparison above, a missing one leaves a wrong answer standing. Measured on
+64 cases, two runs each: without that rule one device question ("What do these
+buttons do?") was left to the voice both times; with it none were, at the same
+latency.
+
 The decider gets 4 seconds, and Assist gives up on it after 5. So the
 comparison delays an answer by 5 seconds at worst, and by the decider's
 usual second or two otherwise. An answer with nothing to compare is not
