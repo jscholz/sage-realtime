@@ -44,6 +44,7 @@ class Turn:
     start: int
     voice_ms: float | None = None
     text: str = ""
+    steered: bool = False    # its words changed or withdrew a running request: they are no request of their own
     held: str | None = None  # model offer for wake detection
     offers: dict[str, str | None] = field(default_factory=dict)  # held id -> result call or None
     asked: bool = False
@@ -104,6 +105,7 @@ class Consultation:
     promised: dict | None
     cut: bool | None
     running: str | None = None  # the call that steer and cancel were offered for
+    original: str = ""          # and what it was asked
 
 
 @dataclass(frozen=True)
@@ -433,7 +435,7 @@ class Assist:
         the reading's own echo) does not stop a reading; speech over it interrupts the reply itself."""
         later = list(self.turns)
         later = later[later.index(uid) + 1:] if uid in self.turns else []
-        return any(self.turns[key].text for key in later)
+        return any(self.turns[key].text and not self.turns[key].steered for key in later)
 
     async def aclose(self) -> None:
         self._closed = True  # A decision still in flight must not arm a new hold.
@@ -832,6 +834,7 @@ class Assist:
                 return
         if turn.joined or turn.prefix + text == turn.text:
             return
+        turn.steered = False  # New words are judged anew.
         if text:
             await self._stop_reading(uid)
         turn.echo = False
@@ -1043,9 +1046,9 @@ class Assist:
 
     async def _consult(self, turn, text, lines, promised=None):
         cid = self._steerable(turn)
+        original = self.running[cid][1] if cid else ""
         context = consult_context(text, lines, camera=self.camera, quiet=self.quiet, attention=self._attentive(turn),
-                                  promised=promised["text"] if promised else None,
-                                  running=self.running[cid][1] if cid else None)
+                                  promised=promised["text"] if promised else None, running=original or None)
         reason = self._classify(turn, promised) if promised else "supervisor"
         cut = promised and promised["reason"] != "completed"
         if promised and (cut or not self.decider or reason == "decline-or-deflect" or HANDOFF.search(promised["text"])):
@@ -1056,7 +1059,7 @@ class Assist:
                                      offered=offered)
         if promised and decision.decision == "leave":
             decision = Decision("delegate", text)
-        await self._execute(turn, Consultation(decision, reason, text, promised, cut, cid))
+        await self._execute(turn, Consultation(decision, reason, text, promised, cut, cid, original))
 
     def _steerable(self, turn):
         """The latest running call for an earlier utterance, in a call whose integrator can steer or cancel."""
@@ -1085,25 +1088,40 @@ class Assist:
             await self._hook("on_cancel", request)
         await self._send("sage.cancel", target=cid)  # The server neither waits for the result nor reports a timeout.
 
+    @staticmethod
+    def _changed(original, change):
+        stop = "" if original.rstrip().endswith((".", "!", "?")) else "."
+        return f"{original.rstrip()}{stop} {change}"
+
     async def _steer(self, turn, result):
         kind, text, cid = result.decision.decision, result.decision.query, result.running
+        if self._closed or self.muted or self.quiet or self.speak != "always":
+            # The session changed while the supervisor was thinking: as at any decision that comes too late.
+            reason = "muted" if self.muted else "quiet" if self.quiet else "superseded"
+            self.log(dict(type="assist.dropped", utterance_id=turn.uid, decision=kind, reason=reason))
+            return
         if cid not in self.running:
-            # The call finished while the supervisor was thinking: its answer is on its way, nothing to change.
-            late = Decision("delegate", text, result.decision.form) if kind == "steer" else Decision("leave")
+            # The call finished while the supervisor was thinking: its answer is on its way and cannot change. A
+            # change is asked afresh with the request it changes; a withdrawal has nothing left to withdraw.
+            late = (Decision("delegate", self._changed(result.original, text), result.decision.form) if kind == "steer"
+                    else Decision("delegate", result.text) if result.promised else Decision("leave"))
             return await self._execute(turn, replace(result, decision=late, reason="call_finished", running=None))
         request, original = self.running[cid]
         self._decision(turn, kind, result.reason, text, call_id=cid, **(dict(text=text) if kind == "steer" else {}))
-        turn.asked = True  # Answered through the running call, or withdrawn: no hand-over, no promise retry.
+        # No hand-over and no promise retry for these words, and they do not end a reading of the answer. A
+        # revision of them is judged again.
+        turn.steered = True
         if kind == "cancel":
             return await self._abandon(cid)
         if await self._hook("on_steer", request, text):
             return
+        if cid in self.abandoned or self._closed or self.muted or turn.text != result.text:
+            return  # Withdrawn, muted or reworded during the hook: nothing to ask again for these words.
         if cid in self.running:  # Not if the call finished during the hook: that answer is already out.
             await self._abandon(cid)
         # The agent could not take the change: ask again, with the change, on behalf of the new utterance.
-        stop = "" if original.rstrip().endswith((".", "!", "?")) else "."
-        turn.asked = False
-        turn.decision = Decision("delegate", f"{original.rstrip()}{stop} {text}", request.form)
+        turn.steered = False
+        turn.decision = Decision("delegate", self._changed(original, text), request.form)
         self._decision(turn, "delegate", "steer_restart", turn.decision.query, call_id=cid)
         await self._handover(turn)
 
@@ -1149,7 +1167,7 @@ class Assist:
         kind = self._classify(turn, reply)
         if kind == "fabrication-risk":
             self._schedule_check(turn, reply, kind)
-        elif (not transcript and self.promises and not turn.asked and not turn.personal and not turn.echo
+        elif (not transcript and self.promises and not turn.asked and not turn.personal and not turn.echo and not turn.steered
               and kind in ("promise", "decline-or-deflect")):  # A personal request is already with the agent.
             self._separate(turn, self._promise(turn, reply))
 
@@ -1159,7 +1177,7 @@ class Assist:
             await self._consult(turn, turn.text or reply["text"], [], reply)
             return
         await asyncio.sleep(self.promise_delay)
-        if not self.muted and not turn.asked and not turn.echo and turn.uid == self.current:
+        if not self.muted and not turn.asked and not turn.echo and not turn.steered and turn.uid == self.current:
             await self._consult(turn, turn.text or reply["text"], [line for _, line in self.lines], reply)
 
     def _schedule_check(self, turn, reply, reason):

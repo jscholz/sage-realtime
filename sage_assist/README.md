@@ -663,16 +663,23 @@ steer, none after a cancel, and the new call's after a restart.
 The limits:
 
 * If the running call finishes while the supervisor is deciding, no hook is
-  called: `steer` becomes an ordinary `delegate` of the user's words and
-  `cancel` becomes `leave` (both with reason `call_finished`). A call that
-  finishes while `on_steer` is still deciding and then refuses is not
-  cancelled either: its answer is out, and the new request follows.
+  called: `steer` becomes a `delegate` of the original request with the
+  change, and `cancel` becomes `leave` (both with reason `call_finished`).
+  A call that finishes while `on_steer` is still deciding and then refuses
+  is not cancelled either: its answer is out, and the new request follows.
+* If the session was muted, made quiet, switched to a meeting or closed
+  while the supervisor was deciding, no hook is called and the decision is
+  logged as dropped. If the session was muted, the words were revised or
+  the call was withdrawn while `on_steer` was deciding and it then refuses,
+  nothing is asked again for those words.
+* A later revision of the steering or cancelling words is judged anew, so
+  `on_steer` can be called again for the same call.
 * An answer that is being compared with the voice's reply, or filtered, has
   left the agent: it is no longer running and can be neither steered nor
   cancelled.
 * After a steer the answer still belongs to the first utterance: it is
   compared with what the voice said to that one, and it is read on in parts
-  under that one, so the reading stops at the next utterance as usual.
+  under that one. The steering words do not end that reading; later words do.
 * Calls you answer yourself with `answer_call` are not tracked, nor is an
   early hand-off (`early_handoff`): for those nothing is offered.
 * A new request about the user's own data is handed over on its transcript

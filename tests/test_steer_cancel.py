@@ -147,11 +147,11 @@ async def steered():
     entry, = [e for e in c.logs if e.get("decision") == "steer"]
     assert entry == dict(type="assist.decision", utterance_id=new, decision="steer", query=STEERED, reason="supervisor",
                          call_id=cid, text=STEERED)
-    # A revision of the same words, or a promise by the voice ("Sure, I'll change that."), asks nothing again.
+    # Other words ask nothing of the agent again. A revision of the steering words is judged anew.
     await c.say("Thanks.")
     c.n = 1
     await c.say(CHANGE + " Please.")
-    assert len(c.llm.requests) == 3 and len(c.steered) == 1
+    assert len(c.llm.requests) == 4 and len(c.steered) == 1 and c.hands() == [("u1", ASK)]
     await c.answer(cid)
     assert c.outputs() == [(cid, dict(reply="Three flights."))] and len(c.requests) == 1 and not c.a.running
     assert len(c.of("assist.result")) == 1 and not c.of("assist.error") and not c.of("assist.warning")
@@ -247,7 +247,8 @@ async def race():
         assert not c.steered and not c.cancelled and not c.cancels() and not c.a.running
         assert c.outputs() == [(cid, dict(reply="Three flights."))]
         assert c.decisions()[-1] == (new, then, "call_finished")
-        assert c.hands() == [("u1", ASK)] + ([(new, STEERED)] if kind == "steer" else [])
+        # The change alone would mean nothing to the agent: it is asked with the request it changes.
+        assert c.hands() == [("u1", ASK)] + ([(new, f"{ASK} {STEERED}")] if kind == "steer" else [])
     # The call finishes while on_steer is refusing: its answer is out, so only the new request follows.
     c = Call(("delegate", ""), ("steer", STEERED))
 
@@ -321,8 +322,80 @@ async def latest():
     assert len(c.llm.requests) == 1 and c.hands()[-1] == ("u2", "What's on my calendar tomorrow?") and not c.cancelled
 
 
+async def revised():
+    # Words that withdrew a request and are then heard differently are a request of their own again.
+    c = Call(("delegate", ""), ("cancel", ""), ("delegate", ""))
+    cid = await c.asked()
+    await c.say("Never mind.")
+    assert c.cancels() == [cid] and len(c.cancelled) == 1
+    c.n = 1
+    await c.say("Never mind the flights, what is the weather in Lisbon tomorrow?")
+    assert c.hands()[-1] == ("u2", "Never mind the flights, what is the weather in Lisbon tomorrow?") and len(c.cancelled) == 1
+
+
+async def during_hook():
+    # What happens while on_steer is thinking decides what a refusal leads to.
+    async def muted(c, cid):
+        await c.a.mute(True)
+        await c.a.handle(dict(type="session.updated", session=dict(sage=dict(mute=True))))
+
+    async def reworded(c, cid):
+        c.n = 1
+        await c.a.transcript(Transcript("u2", "Actually, make it Saturday."))
+
+    async def withdrawn(c, cid):
+        await c.a._abandon(cid)
+
+    for event in (muted, reworded, withdrawn):
+        c = Call(("delegate", ""), ("steer", STEERED), ("leave", ""))
+
+        async def slow(request, text, c=c, event=event):
+            await event(c, request.call_id)
+            return False
+
+        c.a.on_steer = slow
+        await c.asked()
+        await c.say(CHANGE)
+        await settle()
+        assert c.hands() == [("u1", ASK)], event.__name__  # no restart with words that no longer hold
+        assert len(c.cancels()) == (event is withdrawn), event.__name__
+
+
+async def switched():
+    # The session went quiet, into a meeting or closed while the supervisor decided: no hook runs.
+    async def quiet(c):
+        await c.a.handle(dict(type="session.updated", session=dict(sage=dict(quiet=True))))
+
+    async def meeting(c):
+        await c.a.handle(dict(type="session.updated", session=dict(sage=dict(speak="never"))))
+
+    async def closed(c):
+        await c.a.aclose()
+
+    for change in (quiet, meeting, closed):
+        for kind in ("steer", "cancel"):
+            c = Call(("delegate", ""), (kind, STEERED), steer=True)
+            await c.asked()
+            c.llm.before = lambda c=c, change=change: change(c)
+            await c.say(CHANGE)
+            await settle()
+            assert not c.steered and not c.cancelled and not c.cancels() and c.hands() == [("u1", ASK)], (change.__name__, kind)
+
+
+async def reading():
+    # The steering words do not end the reading of the answer they steered.
+    c = Call(("delegate", ""), ("steer", STEERED), steer=True)
+    cid = await c.asked("Read me the whole flight list.")
+    await c.say("Actually, only the ones on Friday.")
+    await c.answer(cid, " ".join(f"Flight {i} leaves at nine and lands at noon on that day." for i in range(40)))
+    await c.a.handle(dict(type="sage.reply.done", utterance_id="u1", reply_id="r", reason="completed",
+                          source=dict(kind="result", call_id=cid), text="spoken"))
+    assert len(c.link.of("sage.inject")) == 1 and not c.of("assist.read_stopped")
+
+
 def test_steer_cancel():
-    for scenario in (unchanged, steered, refused, cancelled, one_hook, race, never_offered, latest):
+    for scenario in (unchanged, steered, refused, cancelled, one_hook, race, never_offered, latest, revised, during_hook,
+                     switched, reading):
         asyncio.run(scenario())
 
 
