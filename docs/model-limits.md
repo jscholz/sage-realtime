@@ -91,6 +91,18 @@ of reply audio have been played (`echo_warmup_ms`). Three seconds was not
 enough on a real server, because the server's count runs ahead of the device by
 the playback delay. During the window the user cannot interrupt by voice.
 
+## Finding 5: a result is sometimes summarised, not read
+
+Given an agent's answer to speak, the model usually says it word for word,
+but not always. In three runs of the `call_read_aloud` scenario (a 249-word
+answer delivered in three parts of 106, 102 and 41 words), two runs spoke
+every part word for word; in the third the model gave a 31-word summary of
+the first part and dropped ten words of the second. The parts still followed
+each other one to two seconds apart and the closing question was spoken.
+Nothing in the code prevents this today. In the same runs the audio had
+word slips in the slower stretches of a part, and once about four seconds
+of non-words where one part ended and the next began (Finding 1).
+
 ## Rules that follow from call failures
 
 These are recorded in `sage_assist/README.md` with their evidence: no
