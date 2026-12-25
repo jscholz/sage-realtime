@@ -57,8 +57,11 @@ client already cancelled echo (`cancelled`, the default) or the server should
 do so (`raw`). Set it [before the first audio](protocol/README.md). Either
 capture mode works with either guard setting.
 
-For cancelled input, warm-up protects the first three seconds of reply
-playback by default, counted in whole seconds across replies. The server silences
+For cancelled input, warm-up protects the first four seconds of reply
+playback by default, counted in whole seconds across replies. Device cancellers
+measured so far adapt within about three seconds of played audio. The server's
+count runs ahead of the device by the playback delay, so a three-second window
+still let the leak cut replies on a real server; four did not in twelve runs. The server silences
 overlapping microphone seconds before speech detection and model input. This also blocks
 real voice interruptions during warm-up. A one-unit hangover means up to
 one extra second after a reply ends is not heard while still warming up.
@@ -92,7 +95,7 @@ except `result_playback_slack` which is in seconds.
 | server/app.py and engine.py | `echo_guard_rms=.015`, `speaking_rms=.002` | Guard cutoff and speech floor after gating. Session can disable the guard. |
 | engine.py | `barge_rms=.02`, `barge_probability=.9`, `barge_plain_ms=200` | Ordinary interruption without near-end evidence. |
 | engine.py | `barge_near_rms=.025`, `barge_near_ms=96`, `barge_strong_probability=.98`, `barge_strong_ms=64` | Shorter onsets during double talk. |
-| interruption.py | `echo_warmup_ms=3000` | Cumulative reply playback protected while the client canceller adapts. |
+| interruption.py | `echo_warmup_ms=4000` | Cumulative reply playback protected while the client canceller adapts. |
 | echo.py and server/app.py | `aec_delay_ms=180`, `aec_search_rms=.006` | Initial cancellation delay and loudness floor for delay search. |
 | echo.py | `near_quiet_rms=.01`, `near_quiet_clean_rms=.02`, `near_quiet_db=10` | Quiet render threshold and required residual level and margin during quiet playback. |
 | echo.py | `near_low_coherence=.45`, `near_min_rms=.006`, `near_start_db=4` | Low-coherence cutoff, residual floor and margin after cancellation. |

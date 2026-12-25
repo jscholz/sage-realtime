@@ -161,7 +161,7 @@ class ConfigTests(unittest.TestCase):
             assist_bias=3., assist_units=3, assist_after=1, assist_min_speech_ms=300, barge_in=True,
             batching=False, precision_switch=False, max_conversations=2, admit_busy_max=.9, admit_wait_max=.5,
             admit_memory_margin_gib=1., conversation_gib=2.2, first_conversation_gib=4.5,
-            echo_warmup_ms=3000, uds=None, host="127.0.0.1", port=18080, aec_delay_ms=180, echo_guard_rms=.015, speaking_rms=.002,
+            echo_warmup_ms=4000, uds=None, host="127.0.0.1", port=18080, aec_delay_ms=180, echo_guard_rms=.015, speaking_rms=.002,
             barge_rms=.02, barge_probability=.9, barge_plain_ms=200, barge_near_rms=.025, barge_near_ms=96,
             barge_strong_probability=.98, barge_strong_ms=64, near_min_rms=.006, near_clear_rms=.02,
             near_loud_rms=.04, near_start_db=4, near_clear_db=7, near_min_db=10, near_coherent_db=15,

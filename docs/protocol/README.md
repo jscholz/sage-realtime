@@ -57,7 +57,7 @@ before the first audio append. Zero disables warm-up. Raw sessions validate
 the value, ignore it and report zero.
 
 ```json
-{"type":"session.update","session":{"sage":{"input":{"echo":"cancelled","echo_warmup_ms":3000}}}}
+{"type":"session.update","session":{"sage":{"input":{"echo":"cancelled","echo_warmup_ms":4000}}}}
 ```
 
 The server trusts the client’s cancellation setting. It runs no server canceller

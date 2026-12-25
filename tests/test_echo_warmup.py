@@ -114,7 +114,7 @@ def test_settings_and_raw():
                  Second(controls=(dict(type="input.reset"),)), Second()]
         events = replay(Scenario(steps, assists="client"), "/v1/realtime")
         assert "echo_warmup" in events[0]["session"]["sage"]["capabilities"]
-        assert events[0]["session"]["sage"]["input"]["echo_warmup_ms"] == 3000
+        assert events[0]["session"]["sage"]["input"]["echo_warmup_ms"] == 4000
         assert [e["status"] for e in events if e["type"] == "sage.command"] == ["applied"]
         settings = [e["session"]["sage"]["input"] for e in events if e["type"] == "session.updated"]
         assert settings[-1]["echo_warmup_ms"] == 0
