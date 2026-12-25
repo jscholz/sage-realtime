@@ -26,6 +26,7 @@ from .wake import addressed, dismissed, follow_up, unfinished
 
 HISTORY = 256
 WAIT_SECONDS = 30
+READ_ON = "Read the next part aloud in exactly these words"
 JOIN_WAIT = 8  # Seconds a held hand-over waits for the transcript of the utterance that continues it.
 
 
@@ -180,8 +181,8 @@ class Assist:
                  audit: str = "separate", auditor: dict | Decider | None = None,
                  voice_filter: bool = True, self_speech_filter: bool | None = None, camera: bool = False, promise_delay: float = 2,
                  supervisor_options: dict | None = None, check_options: dict | None = None,
-                 continuation_s: float = 2.0, spoken_words: int = 90, long_spoken_words: int = 130,
-                 truncated_note: str = "",
+                 continuation_s: float = 2.0, spoken_words: int = 90, long_spoken_words: int = 110,
+                 long_parts: int = 6, truncated_note: str = "",
                  rate: int = 24000, float32: bool = False, on_event=None, on_utterance=None,
                  clock: Callable[[], float] = monotonic, uuid_factory=uuid4, log: Callable[[dict], None] = lambda event: None):
         self.clock = clock
@@ -220,6 +221,7 @@ class Assist:
         self.promise_delay, self.continuation_s = promise_delay, continuation_s
         self._closed = False
         self.spoken_words, self.long_spoken_words, self.truncated_note = spoken_words, long_spoken_words, truncated_note
+        self.long_parts, self.reading = long_parts, {}  # reading: the id a spoken part answers to -> what follows it
         self.supervisor_options, self.check_options = supervisor_options, check_options
         if self.names and isinstance(link, RealtimeLink) and link.settings.get("speak") != "never":
             raise ValueError('Use Assist.connect(..., names=...) or connect with speak="never"')
@@ -383,14 +385,31 @@ class Assist:
         await self._output(cid, dict(reply=self._shape(cid, turn.uid, text, form)))
         return True
 
-    def _shape(self, cid, uid, text, form="short"):
+    def _shape(self, cid, uid, text, form="short", key=None, part=1):
         """What is said of an answer: a short answer in full, a long one up to a sentence end. The integrator
-        keeps the full text; the log says what was left out."""
-        spoken, remainder = shape(text, self.spoken_words and (self.long_spoken_words if form == "long" else self.spoken_words),
-                                  self.truncated_note)
+        keeps the full text; the log says what was left out. A text the user asked to hear at length is read
+        on in further parts (see _read_on), so nothing is announced as left out until the last of them."""
+        more = form == "long" and part < self.long_parts
+        words = self.spoken_words and (self.long_spoken_words if form == "long" else self.spoken_words)
+        spoken, remainder = shape(text, words, "" if more else self.truncated_note, closing=not more)
+        if more and remainder:
+            remember(self.reading, key or cid, (cid, uid, remainder, part))
         self.log(dict(type="assist.result", call_id=cid, utterance_id=uid, spoken=spoken, remainder=remainder,
-                      truncated=bool(remainder)))
+                      truncated=bool(remainder), **(dict(part=part) if part > 1 else {})))
         return spoken
+
+    async def _read_on(self, key, reply):
+        """The part just spoken has more after it: say the next one, unless the listener stopped the reading."""
+        cid, uid, rest, part = self.reading.pop(key)
+        stopped = ("interrupted" if reply.get("reason") != "completed" else "muted" if self.muted else "quiet" if self.quiet
+                   else "new_utterance" if uid and uid != self.current else None)
+        if stopped:
+            self.log(dict(type="assist.read_stopped", call_id=cid, utterance_id=uid, reason=stopped, remainder=rest))
+            return
+        event_id = self.uuid_factory().hex
+        spoken = self._shape(cid, uid, rest, "long", event_id, part + 1)
+        await self._send("sage.inject", event_id=event_id, query=READ_ON, content=spoken,
+                         **(dict(utterance_id=uid) if uid else {}))
 
     async def aclose(self) -> None:
         self._closed = True  # A decision still in flight must not arm a new hold.
@@ -461,7 +480,7 @@ class Assist:
                 self._drop_say(turn, "session_ended")
 
     async def _send(self, kind, **fields):
-        event = dict(type=kind, event_id=self.uuid_factory().hex, **fields)
+        event = dict(type=kind, **{"event_id": self.uuid_factory().hex, **fields})
         if kind == "response.create" and fields.get("sage", {}).get("held_id"):
             self._attention_command = event["event_id"]
         if kind == "sage.handover":
@@ -678,6 +697,10 @@ class Assist:
                     # An inject or agent result supersedes any unfinished voice audit.
                     turn.revision += 1
                     turn.audit_context = None
+            source = event.get("source") or {}
+            for key in (source.get("call_id"), source.get("command_id")):
+                if key in self.reading:
+                    await self._read_on(key, event)
             await self._resolve(rid)
         elif kind in ("sage.command", "error"):
             if kind == "sage.command":
@@ -686,6 +709,11 @@ class Assist:
             else:
                 key = wire.error_id(event)
             status = event.get("status")
+            status = event.get("status")
+            if key in self.reading and (kind == "error" or status in ("cancelled", "rejected", "expired")):
+                cid, uid, rest, _ = self.reading.pop(key)  # The part before this one was never spoken either.
+                self.log(dict(type="assist.read_stopped", call_id=cid, utterance_id=uid,
+                              reason=event.get("reason") or status or "error", remainder=rest))
             if key and key == self._attention_command and (kind == "error" or status == "rejected"):
                 self._attention_turn = None
             if status in ("cancelled", "rejected", "expired"):

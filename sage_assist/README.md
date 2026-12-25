@@ -619,15 +619,24 @@ what it left out. Hand it the whole answer.
   many words. A short answer is unchanged.
 * If the answer closes with a question, that question is kept as the last
   thing said, because the listener is expected to answer it.
-* `long_spoken_words=130` applies instead when the request asked for
+* `long_spoken_words=110` applies instead when the request asked for
   something long (the supervisor's `form: "long"`, such as "read it to me").
-  The rest of such a text is not yet spoken in further parts.
+  Such a text is read on: when a part has been spoken to its end, Assist
+  sends the next one (`sage.inject`), up to `long_parts=6` parts. The
+  listener stops the reading by interrupting or by saying anything; mute
+  and quiet stop it too. Assist then logs `assist.read_stopped` with the
+  `reason` and the unread `remainder`. A closing question is said in the
+  last part only. Each part is a reply of its own, which keeps every one
+  of them under the length where long speech degrades.
+* The server cuts a single result at 700 characters, so a spoken part also
+  ends at a sentence before that length.
 * `truncated_note=""`: a sentence said where text was left out, for example
   a pointer to where the full answer can be read. None by default.
 * `spoken_words=0` switches all of this off.
 
 For every answer delivered, Assist logs `assist.result` with `call_id`,
-`utterance_id` (when known), `spoken`, `remainder` and `truncated`. The
+`utterance_id` (when known), `spoken`, `remainder` and `truncated`, and
+`part` from the second part of a reading on. The
 comparison with the voice's own reply (above) sees the full answer; the
 shaping happens after it. A single sentence longer than the budget is cut
 inside and ends with "…". The split is by punctuation and line ends, so an

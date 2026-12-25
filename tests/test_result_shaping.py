@@ -53,6 +53,12 @@ def test_shape():
     endless = " ".join(["word"] * 300)
     spoken, rest = shape(endless, 90)
     assert words(spoken) == 90 and spoken.endswith("…") and words(rest) == 210
+    # The server cuts one result at 700 characters, so the spoken part ends at a sentence before that too.
+    heavy = " ".join(f"Sentence {i} has extraordinarily lengthy terminology throughout." for i in range(30))
+    spoken, rest = shape(heavy + " " + QUESTION, 90, "The rest is written down.")
+    assert len(spoken) <= 700 and words(spoken) < 90 and spoken.endswith("down. " + QUESTION) and rest
+    assert len(shape(" ".join(["extraordinarily"] * 80), 90)[0]) <= 700
+    assert all(len(s) <= 700 for s in (shape("x" * 650 + ". " + "y" * 650 + "?", 90)))
     # Closing quotes and brackets belong to their sentence.
     quoted = 'He said "stop." ' + LONG
     assert shape(quoted, 30)[0].startswith('He said "stop." Point 1')
@@ -106,7 +112,7 @@ async def assist():
                                               remainder="", truncated=False)
     # A request to read or tell at length has the larger budget; 0 switches all shaping off.
     spoken, log = await delivered(LONG, form="long")
-    assert 90 < words(spoken) <= 130 and log["truncated"]
+    assert 90 < words(spoken) <= 110 and log["truncated"]
     for form in ("short", "long"):
         spoken, log = await delivered(LONG, form=form, spoken_words=0)
         assert spoken == LONG and not log["truncated"]
@@ -115,9 +121,104 @@ async def assist():
     assert words(spoken) <= 30
 
 
+def done(source, reason="completed", uid="u", rid="r"):
+    return dict(type="sage.reply.done", utterance_id=uid, reply_id=rid, reason=reason, source=source, text="spoken")
+
+
+async def reading(**options):
+    logs = []
+
+    async def agent(request: Request):
+        return LONG + " " + QUESTION
+
+    from sage_assist.supervisor import Decision
+    a = Assist(Link(), agent=agent, supervisor=False, log=logs.append, truncated_note="More in the chat.", **options)
+    await a.handle(dict(type="sage.utterance", utterance_id="u", started_seq=1, ended_seq=3))
+    a.turns["u"].decision = Decision("delegate", "Read it", "long")
+    await a.handle(dict(type="response.function_call_arguments.done", name="ask_agent", call_id="c",
+                        arguments='{"request": "read it"}', sage=dict(utterance_id="u")))
+    for _ in range(20):
+        await asyncio.sleep(0)
+
+    def injects():
+        return [e for e in a.link.sent if e["type"] == "sage.inject"]
+
+    def results():
+        return [e for e in logs if e["type"] == "assist.result"]
+
+    def stops():
+        return [(e["reason"], e["remainder"]) for e in logs if e["type"] == "assist.read_stopped"]
+
+    return a, injects, results, stops
+
+
+async def reads():
+    # A long text is read to its end in consecutive parts, each sent when the one before it was spoken to the end.
+    a, injects, results, stops = await reading()
+    first, = a.link.outputs()
+    assert 90 < words(first) <= 110 and "More in the chat." not in first and not injects()
+    await a.handle(done(dict(kind="model"), rid="other"))        # somebody else's reply moves nothing
+    assert not injects()
+    await a.handle(done(dict(kind="result", call_id="c")))
+    second, = injects()
+    assert second["utterance_id"] == "u" and words(second["content"]) <= 110 and results()[1]["part"] == 2
+    await a.handle(done(dict(kind="result", call_id="c")))        # the same reply reported again: nothing twice
+    assert len(injects()) == 1
+    await a.handle(done(dict(kind="inject", command_id=second["event_id"]), rid="r2"))
+    third, = injects()[1:]
+    await a.handle(done(dict(kind="inject", command_id=third["event_id"]), rid="r3"))
+    assert len(injects()) == 2 and not stops()
+    # Every word was said once, in order, and the closing question came last. Nothing was announced as left out.
+    said = " ".join([first, second["content"], third["content"]])
+    assert said == LONG + " " + QUESTION and not results()[-1]["truncated"] and results()[0]["truncated"]
+    await a.aclose()
+
+    # The listener stops the reading by interrupting, by speaking again, by mute or quiet; a part the server
+    # dropped ends it too. What was not read is logged.
+    async def interrupt(a, _):
+        await a.handle(done(dict(kind="result", call_id="c"), reason="interrupted"))
+
+    async def speak(a, _):
+        await a.handle(dict(type="sage.utterance", utterance_id="v", started_seq=9))
+        await a.handle(done(dict(kind="result", call_id="c")))
+
+    async def quiet(a, _):
+        await a.handle(dict(type="session.updated", session=dict(sage=dict(quiet=True))))
+        await a.handle(done(dict(kind="result", call_id="c")))
+
+    async def expired(a, injects):
+        await a.handle(done(dict(kind="result", call_id="c")))
+        await a.handle(dict(type="sage.command", id=injects()[0]["event_id"], status="expired", reason="superseded"))
+        await a.handle(done(dict(kind="inject", command_id=injects()[0]["event_id"]), rid="r2"))
+
+    for stop, reason, sent in ((interrupt, "interrupted", 0), (speak, "new_utterance", 0), (quiet, "quiet", 0),
+                               (expired, "superseded", 1)):
+        a, injects, results, stops = await reading()
+        await stop(a, injects)
+        (why, rest), = stops()
+        assert why == reason and len(injects()) == sent and rest and rest in LONG + " " + QUESTION, reason
+        await a.aclose()
+
+    # The number of parts is bounded; the last one says that there is more. One part means no reading on.
+    a, injects, results, stops = await reading(long_parts=2, long_spoken_words=40)
+    await a.handle(done(dict(kind="result", call_id="c")))
+    last, = injects()
+    assert last["content"].endswith("More in the chat. " + QUESTION) and results()[-1]["truncated"]
+    await a.handle(done(dict(kind="inject", command_id=last["event_id"]), rid="r2"))
+    assert len(injects()) == 1
+    await a.aclose()
+    a, injects, results, stops = await reading(long_parts=1)
+    assert a.link.outputs()[0].endswith("More in the chat. " + QUESTION) and not a.reading
+    await a.aclose()
+    a, injects, results, stops = await reading(spoken_words=0)
+    assert a.link.outputs() == [LONG + " " + QUESTION] and not a.reading
+    await a.aclose()
+
+
 def test_result_shaping():
     test_shape()
     asyncio.run(assist())
+    asyncio.run(reads())
 
 
 if __name__ == "__main__":

@@ -3,29 +3,34 @@ import re
 
 _SENTENCE = re.compile(r"(?<=[.!?…])\s+|(?<=[.!?…][\"')\]])\s+|\s*\n+\s*")
 _QUESTION = re.compile(r"\?[\"')\]]*$")
+RESULT_CHARS = 700  # The server cuts a result or an inject at this length, wherever that falls.
 
 
-def shape(text: str, words: int, note: str = "") -> tuple[str, str]:
-    """Return (spoken, remainder). The spoken part ends at a sentence end within `words`; a closing
-    question is kept as its last sentence, because the listener is expected to answer it. `note` is
-    said where text was left out. `words` 0 means no limit; an answer within the limit is unchanged."""
+def shape(text: str, words: int, note: str = "", *, closing: bool = True, chars: int = RESULT_CHARS) -> tuple[str, str]:
+    """Return (spoken, remainder). The spoken part ends at a sentence end within `words` and `chars`; a
+    closing question is kept as its last sentence, because the listener is expected to answer it. `note`
+    is said where text was left out. `words` 0 means no limit; an answer within the limits is unchanged."""
     text = text.strip()
-    if words <= 0 or len(text.split()) <= words:
+    if words <= 0 or (len(text.split()) <= words and len(text) <= chars):
         return text, ""
     parts = [part.strip() for part in _SENTENCE.split(text) if part and part.strip()]
-    closing = parts.pop() if len(parts) > 1 and _QUESTION.search(parts[-1]) else ""
-    budget = max(words - len(closing.split()) - len(note.split()), words // 3)
-    kept, used = [], 0
+    # A text that is read on in further parts keeps its question for the last of them (closing=False).
+    last = parts.pop() if closing and len(parts) > 1 and _QUESTION.search(parts[-1]) and len(parts[-1]) < chars // 2 else ""
+    tail = ([note] if note else []) + ([last] if last else [])
+    budget = max(words - sum(len(part.split()) for part in tail), words // 3)
+    room = chars - sum(len(part) + 1 for part in tail)
+    kept, used, size = [], 0, 0
     for part in parts:
-        size = len(part.split())
-        if used + size > budget:
+        if used + len(part.split()) > budget or size + len(part) + 1 > room:
             break
         kept.append(part)
-        used += size
+        used, size = used + len(part.split()), size + len(part) + 1
     if not kept:  # One sentence longer than the whole budget: say its beginning.
         first = parts[0].split()
-        kept, parts = [" ".join(first[:budget]) + "…"], [" ".join(first[budget:])] + parts[1:]
-        rest = parts
+        count = budget
+        while count > 1 and len(" ".join(first[:count])) + 2 > room:
+            count -= 1
+        kept, rest = [" ".join(first[:count]) + "…"], [" ".join(first[count:])] + parts[1:]
     else:
         rest = parts[len(kept):]
-    return " ".join(kept + ([note] if note else []) + ([closing] if closing else [])), " ".join(rest)
+    return " ".join(kept + tail), " ".join(rest)
