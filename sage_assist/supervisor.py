@@ -13,8 +13,22 @@ CHECK = (PROMPTS / "check.txt").read_text()
 COMPARE = (PROMPTS / "compare.txt").read_text()
 COMPARE_SECONDS = 4  # The decider's own limit. One second later the comparison is abandoned and the answer spoken.
 DECISIONS = ["leave", "answer", "delegate", "quiet", "resume"]
-SCHEMA = schema_for(decision=dict(type="string", enum=DECISIONS), query=dict(type="string", maxLength=300),
-                    form=dict(type="string", enum=["short", "long"]))
+STEERING = ("steer", "cancel")  # Valid only when offered: while a request runs and the integrator can act on them.
+STEER = (PROMPTS / "steer.txt").read_text()
+
+
+def schema(offered=()):
+    return schema_for(decision=dict(type="string", enum=DECISIONS + list(offered)), query=dict(type="string", maxLength=300),
+                      form=dict(type="string", enum=["short", "long"]))
+
+
+SCHEMA = schema()
+
+
+def steering(offered):
+    """The passage about a running request, with only the decisions on offer."""
+    return "".join(line for line in STEER.splitlines(True)
+                   if not any(line.startswith(f"- {kind}:") for kind in STEERING if kind not in offered))
 
 
 @dataclass(frozen=True)
@@ -24,28 +38,35 @@ class Decision:
     form: str = "short"
 
 
-def consult_context(latest: str, conversation=(), *, camera=False, quiet=False, attention=False, promised=None) -> dict:
+def consult_context(latest: str, conversation=(), *, camera=False, quiet=False, attention=False, promised=None,
+                    running=None) -> dict:
     """The note the supervisor reads. Built here only, so an offline evaluation sends what a session sends."""
     context = dict(camera=camera, quiet=quiet, conversation=list(conversation), latest=latest)
     if attention:
         context["attention"] = True
     if promised is not None:
         context["promised"] = promised
+    if running is not None:  # The request the agent is working on, when it can still be steered or cancelled.
+        context["running"] = running
     return context
 
 
-async def consult(llm: Decider, context: dict, options: dict | None = None, *, strict=False, profile=None) -> Decision:
+async def consult(llm: Decider, context: dict, options: dict | None = None, *, strict=False, profile=None,
+                  offered=()) -> Decision:
     try:
         context = dict(context, conversation=context.get("conversation", [])[-6:])
-        messages = [dict(role="system", content=prompt(SUPERVISOR, profile)),
+        # Session background stays last, as the data it is.
+        system = SUPERVISOR.rstrip("\n") + "\n" + steering(offered) if offered else SUPERVISOR
+        messages = [dict(role="system", content=prompt(system, profile)),
                     dict(role="user", content=json.dumps(context, ensure_ascii=False, separators=(",", ":")))]
         defaults = {"temperature": 0, "max_tokens": 1000}
-        result = await llm.complete(messages, schema=SCHEMA, options={**defaults, **(options or {})}, timeout_s=12)
+        result = await llm.complete(messages, schema=schema(offered) if offered else SCHEMA,
+                                    options={**defaults, **(options or {})}, timeout_s=12)
         text = result.text
         data = json.loads(text[text.find("{"):text.rfind("}") + 1])
         kind = data.get("decision")
         query = (data.get("query") or "").strip()
-        if kind not in DECISIONS or (kind == "delegate" and not query):
+        if kind not in (*DECISIONS, *offered) or (kind in ("delegate", "steer") and not query):
             raise ValueError("Invalid supervisor decision")
         return Decision(kind, query, "long" if data.get("form") == "long" else "short")
     except Exception:

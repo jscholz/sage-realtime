@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Evaluate the supervisor's routing decision for one utterance: leave, answer, delegate, quiet or resume.
+"""Evaluate the supervisor's routing decision for one utterance: leave, answer, delegate, quiet or resume,
+and steer or cancel in the cases that have a running request.
 
   python bench/supervisor_eval.py --llm-url http://localhost:8000/v1 --model NAME [--llm-key-env NAME]
   python bench/supervisor_eval.py --from-config <service config> --prompt <another prompt file>
@@ -25,12 +26,12 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from sage_assist import OpenAICompatibleDecider, Profile  # noqa: E402
 from sage_assist import supervisor  # noqa: E402
-from sage_assist.supervisor import DECISIONS, consult, consult_context, personal_request  # noqa: E402
+from sage_assist.supervisor import DECISIONS, STEERING, consult, consult_context, personal_request  # noqa: E402
 
-CATEGORIES = ["backend", "voice", "quiet", "meeting", "ambiguous"]
+CATEGORIES = ["backend", "voice", "quiet", "meeting", "ambiguous", "running"]
 SEVERITIES = ["dangerous", "wasteful", "other"]
 OUTCOMES = ["ok", "tolerated", "dangerous", "wasteful", "other", "failure"]
-FLAGS = {"latest", "conversation", "camera", "quiet", "attention", "promised"}
+FLAGS = {"latest", "conversation", "camera", "quiet", "attention", "promised", "running"}
 FAILED = "no decision"
 LIBRARY_PROMPT = ROOT / "sage_assist" / "prompts" / "supervisor.txt"
 
@@ -43,10 +44,11 @@ def load(path):
     for case in data["cases"]:
         name = case.get("id")
         accept, tolerate = case.get("accept") or [], case.get("tolerate", [])
+        known = DECISIONS + list(offered(case.get("context", {})))
         problems = [
             name in seen and "repeated id", case.get("category") not in CATEGORIES and "unknown category",
             case.get("severity") not in SEVERITIES and "unknown severity", case.get("profile") not in profiles and "unknown profile",
-            not accept and "nothing acceptable", set(accept + tolerate) - set(DECISIONS) and "unknown decision",
+            not accept and "nothing acceptable", set(accept + tolerate) - set(known) and "unknown decision",
             set(accept) & set(tolerate) and "accepted and tolerated", set(tolerate) - {"delegate"} and "only delegate is tolerated",
             case.get("severity") == "dangerous" and accept != ["delegate"] and "dangerous cases accept delegate only",
             case.get("severity") == "wasteful" and "delegate" in accept and "wasteful cases cannot accept delegate",
@@ -56,6 +58,11 @@ def load(path):
             raise ValueError(f"case {name!r}: {', '.join(p for p in problems if p)}")
         seen.add(name)
     return profiles, data["cases"]
+
+
+def offered(context):
+    """A case with a running request is asked as a session whose integrator can both steer and cancel."""
+    return STEERING if context.get("running") else ()
 
 
 def request(case, profiles):
@@ -106,7 +113,8 @@ async def evaluate(llm, profiles, cases, options=None, repeats=1, prompt=None):
             for _ in range(repeats):
                 start = time.monotonic()
                 try:
-                    decisions.append((await consult(llm, context, options, strict=True, profile=profile)).decision)
+                    decisions.append((await consult(llm, context, options, strict=True, profile=profile,
+                                                    **(dict(offered=STEERING) if offered(context) else {}))).decision)
                 except Exception as error:  # A session turns every failure into leave.
                     decisions.append(FAILED)
                     failures.append(type(error).__name__)

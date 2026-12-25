@@ -92,6 +92,8 @@ The optional hosted `sage_assist` client uses an OpenAI-compatible
 * **supervising** (`sage_assist/prompts/supervisor.txt`, optional): after each transcribed
   utterance (and when the voice model promises work it did not ask for), the
   conversation so far → `{"decision": leave|delegate|quiet|resume, "query", "form"}`.
+  While an agent call is running and the integrator can act on it, also `steer|cancel`
+  (`sage_assist/prompts/steer.txt`).
 
 An external agent answers `ask_agent` on the [Realtime protocol](docs/protocol/README.md).
 It can select client assists to supply its own transcription and decisions.
