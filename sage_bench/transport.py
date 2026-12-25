@@ -93,7 +93,7 @@ class SageRealtimeTransport:
         await self.assist.send_control(event)
 
     async def answer_call(self, call_id, text):
-        await self.assist.answer_call(call_id, text)
+        return await self.assist.answer_call(call_id, text)
 
     async def send_playback(self, reply_id, played_ms, at_sample, queued_ms):
         await self.assist.playback(reply_id, played_ms, at_sample, queued_ms)

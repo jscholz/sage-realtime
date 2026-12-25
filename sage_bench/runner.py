@@ -65,12 +65,16 @@ async def run(case, transport: Transport, *, tts: TTS | None = None, voice=None,
         if capture:
             capture.report(args)
 
-    async def answer(cid):
+    async def answer(cid, query=""):
         # A model may delegate in a scenario with no scripted backend.
         agent = case.get("agent") or dict(delay=1, answer="No backend is available for that request.")
         await asyncio.sleep(agent["delay"])
         events.append((elapsed(), dict(type="answered", call_id=cid)))
-        await transport.answer_call(cid, agent["answer"])
+        # A scenario can script one answer per request: the first entry whose text occurs in the query.
+        said = next((a["answer"] for a in agent.get("answers", ()) if a["match"].lower() in (query or "").lower()),
+                    agent["answer"])
+        if await transport.answer_call(cid, said) is False:
+            events.append((elapsed(), dict(type="withheld", call_id=cid)))  # the voice had already said it
 
     async def submit(e, matched):
         deadline = max(l["end"] for l in matched) + case.get("transcript_delay", .25)
@@ -94,7 +98,7 @@ async def run(case, transport: Transport, *, tts: TTS | None = None, voice=None,
             if kind == "error":
                 raise RuntimeError(e)
             if kind == "call":
-                workers.append(group.create_task(answer(e["call_id"])))
+                workers.append(group.create_task(answer(e["call_id"], e.get("query", ""))))
             elif matcher and (matched := matcher.observe(e, scheduled)):
                 for line in matched:
                     scheduled.remove(line)

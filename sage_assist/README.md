@@ -192,7 +192,8 @@ audio starts leave the voice model's existing context intact.
   with `decision`, `reason`, `utterance_id` and `query`. This includes grants,
   held requests, retries, checks and corrections. Async observers run as tasks.
 * `request_wrapper(query, context)` returns the request to send. Context holds
-  `utterance_id`, `latest`, `conversation`, `user_name` and `profile`. The wrapper runs
+  `utterance_id`, `latest`, `conversation`, `user_name` and `profile`, and in
+  default calls `voice_reply` (what the voice has finished saying in reply). The wrapper runs
   before a hand-over command and before native or speculative agent calls.
   Each retry runs the wrapper again.
 * `result_filter(text)` returns the text for function outputs and injected
@@ -288,9 +289,10 @@ directly to the link. Unknown IDs are dropped. Text submitted before
 the last unit waits up to 30 seconds. Text can also arrive after another
 utterance. A revision supersedes an unfinished decision. It cannot recall a
 grant or a request already sent. Send stable text for actions with side effects.
-Late delegates for a previous utterance carry `ttl_ms=2000`. A call-mode
-retry after a cut reply keeps the default 12 seconds instead.
-Only the current utterance gets one retry on expiry.
+Late delegates for a previous utterance carry `ttl_ms=2000`. In default
+calls every hand-over keeps the default 12 seconds instead.
+Only the current utterance gets one retry on expiry. Default calls retry
+twice, for any utterance.
 
 For live typed messages sent after audio starts, keep the sent texts in
 a FIFO deque. The server sends the ID without the text. Pair them in
@@ -346,17 +348,84 @@ the listener's words.
 
 ## Answer checks in calls
 
-**Integrators need no changes.** With `speak="always"` and `checks` unset, the voice model
-answers or a hand-over returns a function result for the voice to speak.
-Assist skips answer checks and never sends `correction_of`. A completed
-model answer covers a supervisor delegation. A promise such as “let me
-check” still gets the usual retry. If the server reports coverage while
-the reply is in progress, Assist waits for `sage.reply.done`. An interrupted
-or cancelled reply lets the hand-over proceed with the original query.
-That retry keeps the default 12-second lifetime, so it can wait out a
-reply to the next utterance. A call already dispatched keeps its call ID.
-A reply that ended before the user finished the utterance, such as a
-backchannel, does not cover it (compared by `last_seq` and `ended_seq`).
+**Integrators need no changes.** With `speak="always"` and `checks` unset, the
+rule is: the voice answers, and when the supervisor delegates, the backend is
+always asked. Its answer is spoken unless the voice already gave it.
+Assist skips answer checks and never sends `correction_of`.
+
+Every hand-over Assist sends in such a call (a supervisor `delegate`, a `tool`
+from the merged audit, a personal request, a retry after a promise or a cut
+reply) is a plain `sage.handover`, without `unless_replied` or
+`unless_replied_after` and with the default 12-second lifetime. It goes out whether the voice is
+silent, speaking, cut off or finished, and whatever it said. No reply covers
+it. The server applies it when the voice is not speaking. Each utterance
+gets one hand-over. If one is already out (a personal request, a promise
+retry), the supervisor adds nothing, and after a delegation a promise or a
+cut reply triggers no retry. The server applies a hand-over only when the
+voice is not speaking, so one sent during a long reply can expire after its
+12 seconds. Assist then sends it again, up to three attempts in all (about
+36 seconds), also when the utterance is no longer the current one. Each
+expiry logs `assist.handover_failed`, and the last one is final. An expired
+command never became a call, so the agent is still asked once.
+
+When the agent's answer is ready, Assist looks at the model replies to that
+utterance that completed (not cut replies, results or injects):
+
+* None: the answer is returned as the function result and spoken, with no
+  extra delay.
+* A local test comes first, and it never withholds. The answer is spoken
+  without asking the decider when the utterance has no transcript or when
+  `classify_reply` calls what the voice said a promise or a refusal (bare
+  fillers such as “Okay.” or “Sure.” count as promises there). Length is
+  no test: a one-word answer such as “Rome.” can be correct and is
+  compared. Only a completed reply to a known question that is neither a
+  promise nor a refusal reaches the decider.
+* Otherwise the decider gets one short question with the user's words,
+  the voice's replies joined, and the agent's answer, and returns
+  `{"speak": true|false}` (`prompts/compare.txt`, `supervisor_options` apply).
+  It answers false only if the voice already answered correctly and the
+  agent adds nothing material. A filler, a promise, a refusal, a question
+  back, a partial answer or a different answer gets true.
+* True: the answer is spoken, as a second answer after the voice's own.
+* False: the result is not sent. Assist abandons the call with
+  `sage.cancel {target: call_id}`, so the server stops waiting for it, and
+  logs decision `confirmed` with reason `backend_agrees` and the `call_id`.
+* No decider, an error, a timeout or anything but a JSON object
+  with `speak: false`: the answer is spoken. Two answers are better than a
+  lost one.
+* While the session is muted nothing is compared or withheld. The result is
+  returned as before, and the server's mute rules decide what happens to it.
+
+Run `python bench/compare_eval.py --llm-url URL --model NAME` to score the
+comparison, local test included, against a real decider. It exits nonzero
+if any answer that should be spoken was withheld.
+
+The decider gets 4 seconds, and Assist gives up on it after 5. So the
+comparison delays an answer by 5 seconds at worst, and by the decider's
+usual second or two otherwise. An answer with nothing to compare is not
+delayed at all.
+
+A reply that completes while the comparison runs is not part of it. A new
+utterance does not stop the comparison, and its verdict still applies.
+The `request_wrapper` context has `voice_reply`, the completed replies so
+far, in calls.
+
+A promise such as “let me check” that the supervisor left alone still gets
+the usual retry, and so does a promise or refusal that was cut. The voice
+has made a commitment, so that retry is unconditional too: a later filler
+does not cancel it. A second promise for the same utterance sends nothing
+while the first call is outstanding or after it was answered. Their answers
+go through the same comparison.
+
+`answer_call(call_id, text)` is for integrators that answer `ask_agent`
+themselves, without an `agent` callable. It returns `True` when the answer
+was delivered. In a default call it runs the same comparison for a call
+that came from Assist's own hand-over. It can therefore take up to the
+5 seconds above before it returns, and it can withhold the answer: it then
+returns `False`, and the log has decision `confirmed` with reason
+`backend_agrees`. Await it outside the event handler, or run it as a
+task, so that events keep flowing meanwhile. A second `answer_call` for
+the same call compares nothing and returns the first outcome.
 
 Each utterance gets its own transcript and supervision. A new utterance
 does not cancel a dispatched hand-over, regardless of how long the voice
@@ -364,27 +433,35 @@ spoke before the interruption. As with existing hand-overs, the result can
 be spoken after the user has moved on. If the model answers the follow-up
 itself, the user can hear two answers.
 
-Requests about the user's own data are the exception. When a transcript, or
-a revision of it, passes the local test that meetings already use at the
-grant (`personal_request`: calendar, mail, files and similar words, or a
-topic named in the profile's `abilities`, asked about as the user's own),
-Assist hands it over at once, without waiting for the supervisor and without
-`unless_replied`. No reply covers that command, and the supervisor is not
-asked about the utterance. The backend's answer is spoken at the next reply
-boundary even if the voice has already answered. The voice model cannot know
-this data, and the supervisor needs a second or two, by which time a
-completed invented answer would cover the hand-over and stand. The log shows
+Requests about the user's own data do not wait for the supervisor. When a
+transcript, or a revision of it, passes the local test that meetings already
+use at the grant (`personal_request`: calendar, mail, files and similar
+words, or a topic named in the profile's `abilities`, asked about as the
+user's own), Assist hands it over at once, as the same plain command, and
+the supervisor is not asked about the utterance. The voice model cannot
+know this data, and the supervisor needs a second or two. The log shows
 decision `delegate` with reason `personal-request`. Each utterance gets one
 such command: a later revision does not send another, and the agent keeps
-the words of the first. The accepted cost is two spoken answers when the
-voice also answered, the second being the backend's. Set
-`personal_handover=False` to turn this off, together with the meeting
-hand-over at the grant.
+the words of the first. The answer goes through the same comparison, so a
+correct native answer is not repeated and anything else is followed by the
+backend's. Set `personal_handover=False` to turn the early hand-over off,
+together with the meeting hand-over at the grant. The supervisor then
+decides about these requests like any other.
 
 Accepted consequences in default calls:
 
-* A wrong or made-up completed answer to any other question stands. No
-  backend call follows it.
+* Every supervisor delegation costs a backend call, even when the voice
+  was right.
+* When the voice replied and the backend answered, there is one more short
+  decider call, and the backend's answer waits for it.
+* If the comparison says speak, the user hears a second answer after the
+  voice's.
+* Asking the same question again gets the backend's answer again. Each
+  utterance is compared with the voice's replies to that utterance only, not
+  with results spoken earlier. A repeated question is treated as a request
+  to hear the answer.
+* A wrong or made-up answer that the supervisor did not delegate still
+  stands. Nothing checks it.
 * A result can be spoken after the user has moved on.
 * The user can hear two answers if the model also answers a follow-up itself.
 * With `audit="merged"`, a `tool` decision that arrives after the next
@@ -393,17 +470,32 @@ Accepted consequences in default calls:
   applied to an injected correction) is reached only outside call mode, or
   with `checks=True`. Test it there.
 
-The log shows each case. A delegation that a completed reply covers is an
-`assist.decision` with decision `covered`, reason `model_replied` and the
-`reply_id`. A suppressed merged `say` is an `assist.dropped` with reason
-`call_mode`. A retry after a cut reply has decision `retry` and the reply's
-end reason. Set `checks=True` to restore checks and corrections.
+The log shows each case. A delegation is an `assist.decision` with decision
+`delegate` or `tool`, followed by the `sage.handover` command. A withheld
+answer has decision `confirmed`, reason `backend_agrees` and the `call_id`,
+followed by the `sage.cancel` command. A suppressed merged `say` is an
+`assist.dropped` with reason `call_mode`. Decision `covered` with reason
+`model_replied` no longer follows a delegation made in a call. It remains
+for a conditional command that was sent while the session was a meeting and
+was covered after it became a call, where a cut reply also still gets
+decision `retry` with the reply's end reason.
 
-This follows three call failures. Twice a correction arrived during playback
-and became part of the answer. In a third call, a reply cut after three
-seconds was treated as an answer to check. A new utterance began 2.2 seconds
-later. The backend answer arrived 10.8 seconds after the cut as a correction
-that went unspoken. The model then invented an answer to a follow-up.
+`checks=True` selects the legacy checker with its checks and corrections.
+There is no switch back to "a completed reply covers the delegation".
+
+The rule follows a call in which the user asked what the buttons in the
+camera picture do, which the voice cannot answer. The supervisor delegated
+three times. Each time the voice had completed a reply first: two fillers
+and then an invented answer. Under the earlier rule a completed reply
+covered the delegation, so the backend was never asked. Any completed
+reply, however empty or wrong, cancelled the supervisor's decision.
+
+Skipping checks follows three earlier call failures. Twice a correction
+arrived during playback and became part of the answer. In a third call, a
+reply cut after three seconds was treated as an answer to check. A new
+utterance began 2.2 seconds later. The backend answer arrived 10.8 seconds
+after the cut as a correction that went unspoken. The model then invented
+an answer to a follow-up.
 
 Assist reads `link.settings["speak"]` at construction (fallback `"always"`).
 `Assist.observe_settings` applies `session.updated.session.sage.speak` as
@@ -416,10 +508,13 @@ the default intact. Hosted configurations may set `assist.checks`.
 
 ## Offline tests
 
-Run `python tests/test_one_answer.py` for the incident and admission tests
+Run `python tests/test_one_answer.py` for the incident and admission tests,
+`python tests/test_delegate_always.py` for delegations in calls
 and `python tests/test_personal_handover.py` for requests about the user's data.
-`python tests/replay_one_answer.py origin/main` compares seeded event
-sequences with the specified Git revision. The difference counts can overlap.
+`python tests/replay_one_answer.py` compares seeded event sequences with
+the last revision before these call rules (its built-in baseline). Its
+classes describe the differences from that revision only. The counts can
+overlap.
 
 Run `python tests/test_assist.py` and `python tests/test_assist_v2.py`
 with the demo extra installed. The shadow comparison replays both hosted
@@ -512,7 +607,8 @@ hosted service config. Start with `shadow` to compare decisions.
 
 In default calls, `separate` routes questions through the supervisor without
 a checker. `merged` can choose `tool` for a hand-over or `leave` to let the
-voice handle it. A completed answer covers delegation and Assist suppresses
+voice handle it. A `tool` decision always reaches the backend, as described
+in [Answer checks in calls](#answer-checks-in-calls), and Assist suppresses
 all `say` decisions, even before the voice replies. `shadow` logs comparisons
 while the separate path acts.
 

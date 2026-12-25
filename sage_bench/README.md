@@ -90,6 +90,7 @@ Copy a JSON file to customize it. All times are seconds except `jitter_ms`.
 | call_always | Ask two questions with unrestricted speech. |
 | call_handover | Ask something only the backend knows in a call. Its answer must be spoken once. |
 | call_cut_handover | Interrupt the voice one second into its own reply to a request the supervisor delegates. The backend's answer must still be spoken. |
+| call_delegate_after_reply | Ask about something only a camera would show. The transcript arrives 2.5 s late, so the voice normally finishes its own reply before the supervisor delegates. The backend's answer must still be spoken. |
 
 - Each line has `text`. Supply a matching `wav` relative to the JSON file or
   synthesize the text locally before the session starts. The bench downmixes
@@ -121,7 +122,9 @@ Copy a JSON file to customize it. All times are seconds except `jitter_ms`.
   attention or `delegate` for handover. With `--llm-url`, Assist sends
   transcript context to that OpenAI-compatible base URL using `--model`
   and optional `--llm-key-env NAME`. The agent still uses `agent.answer` and
-  `agent.delay` for each ask_agent call.
+  `agent.delay` for each ask_agent call. Optional `agent.answers` is a list of
+  `{"match", "answer"}`: the first entry whose `match` occurs in the request is
+  used, so a scenario with several questions can script a fitting answer to each.
 - `acoustics.mode` is `none`, `synthetic`, `converging`, `decorrelated` or `measured`. Set linear `gain`,
   additional device `delay`, and `jitter_ms` (uniform offsets up to ±100 ms
   in the examples). Noise is present in all modes.
