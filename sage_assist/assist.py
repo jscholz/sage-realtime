@@ -216,6 +216,7 @@ class Assist:
         self.supervisor, self._checks, self.promises = supervisor, checks, promises
         self.early_handoff, self.voice_filter, self.camera = early_handoff and self.audit != "merged", voice_filter, camera
         self.promise_delay, self.continuation_s = promise_delay, continuation_s
+        self._closed = False
         self.supervisor_options, self.check_options = supervisor_options, check_options
         if self.names and isinstance(link, RealtimeLink) and link.settings.get("speak") != "never":
             raise ValueError('Use Assist.connect(..., names=...) or connect with speak="never"')
@@ -379,6 +380,7 @@ class Assist:
         return True
 
     async def aclose(self) -> None:
+        self._closed = True  # A decision still in flight must not arm a new hold.
         self._clear_holds()
         await self.link.aclose()
 
@@ -879,7 +881,7 @@ class Assist:
         """Keep back a call's hand-over whose transcript stops mid-sentence, once. True when it is held."""
         # A retry after a reply the user cut by talking on is still mid-sentence: it can be held and joined.
         retry = getattr(result, "promised", None) and not getattr(result, "cut", False)
-        if (self.audit != "separate" or self.speak != "always" or not self.continuation_s or retry
+        if (self._closed or self.audit != "separate" or self.speak != "always" or not self.continuation_s or retry
                 or turn.held_once or not unfinished(turn.text)):
             self._unhold(turn)  # A retry after a finished reply, like a revision to a whole sentence, goes out now.
             return False
@@ -916,7 +918,12 @@ class Assist:
     def _join(self, turn, text):
         """Adopt the words of a request held at a pause that this utterance continues. Returns the whole request."""
         held, turn.joining = turn.joining, None
-        if held and not held.asked and self._unhold(held):
+        result = held and not held.asked and self._unhold(held)
+        if result and (self.quiet or self.muted or not held.text or result.text != held.text):
+            # The held words were withdrawn meanwhile, as at a release: nothing to continue.
+            reason = "muted" if self.muted else "quiet" if self.quiet else "superseded"
+            self.log(dict(type="assist.dropped", utterance_id=held.uid, decision="hold", reason=reason))
+        elif result:
             held.asked = held.joined = True  # Its words now belong to this utterance: never sent, never revised.
             turn.prefix, turn.held_once = held.text + " ", True
             self.lines = deque((line for line in self.lines if line[0] != held.uid), maxlen=self.lines.maxlen)

@@ -467,7 +467,8 @@ def pauses(off, on, case, modes, checked=False):
             full = [e for e in held[start:] if e["reason"] == "supervisor" and e["query"] == case.question]
             drop, = [e for e in on[1] if e["type"] == "assist.dropped" and e.get("decision") == "hold"]
             assert full and full[-1]["decision"] in ("leave", "answer") and drop["reason"] == "superseded"
-            assert not [c for c in on[0] if c["type"] == "sage.handover"]
+            # A later utterance is its own request: it no longer adopts the dropped words.
+            assert not [c for c in on[0] if c["type"] == "sage.handover" and c["utterance_id"] == "u"]
             return "held at the retry after a cut reply: dropped, the supervisor kept the full words from the agent"
         # Every request carries the full words (plain or yielding to a reply as its mode requires: see above). One
         # goes out, and one more per logged retry of a request that did not run (covered or expired, as without

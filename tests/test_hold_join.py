@@ -304,6 +304,28 @@ async def ends():
         await settle()
         assert not a.link.of("sage.handover") and dropped(logs) == [("u", reason)] and not a.turns["u"].hold, change.__name__
 
+    # A continuation meets the same test as the release: words withdrawn meanwhile are not adopted.
+    for change, reason in ((mute, "muted"), (quiet, "quiet"), (revised, "superseded")):
+        a, say, decisions, logs = await plain(continuation_s=NEVER)
+        await say("u", HALF)
+        await change(a)
+        await settle()
+        a.decider.decisions[:] = ["leave"]
+        await say("v", "nice today.", start=6)
+        assert not a.link.of("sage.handover") and dropped(logs) == [("u", reason)], change.__name__
+        assert a.turns["v"].text == "nice today." and not [d for d in decisions() if d[1] == "joined"], change.__name__
+        assert not [e for e in a.link.sent if e["type"] == "sage.quiet"], change.__name__
+        await a.aclose()
+
+    # A decision that lands after the session closed arms no timer.
+    llm = Slow(["delegate"])
+    a, say, decisions, logs = await plain(llm=llm, continuation_s=.05)
+    await say("u", HALF)
+    await a.aclose()
+    llm.gate.set()
+    await settle()
+    assert not a.turns["u"].hold and not a.turns["u"].hold_timer
+
     # The voice asked the agent itself during the hold: nothing is left to join or to send.
     a, say, decisions, logs = await plain(continuation_s=NEVER)
     await say("u", HALF)

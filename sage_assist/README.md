@@ -588,6 +588,11 @@ The limits:
   as they are (`delegate`, reason `joined`), because the first half was
   already judged to need it. After a revision without a join, the
   supervisor's verdict on the fuller words decides.
+* A continuation adopts held words only while they are still wanted. If
+  they were revised, or the session was muted or made quiet meanwhile, the
+  hold is dropped with that reason and the new utterance is judged alone.
+* If the continuation's own transcript is later revised to nothing, the
+  joined request is not sent.
 * The wait starts at the supervisor's decision, not at the pause. If the
   next utterance has already begun by then and has no words yet, the
   request still joins it, and waits up to 8 seconds for those words. A
