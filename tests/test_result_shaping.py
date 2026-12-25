@@ -8,7 +8,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from sage_assist import Assist  # noqa: E402
 from sage_assist.agent import Request  # noqa: E402
-from sage_assist.shaping import shape  # noqa: E402
+from sage_assist.shaping import shape, wants_reading  # noqa: E402
+from sage_assist.transcribe import Transcript  # noqa: E402
 
 
 def words(text):
@@ -165,7 +166,7 @@ async def reads():
     assert not injects()
     await a.handle(done(dict(kind="result", call_id="c")))
     second, = injects()
-    assert second["utterance_id"] == "u" and words(second["content"]) <= 110 and results()[1]["part"] == 2
+    assert "utterance_id" not in second and words(second["content"]) <= 110 and results()[1]["part"] == 2
     await a.handle(done(dict(kind="result", call_id="c")))        # the same reply reported again: nothing twice
     assert len(injects()) == 1
     await a.handle(done(dict(kind="inject", command_id=second["event_id"]), rid="r2"))
@@ -184,7 +185,15 @@ async def reads():
 
     async def speak(a, _):
         await a.handle(dict(type="sage.utterance", utterance_id="v", started_seq=9))
+        await a.transcript(Transcript("v", "Thanks, that will do."))
         await a.handle(done(dict(kind="result", call_id="c")))
+
+    async def speak_later(a, injects):  # the words arrive while the next part waits: it is withdrawn
+        await a.handle(done(dict(kind="result", call_id="c")))
+        await a.handle(dict(type="sage.utterance", utterance_id="v", started_seq=9))
+        await a.transcript(Transcript("v", "Thanks, that will do."))
+        assert [e["target"] for e in a.link.sent if e["type"] == "sage.cancel"] == [injects()[0]["event_id"]]
+        await a.handle(done(dict(kind="inject", command_id=injects()[0]["event_id"]), rid="r2"))
 
     async def quiet(a, _):
         await a.handle(dict(type="session.updated", session=dict(sage=dict(quiet=True))))
@@ -195,13 +204,41 @@ async def reads():
         await a.handle(dict(type="sage.command", id=injects()[0]["event_id"], status="expired", reason="superseded"))
         await a.handle(done(dict(kind="inject", command_id=injects()[0]["event_id"]), rid="r2"))
 
-    for stop, reason, sent in ((interrupt, "interrupted", 0), (speak, "new_utterance", 0), (quiet, "quiet", 0),
+    for stop, reason, sent in ((interrupt, "interrupted", 0), (speak, "new_utterance", 0), (speak_later, "new_utterance", 1), (quiet, "quiet", 0),
                                (expired, "superseded", 1)):
         a, injects, results, stops = await reading()
         await stop(a, injects)
         (why, rest), = stops()
         assert why == reason and len(injects()) == sent and rest and rest in LONG + " " + QUESTION, reason
         await a.aclose()
+
+    # An utterance without words, such as the reading's own echo, stops nothing.
+    a, injects, results, stops = await reading()
+    await a.handle(dict(type="sage.utterance", utterance_id="v", started_seq=9, ended_seq=10))
+    await a.handle(done(dict(kind="result", call_id="c")))
+    assert len(injects()) == 1 and not stops()
+    await a.aclose()
+
+    # The words of the request are enough to ask for a reading: no supervisor decision is needed.
+    for text, long in (("Can you read me the full setup instructions, word for word?", True), ("Read it out, please.", True),
+                       ("Tell me a story about a fox.", True), ("Read the note from my sister to me.", True),
+                       ("What does the manual say about resetting it?", False),
+                       ("Did you read the news already?", False)):
+        assert wants_reading(text) == long, text
+    logs = []
+
+    async def agent(request):
+        return LONG
+
+    a = Assist(Link(), agent=agent, supervisor=False, log=logs.append)
+    await a.handle(dict(type="sage.utterance", utterance_id="u", started_seq=1, ended_seq=3))
+    await a.transcript(Transcript("u", "Please read me the whole note."))
+    await a.handle(dict(type="response.function_call_arguments.done", name="ask_agent", call_id="c",
+                        arguments='{"request": "the note"}', sage=dict(utterance_id="u")))
+    for _ in range(20):
+        await asyncio.sleep(0)
+    assert 90 < words(a.link.outputs()[0]) <= 110 and "c" in a.reading
+    await a.aclose()
 
     # The number of parts is bounded; the last one says that there is more. One part means no reading on.
     a, injects, results, stops = await reading(long_parts=2, long_spoken_words=40)

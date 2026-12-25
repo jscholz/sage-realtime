@@ -16,7 +16,7 @@ from .decider import Decider
 from .link import RealtimeLink, SageLink
 from .playback import valid_playback, wire_playback
 from .self_speech import SelfSpeechFilter
-from .shaping import shape
+from .shaping import shape, wants_reading
 from .profile import DEFAULT_USER_NAME, Profile
 from .supervisor import (CHECK, HANDOFF, STEERING, Decision, adds_to_reply, check_question, check_verdict, classify_reply, consult,
                          consult_context, personal_request)
@@ -394,6 +394,9 @@ class Assist:
         """What is said of an answer: a short answer in full, a long one up to a sentence end. The integrator
         keeps the full text; the log says what was left out. A text the user asked to hear at length is read
         on in further parts (see _read_on), so nothing is announced as left out until the last of them."""
+        turn = self.turns.get(uid)
+        if turn and wants_reading(turn.text):  # A hand-over the supervisor did not decide carries no form.
+            form = "long"
         more = form == "long" and part < self.long_parts
         words = self.spoken_words and (self.long_spoken_words if form == "long" else self.spoken_words)
         spoken, remainder = shape(text, words, "" if more else self.truncated_note, closing=not more)
@@ -407,14 +410,30 @@ class Assist:
         """The part just spoken has more after it: say the next one, unless the listener stopped the reading."""
         cid, uid, rest, part = self.reading.pop(key)
         stopped = ("interrupted" if reply.get("reason") != "completed" else "muted" if self.muted else "quiet" if self.quiet
-                   else "new_utterance" if uid and uid != self.current else None)
+                   else "new_utterance" if self._spoke_since(uid) else None)
         if stopped:
             self.log(dict(type="assist.read_stopped", call_id=cid, utterance_id=uid, reason=stopped, remainder=rest))
             return
         event_id = self.uuid_factory().hex
         spoken = self._shape(cid, uid, rest, "long", event_id, part + 1)
-        await self._send("sage.inject", event_id=event_id, query=READ_ON, content=spoken,
-                         **(dict(utterance_id=uid) if uid else {}))
+        # Without utterance_id: the server would drop the part for any newer utterance, the agent's own echo included.
+        await self._send("sage.inject", event_id=event_id, query=READ_ON, content=spoken)
+
+    async def _stop_reading(self, uid):
+        """The listener said something: a reading for an earlier request ends with the part being spoken."""
+        for key, (cid, asked, rest, _) in list(self.reading.items()):
+            if asked != uid:
+                del self.reading[key]
+                self.log(dict(type="assist.read_stopped", call_id=cid, utterance_id=asked, reason="new_utterance", remainder=rest))
+                if key != cid:  # A part still waiting to be spoken is withdrawn.
+                    await self._send("sage.cancel", target=key)
+
+    def _spoke_since(self, uid):
+        """Whether the listener has said anything since the request. An utterance without words (noise, or
+        the reading's own echo) does not stop a reading; speech over it interrupts the reply itself."""
+        later = list(self.turns)
+        later = later[later.index(uid) + 1:] if uid in self.turns else []
+        return any(self.turns[key].text for key in later)
 
     async def aclose(self) -> None:
         self._closed = True  # A decision still in flight must not arm a new hold.
@@ -813,6 +832,8 @@ class Assist:
                 return
         if turn.joined or turn.prefix + text == turn.text:
             return
+        if text:
+            await self._stop_reading(uid)
         turn.echo = False
         if not text or (self.voice_filter and turn.voice_ms is not None and not plausible_transcript(text, turn.voice_ms)):
             turn.text = ""

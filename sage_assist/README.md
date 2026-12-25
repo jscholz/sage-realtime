@@ -697,10 +697,13 @@ what it left out. Hand it the whole answer.
 * `long_spoken_words=110` applies instead when the request asked for
   something long (the supervisor's `form: "long"`, such as "read it to me").
   Such a text is read on: when a part has been spoken to its end, Assist
-  sends the next one (`sage.inject`), up to `long_parts=6` parts. The
-  listener stops the reading by interrupting or by saying anything; mute
-  and quiet stop it too. Assist then logs `assist.read_stopped` with the
-  `reason` and the unread `remainder`. A closing question is said in the
+  sends the next one (`sage.inject`), up to `long_parts=6` parts. A request
+  whose own words ask for a reading ("read me …", "word for word", "tell
+  me a story") counts as long whoever handed it over. The listener stops
+  the reading by interrupting or by saying anything; an utterance without
+  words, such as the reading's own echo, stops nothing. Mute and quiet
+  stop it too. Assist then logs `assist.read_stopped` with the `reason`
+  and the unread `remainder`. A closing question is said in the
   last part only. Each part is a reply of its own, which keeps every one
   of them under the length where long speech degrades.
 * The server cuts a single result at 700 characters, so a spoken part also
