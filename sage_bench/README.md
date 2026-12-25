@@ -122,7 +122,9 @@ Copy a JSON file to customize it. All times are seconds except `jitter_ms`.
   attention or `delegate` for handover. With `--llm-url`, Assist sends
   transcript context to that OpenAI-compatible base URL using `--model`
   and optional `--llm-key-env NAME`. The agent still uses `agent.answer` and
-  `agent.delay` for each ask_agent call.
+  `agent.delay` for each ask_agent call. Optional `agent.answers` is a list of
+  `{"match", "answer"}`: the first entry whose `match` occurs in the request is
+  used, so a scenario with several questions can script a fitting answer to each.
 - `acoustics.mode` is `none`, `synthetic`, `converging`, `decorrelated` or `measured`. Set linear `gain`,
   additional device `delay`, and `jitter_ms` (uniform offsets up to ±100 ms
   in the examples). Noise is present in all modes.
