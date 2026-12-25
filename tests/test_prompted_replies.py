@@ -1,0 +1,108 @@
+"""Script model decisions while running the real Session.step_g on CPU."""
+import unittest
+from unittest.mock import Mock, patch
+
+import numpy as np
+
+from trace_harness import Second, dialogue, engine
+from sage_realtime.thinker import UnitResult
+
+
+class PromptedReplies(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(engine.torch.cuda, "synchronize"))
+        self.samples = np.zeros(16000, np.float32)
+        self.second = Second(end_of_turn=True)
+        thinker = Mock(turn_ended=True, forgotten_tokens=0, act_g=self.act_g)
+        thinker.cache.length = 0
+        thinker.decode_text.return_value = "answer"
+        for method in (thinker.hear_g, thinker.inject_g, thinker.read_text_g):
+            method.return_value = ()
+        s = self.session = engine.Session.__new__(engine.Session)
+        engine.SessionOperations.__init__(s, Mock(), thinker)
+        s.index, s.since_user, s.awaiting = 0, 10**6, False
+        s.assist_bias, s.assist_after, s.assist_units = 0, 1, 3
+        s.heard_ms, s.assist_min_speech_ms = 0, 0
+        s.frames_when, s.allow_interruption = "always", True
+        s.listener, s.router = Mock(), None
+        s.gate_input = lambda samples, *_: (samples, {}, self.second.user_speaking, False)
+        s._speak = Mock(return_value=())
+        s._continue_tail = Mock(return_value=())
+        self.dialogue = dialogue.Dialogue(s)
+
+    def act_g(self, *, force, **kwargs):
+        yield from ()
+        action = "speak" if force == "reply" else force or self.second.action
+        self.session.thinker.turn_ended = action != "speak" or self.second.end_of_turn
+        return UnitResult(action, text='{"query":"question"}' if action == "delegate" else "",
+                          end_of_turn=self.second.end_of_turn, is_listen=action == "listen")
+
+    def step(self, action="listen", *, speaking=False, end=True, **kwargs):
+        self.second = Second(action, user_speaking=speaking, end_of_turn=end)
+        return self.session.step(self.samples, **kwargs)
+
+    def test_long_silence(self):
+        for n in range(1, 121):
+            unit = self.step({40: "speak", 80: "delegate"}.get(n, "listen"))
+            self.assertEqual((unit.action, unit.forced), ("listen", "listen"))
+            self.assertIsNone(unit.audio)
+        self.session._speak.assert_not_called()
+
+    def test_one_answer_including_continuation_and_tail(self):
+        self.step(speaking=True)
+        self.assertEqual(self.step("speak", end=False).action, "speak")
+        self.assertEqual(self.step("speak").action, "speak")
+        self.session._tail_open = True
+        self.assertIsNone(self.step().forced)
+        self.session._tail_open = False
+        self.assertEqual(self.step("speak").action, "listen")
+
+    def test_delayed_result(self):
+        self.step(speaking=True)
+        self.assertEqual(self.step("delegate").action, "delegate")
+        for _ in range(4):
+            self.assertEqual(self.step("speak").forced, "listen")
+        result = engine.ReadyResult("call", "question", "answer")
+        self.assertEqual(self.step(results=[result]).released, ["call"])
+        self.session.thinker.inject_g.assert_called_once_with(result.text())
+        self.step()
+        self.assertEqual(self.step("speak").action, "speak")
+        self.assertEqual(self.step("speak").action, "listen")
+
+    def test_live_text_and_context(self):
+        self.dialogue.step(self.samples, text="history", hold=True)
+        self.assertEqual(self.step("speak").action, "listen")
+        self.step(text="question")
+        self.assertEqual(self.step("speak").action, "speak")
+
+    def test_explicit_prompts(self):
+        self.session.expect_reply()
+        self.assertEqual(self.step("speak").action, "speak")
+        self.assertEqual(self.step(ask="question").action, "delegate")
+        self.assertEqual(self.step(reply_now=True).action, "speak")
+
+    def test_grants(self):
+        for mode in ("when_addressed", "never"):
+            self.dialogue.set_permit(mode)
+            self.dialogue.grant()
+            events = self.dialogue.step(self.samples)
+            unit, = [e for e in events if e["type"] == "unit"]
+            self.assertEqual((unit["action"], unit["forced"]), ("speak", "reply"))
+
+    def test_inject(self):
+        d = self.dialogue
+        status, events = d.enqueue_injection("note", "question", "answer", "ok", None, d.clock() + 10)
+        self.assertEqual(status, "queued")
+        self.assertEqual(list(events), [])
+        self.second = Second("speak", end_of_turn=True)
+        done, = [e for e in d.step(self.samples) if e["type"] == "sage.reply.done"]
+        self.assertEqual(done["source"], dict(kind="inject", command_id="note"))
+
+    def test_unprompted_replies(self):
+        self.session.policy = engine.Policy(unprompted_replies=True)
+        self.assertEqual(self.step("speak").action, "speak")
+        self.assertEqual(self.step("delegate").action, "delegate")
+
+
+if __name__ == "__main__":
+    unittest.main()

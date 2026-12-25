@@ -17,8 +17,11 @@ import soundfile as sf
 import websockets
 
 from test_hosted import Socket
+from test_echo_protocol import speech_gate
+from acoustics import speech
 from trace_harness import Scenario, Second, Service, Session, app, engine
-from sage_bench.acoustics import Microphone, estimate
+from sage_bench.acoustics import Microphone, estimate, rms
+from sage_realtime.echo import _msc
 from sage_bench.runner import run
 from sage_bench.tts import PiperCommand, TestTone
 from sage_bench.__main__ import main
@@ -28,25 +31,37 @@ from sage_bench.transport import SageRealtimeTransport
 
 
 class Model(Session):
-    def step_g(self, *args, results, **kwargs):
+    def step_g(self, samples, *, results, **kwargs):
         if results:
-            self.rt.steps[0] = Second("result", end_of_turn=True, audio=np.full(96000, .1))
-        return (yield from super().step_g(*args, results=results, **kwargs))
+            self.rt.steps[0] = Second("result", end_of_turn=True, audio=speech("charcoal", self.rt.reply_seconds))
+        elif self.rt.gate and kwargs.get("playing"):
+            # Exercise Dialogue's real tail-cut decision on the prepared mic.
+            _, gate, speaking, _ = self.gate_input(samples, True, kwargs.get("near_end"))
+            self.rt.steps[0] = Second(user_speaking=speaking and gate["speech"], plain_ms=gate["plain_ms"])
+        return (yield from super().step_g(samples, results=results, **kwargs))
 
 
-async def exercise(name):
+async def exercise(name, *, mode=None, **settings):
     case = load(name)
+    case["settings"]["input"].update(settings)
+    if mode:
+        case["acoustics"]["mode"] = mode
     meeting = name == "meeting_handover"
     if not meeting:
         case["seconds"] = 10
+    if name == "converging":
+        case["restart_at"] = 7.5
     steps = [Second() for _ in range(case["seconds"])]
     if meeting:
         for line in case["lines"]:
             i = line["at"]
             steps[i] = Second(user_speaking=True, plain_ms=700)
             steps[i+1] = Second("speak", "Held", end_of_turn=True)
-    elif name == "double_talk_barge":
-        steps[6] = Second(user_speaking=True, plain_ms=700)
+    elif name in ("double_talk_barge", "late_barge"):
+        case["lines"][0]["wav"] = str(Path(__file__).parent / "live/ask_bread.wav")
+        case["lines"][0]["level"] = .08
+        if name == "double_talk_barge":
+            steps[6] = Second(user_speaking=True, plain_ms=700)
     elif name == "followup_attention":
         for i in (0, 4):
             steps[i] = Second(user_speaking=True, plain_ms=700)
@@ -54,13 +69,20 @@ async def exercise(name):
             steps[i+2] = Second("speak", "Answer", end_of_turn=True, audio=np.full(4800, .1))
 
     async def client(url):
-        return await run(case, SageRealtimeTransport(url), tts=TestTone())
+        transport = SageRealtimeTransport(url)
+        result = await run(case, transport, tts=TestTone())
+        if name == "converging":
+            assert any(e["status"] == "applied" for e in transport.link.outcomes.values())
+        return result
 
-    return await session(steps, client)
+    return await session(steps, client, detect=name in ("converging", "late_barge"),
+                         reply_seconds=7 if name == "late_barge" else 4)
 
 
-async def session(steps, client, socket_type=Socket):
+async def session(steps, client, socket_type=Socket, *, detect=False, reply_seconds=4):
     fake = Service(Scenario(steps))
+    fake.runtime.gate = speech_gate() if detect else None
+    fake.runtime.reply_seconds = reply_seconds
     with patch.object(app, "Store", return_value=fake.store):
         server = app.create_app({**app.DEFAULTS, **fake.cfg, "voice": "fake"})
     service = server.state.service
@@ -157,11 +179,15 @@ class Bench(unittest.TestCase):
     def setUpClass(cls):
         async def replay():
             with patch.object(engine, "Session", Model):
-                return await asyncio.gather(*(exercise(name) for name in
-                                              ("echo_only", "double_talk_barge", "meeting_handover",
-                                               "followup_attention")))
+                return await asyncio.gather(
+                    exercise("echo_only"), exercise("double_talk_barge"), exercise("meeting_handover"),
+                    exercise("followup_attention"), exercise("converging"),
+                    exercise("converging", echo_warmup_ms=0),
+                    exercise("converging", mode="decorrelated", echo_warmup_ms=0),
+                    exercise("converging", mode="decorrelated"), exercise("late_barge"))
 
-        cls.echo, cls.barge, cls.meeting, cls.attention = asyncio.run(replay())
+        (cls.echo, cls.barge, cls.meeting, cls.attention, cls.converging, cls.unprotected,
+         cls.unprotected_decorrelated, cls.decorrelated, cls.late) = asyncio.run(replay())
 
     def test_passive_always_counts(self):
         for metrics in (self.echo, self.barge):
@@ -174,6 +200,20 @@ class Bench(unittest.TestCase):
         self.assertEqual(reply["ratio"], 1)
         self.assertEqual(self.echo["false_interrupts"], 0)
         self.assertEqual(self.echo["barge_ins_attempted"], 0)
+
+    def test_converging(self):
+        self.assertGreater(self.unprotected["false_interrupts"], 0)
+        reply, = self.converging["reply_completeness"].values()
+        self.assertEqual(reply["ratio"], 1)
+        self.assertEqual(self.converging["false_interrupts"], 0)
+
+    def test_decorrelated(self):
+        self.assertGreater(self.unprotected_decorrelated["false_interrupts"], 0)
+        self.assertEqual(self.decorrelated["false_interrupts"], 0)
+
+    def test_late_barge(self):
+        self.assertEqual(self.late["false_interrupts"], 0)
+        self.assertEqual(self.late["barge_ins_caught"], 1)
 
     def test_barge(self):
         reply, = self.barge["reply_completeness"].values()
@@ -270,6 +310,15 @@ class BenchInputs(unittest.TestCase):
 
 
 class Acoustics(unittest.TestCase):
+    def test_decorrelated_leak(self):
+        reference = speech("charcoal", 1)
+        silence = np.zeros_like(reference)
+        linear = Microphone("converging", delay=0).mix(reference, silence)
+        adapting = Microphone("decorrelated", delay=0).mix(reference, silence)
+        self.assertAlmostEqual(rms(adapting) / rms(linear), 1, delta=.01)
+        self.assertGreater(_msc(linear, reference, 24000), .5)
+        self.assertLess(_msc(adapting, reference, 24000), .5)
+
     def test_recover_delay(self):
         def wav(x):
             f = io.BytesIO()

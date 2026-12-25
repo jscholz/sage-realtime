@@ -34,9 +34,14 @@ def microphone(reply, near, rate=24000, delay=.16, db=-3, rt60=.42, seed=42, lev
 class Microphone:
     """Overlap-add each played block. Keep the reflection tail across clears."""
 
-    def __init__(self, mode, gain=1, delay=None, path=None):
+    def __init__(self, mode, gain=1, delay=None, path=None, converge_s=3):
         self.rng = np.random.default_rng(42)
-        self.synthetic = mode == "synthetic"
+        self.decorrelated = mode == "decorrelated"
+        self.synthetic = self.decorrelated or mode in ("synthetic", "converging")
+        self.threshold = round(converge_s * RATE) if mode == "converging" or self.decorrelated else None
+        if self.threshold is not None and converge_s < 0:
+            raise ValueError("Negative convergence time")
+        self.played = 0
         self.gain = gain
         if self.synthetic:
             self.ir = _room(self.rng, RATE, .42)
@@ -58,7 +63,10 @@ class Microphone:
         self.tail = np.zeros(0)
         self.position = 0
 
-    def mix(self, played, near):
+    def restart(self):
+        self.played = 0
+
+    def mix(self, played, near, *, played_samples=None):
         n = len(near)
         noise = self.rng.normal(0, .00015, n)
         if self.ir is None:
@@ -77,6 +85,17 @@ class Microphone:
         self.position += n
         keep = int(np.ceil(self.delay + drift * self.position))
         self.tail = buf[n+offset-keep:]
+        if self.decorrelated:
+            # Vary the residual phase every 20 ms without changing its power.
+            width = RATE // 50
+            signs = self.rng.choice([-1, 1], size=(n + width - 1) // width)
+            echo *= np.repeat(signs, width)[:n]
+        if self.threshold is not None:
+            # The device fills a contiguous prefix, including any rendered silence.
+            count = n if played_samples is None else played_samples
+            if self.played + count >= self.threshold:
+                echo[max(0, self.threshold - self.played):] = 0
+            self.played += count
         return near + self.gain * echo + noise
 
 
