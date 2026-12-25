@@ -47,6 +47,17 @@ def dismissed(text: str) -> bool:
     return False
 
 
+# English only. Words that rarely end a sentence: a transcript that stops on one was probably cut at a pause.
+TRAILING = frozenset(("and or but so because if when then that which um uh er hmm like well a an the my your this these those "
+                      "to of for in on at with about from by is are was can could would should will do does").split())
+
+
+def unfinished(text: str) -> bool:
+    """True when the transcript, less trailing punctuation, ends on a TRAILING word (English only)."""
+    last = re.search(r"([a-z]+)[^a-z0-9]*$", text.lower())
+    return bool(last and last.group(1) in TRAILING)
+
+
 GREETINGS = {"hey", "hi", "hello", "ok", "okay", "yo", "so", "oh", "and", "um", "uh", "right", "well"}
 NOT_ADDRESS_NEXT = {"is", "was", "isnt", "wasnt", "has", "had", "said", "says", "does", "did", "doesnt", "didnt",
                     "and", "or", "stuff", "thing", "things", "project", "app", "agent", "bot", "s"}

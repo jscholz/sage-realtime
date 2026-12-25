@@ -64,12 +64,14 @@ def original(case):
 
 
 async def replay(cls, modes, options, case, mix):
-    decisions = (["leave"] if case.revision else []) + [case.decision, "leave"]
+    # After a paused question the supervisor and the auditor judge all later words as they judged the question.
+    again = 7 * getattr(case, "paused", 0)
+    decisions = (["leave"] if case.revision else []) + [case.decision] * (1 + again) + ["leave"]
     link, llm, logs, ids = Link(), LLM(decisions, case.verdict), [], count()
     now = 11.347
     gate = asyncio.Event()
     if case.audit == "merged":
-        options = dict(options, audit="merged", auditor=Auditor((["leave"] if case.revision else []) + [case.audited]))
+        options = dict(options, audit="merged", auditor=Auditor((["leave"] if case.revision else []) + [case.audited] * (1 + again)))
 
     async def agent(request):
         await gate.wait()
@@ -166,6 +168,13 @@ async def replay(cls, modes, options, case, mix):
     if case.follow:
         await hear("v", case.follow)
         await serve()
+    # Stand in for the continuation timer: nobody went on speaking.
+    for turn in list(a.turns.values()):
+        if getattr(turn, "hold", None):
+            mix["released"] += 1
+            a._release_hold(turn)
+            await settle()
+            await serve()
     gate.set()
     await settle()
     for output in link.of("conversation.item.create"):
@@ -313,10 +322,47 @@ def neutral(logs):
     return kept
 
 
+HALF, REST = "Robin, look up the weather in Lisbon and", "tell me if it rains on Friday."
+
+
+def paused(case):
+    """The same case with the question cut at a pause and finished by the next utterance."""
+    return SimpleNamespace(**dict(vars(case), question=HALF, follow=REST, paused=1))
+
+
+def pauses(off, on, switched=False):
+    """Name the effect of the continuation window on one replay. Every difference starts with a hold."""
+    if off == on:
+        return "same"
+    decisions = [e for e in on[1] if e["type"] == "assist.decision"]
+    assert any(e["decision"] == "hold" and e["reason"] == "trailing_word" for e in decisions)
+    assert not on[2] or off[2]
+    before, after = ([(c["utterance_id"], c["query"]) for c in run[0] if c["type"] == "sage.handover"] for run in (off, on))
+    if joined := [e for e in decisions if e["decision"] == "joined"]:
+        note, = joined
+        rest = next(e["text"] for e in on[1] if e["type"] == "assist.transcript" and e["utterance_id"] == "v")
+        held = note["query"].removesuffix(" " + rest)
+        # The half sentence is never sent on its own, and the next utterance asks for the joined words alone.
+        assert (note["held_utterance_id"], note["utterance_id"]) == ("u", "v") and held != note["query"]
+        assert ("u", held) not in after and {q for uid, q in after if uid == "v"} <= {note["query"]}
+        return f"joined: {len(before)} -> {len(after)} hand-overs"
+    if Counter(after) == Counter(before):
+        return "released: same hand-overs, later"
+    if switched and "u" in dict(before) and "u" not in dict(after):
+        return "cleared by the mode change: not sent"
+    if not Counter(after) - Counter(before):
+        return "released: covered or no longer wanted"
+    # The transcript was revised during the hold, so the request carries the revised words.
+    texts = [e["text"] for e in on[1] if e["type"] == "assist.transcript" and e["utterance_id"] == "u"]
+    assert len(texts) > 1 and [uid for uid, _ in after] == [uid for uid, _ in before]
+    assert {q for _, q in set(after) - set(before)} == {texts[-1]}
+    return "revised: sent with the revised words"
+
+
 async def main(ref):
     base, rng = baseline(ref), random.Random(731)
     cases = [generate(rng) for _ in range(768)]
-    failures = []
+    failures, total = [], 0
     same, on = "same", dict(checks=True)
     for name, modes, options, expect in [
         ("never", ("never",), {}, same), ("when_addressed", ("when_addressed",), {}, same),
@@ -327,11 +373,15 @@ async def main(ref):
         ("always default", ("always",), {}, "classes"),
         ("always<->never default", ("always", "never"), {}, "invariants"),
         ("always<->when_addressed default", ("always", "when_addressed"), {}, "invariants")]:
-        mix, counts = Counter(), Counter(unexpected=0, missing_outputs=0)
+        mix, counts, effects = Counter(), Counter(unexpected=0, missing_outputs=0), Counter()
         for i, case in enumerate(cases):
             order = modes if i % 2 else modes[::-1]
             before = await replay(base, order, options, case, mix)
-            after = await replay(Assist, order, options, case, Counter())
+            off = dict(options, continuation_s=0)
+            after = await replay(Assist, order, off, case, Counter())
+            for variant in (case, paused(case)):
+                effects[pauses(await replay(Assist, order, off, variant, Counter()),
+                               await replay(Assist, order, options, variant, Counter()), len(modes) > 1)] += 1
             counts["different"] += before != after
             counts["missing_outputs"] += (outputs(before[0]) - outputs(after[0])).total()
             try:
@@ -351,8 +401,11 @@ async def main(ref):
                     print("Unexpected", name, i, case, *before, "--", *after, sep="\n", file=sys.stderr)
                 failures.append((name, i))
                 counts["unexpected"] += 1
+        total += counts["different"]
         print(name, len(cases), dict(counts))
         print("  base mix", dict(sorted(mix.items())))
+        print("  continuation_s 2.0 against 0, each case as is and with a paused question", dict(sorted(effects.items())))
+    print("different from", ref, "with continuation_s=0:", total)
     assert not failures, failures
 
 

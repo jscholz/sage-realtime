@@ -396,11 +396,66 @@ suppresses any pending correction. Explicit `checks=True` retains the
 previous behavior across switches. Supplying only `check_options` leaves
 the default intact. Hosted configurations may set `assist.checks`.
 
+## Pauses in the middle of a request
+
+People pause mid-sentence: “Can you check my calendar for Friday and…”,
+then “…tell me if the afternoon is free”. The server closes the utterance
+at the pause, so the backend used to get the half sentence, and then the
+rest as a second request without context.
+
+When a decision would hand a request over and the transcript ends on a
+trailing word, Assist holds the hand-over for `continuation_s` seconds
+(`Assist(..., continuation_s=2.0)`; `0` turns the feature off). Then
+exactly one of these happens:
+
+* The next utterance begins in time. Its transcript is joined to the held
+  words (`held + " " + new`), the supervisor is asked once about the joined
+  text on behalf of the new utterance, and its decision is acted on as
+  usual. At most two joins follow each other. The joined text is the new
+  utterance's request: wrappers, grants and the hand-over all see it.
+* Nobody goes on. The held hand-over is sent as it was.
+* The held utterance's transcript is revised. A revision that ends a
+  sentence is decided and sent at once. Otherwise the hold continues on
+  the same timer.
+
+The next utterance must start within `continuation_s`, and its transcript
+must arrive within 8 more seconds. After that the held request is sent as
+it was. In meetings the hand-over made at the grant, for a request about
+the owner's own data, is held in the same way. Mute, quiet, a change of `speak` and the end of the session drop
+a held request without sending it.
+
+A trailing word is the last word after removing closing punctuation. The
+list is fixed and English only (`sage_assist.wake.TRAILING`): conjunctions
+(and, or, but, so, because, if, when, then, that, which), fillers (um, uh,
+er, hmm, like, well), determiners (a, an, the, my, your, this, that, these,
+those), prepositions (to, of, for, in, on, at, with, about, from, by) and
+hanging auxiliaries (is, are, was, can, could, would, should, will, do,
+does). A complete request that happens to end on one of them, such as
+“Where are you from?”, is handed over `continuation_s` later. Transcripts
+in other languages are never held.
+
+**This repairs the hand-over. It does not stop the voice from starting to
+answer at the pause.** Grants and the model's own answers are not delayed,
+nor are promise retries, retries after a cut reply, results or corrections.
+A reply to the half sentence that completed still covers the held request,
+as in [Answer checks in calls](#answer-checks-in-calls), when the hold
+ends. A reply that the speaker cut by going on belongs to the half
+sentence. The joined request is conditional on a reply to the new utterance.
+
+The log has two new `assist.decision` entries, both with reason
+`trailing_word`: `hold` (after the `delegate` or `tool` entry it holds
+back, with the held query) and `joined` (for the new utterance, with the
+joined text as `query` and the held one as `held_utterance_id`).
+`assist.transcript` keeps the words of each utterance as spoken.
+
 ## Offline tests
 
 Run `python tests/test_one_answer.py` for the incident and admission tests.
 `python tests/replay_one_answer.py origin/main` compares seeded event
 sequences with the specified Git revision. The difference counts can overlap.
+The comparison runs with `continuation_s=0`. A second line per configuration
+names what the default window changes, for each case as it is and with its
+question cut at a pause. `python tests/test_hold_join.py` covers the hold.
 
 Run `python tests/test_assist.py` and `python tests/test_assist_v2.py`
 with the demo extra installed. The shadow comparison replays both hosted
