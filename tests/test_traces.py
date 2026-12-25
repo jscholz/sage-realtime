@@ -243,6 +243,8 @@ def compare(record=False):
             if name in ("alignment", "cleaned_audio") and transport == "ws":
                 continue
             file = TRACES / f"{name}.{transport}.jsonl"
+            # Replay the original sessions with warm-up disabled for byte compatibility.
+            cfg = dict(Service.cfg, echo_warmup_ms=0)
             # Keep capability fixtures identical with and without the optional wheel.
             with patch("sage_realtime.echo.available", return_value=True):
                 if name == "cleaned_audio":
@@ -250,13 +252,13 @@ def compare(record=False):
                     backend = Mock()
                     backend.rtc.AudioFrame.side_effect = lambda data, *_: Mock(data=data)
                     with patch.dict("sys.modules", livekit=backend):
-                        events = replay(case, path)
+                        events = replay(case, path, cfg=cfg)
                 else:
-                    events = replay(case, path)
+                    events = replay(case, path, cfg=cfg)
             if name in ("prime_audio", "prime_text"):
                 with patch("sage_realtime.echo.available", return_value=True):
                     for count in (0, 3):
-                        cfg = dict(Service.cfg, prime_silence_units=count)
+                        cfg = dict(cfg, prime_silence_units=count)
                         assert replay(case, path, cfg=cfg, batched=True) == events
                 units = [e for e in events if e["type"] in ("unit", "sage.unit")]
                 assert [u["input_seq"] for u in units] == list(range(1, len(case.steps) + 1))

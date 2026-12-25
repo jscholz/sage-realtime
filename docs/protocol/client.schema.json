@@ -209,6 +209,25 @@
       "type": "object",
       "properties": {
         "type": {
+          "const": "sage.input.reset"
+        },
+        "event_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "event_id"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
           "const": "sage.playback"
         },
         "event_id": {
@@ -690,6 +709,11 @@
                     {
                       "type": "object",
                       "properties": {
+                        "echo_warmup_ms": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 60000
+                        },
                         "echo": {
                           "const": "cancelled"
                         },
@@ -704,6 +728,11 @@
                     {
                       "type": "object",
                       "properties": {
+                        "echo_warmup_ms": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 60000
+                        },
                         "echo": {
                           "const": "raw"
                         },

@@ -193,6 +193,20 @@ class ServerEchoConditioner(InputConditioner):
         return clean, original
 
 
+def supported_input(audio, *, realtime):
+    if not isinstance(audio, dict) or audio.keys() - {"echo", "cleaned_audio", "echo_warmup_ms"}:
+        return False
+    duration = audio.get("echo_warmup_ms", 0)
+    if type(duration) is not int or not 0 <= duration <= 60000:
+        return False
+    stream = audio.get("cleaned_audio", False)
+    if not isinstance(stream, bool) and stream not in ("linear", "aec3"):
+        return False
+    if audio.get("echo") == "cancelled":
+        return not stream
+    return audio.get("echo") == "raw" and (not stream or realtime) and echo.available()
+
+
 def input_conditioner(rate, mode, cleaned_audio=None, policy=Policy()) -> InputConditioner:
     if mode == "raw":
         return ServerEchoConditioner(rate, cleaned_audio, policy)

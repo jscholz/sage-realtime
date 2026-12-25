@@ -1,5 +1,5 @@
 {"backend": null, "camera": false, "input_rate": 16000, "max_session_seconds": 600, "output_rate": 24000, "runtime": {}, "seq": 1, "session": "000000020000", "tail": "spread", "type": "ready"}
-{"seq": 2, "session": {"sage": {"assists": "client", "input": {"echo": "cancelled"}, "mute": false, "protocol": "sage.2", "quiet": false, "speak": "always", "units": true}}, "type": "session.updated"}
+{"seq": 2, "session": {"sage": {"assists": "client", "input": {"echo": "cancelled", "echo_warmup_ms": 0}, "mute": false, "protocol": "sage.2", "quiet": false, "speak": "always", "units": true}}, "type": "session.updated"}
 {"id": "cmd_1_keepalive", "input_seq": 0, "seq": 3, "status": "applied", "type": "sage.command"}
 {"dropped": 0, "seq": 4, "tokens": 0, "type": "frames_cleared"}
 {"id": "cmd_1_frames.clear", "input_seq": 0, "seq": 5, "status": "applied", "type": "sage.command"}

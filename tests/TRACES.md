@@ -17,6 +17,12 @@ held-reply and filler timers run without sleeping. All I/O is in memory.
 The model and speech detector are scripted, so these tests cover the server
 and Dialogue's reactions to their outputs. They don't test inference quality.
 
+All existing traces include the effective `echo_warmup_ms` in input receipts.
+Realtime also advertises the capability and default in `session.created`.
+Existing scenario fixtures set the process default to zero to preserve every
+event outside the handshake, including early voice interruptions.
+Run `python tests/test_echo_warmup.py` for the startup and restart cases.
+
 ## Add a scenario
 
 1. Add a named `Scenario` in `scenarios()` in `test_traces.py`. Each `Second`

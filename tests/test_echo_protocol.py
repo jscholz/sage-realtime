@@ -36,8 +36,8 @@ def test_settings():
         assert [e["error"]["code"] for e in events if e["type"] == "error"] == ["unsupported_sage_setting"]*(3-available)
 
 
-def cleaned_setting(mode="raw", enabled=True):
-    return dict(type="session.update", session=dict(sage=dict(input=dict(echo=mode, cleaned_audio=enabled))))
+def cleaned_setting(mode="raw", enabled=True, **options):
+    return dict(type="session.update", session=dict(sage=dict(input=dict(echo=mode, cleaned_audio=enabled, **options))))
 
 
 def append(samples):
@@ -308,7 +308,8 @@ def test_tail_clock():
         report = dict(type="sage.playback", reply_id="item_1", played_ms=played, at_sample=48000)
         steps = [Second("speak", "Ending", end_of_turn=True, audio=(.1,)*2400, speech_done=False),
                  Second(user_speaking=True, delay=delay, controls=(report,))]
-        events = replay(Scenario(steps, assists="client"), "/v1/realtime", session_factory=RecordingSession)
+        events = replay(Scenario(steps, assists="client"), "/v1/realtime", session_factory=RecordingSession,
+                        cfg=dict(Service.cfg, echo_warmup_ms=0))
         assert seen == [False, expected]
         done, = [e for e in events if e["type"] == "sage.reply.done"]
         assert (done.get("cause") == "talked_over_tail") == expected
@@ -499,7 +500,7 @@ def test_interrupts():
                     return voice + (samples-voice) * 10**(-5/20)
                 return clean
 
-            steps = [Second("speak", "A long answer", audio=reply, speech_done=False, controls=(update(mode),))]
+            steps = [Second("speak", "A long answer", audio=reply, speech_done=False, controls=(cleaned_setting(mode, False, echo_warmup_ms=0),))]
             for i, block in enumerate(np.split(mic, 4)):
                 report = dict(type="sage.playback", reply_id="item_1", played_ms=800+i*1000,
                               at_sample=(i+2)*rate, queued_ms=4200-i*1000)

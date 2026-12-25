@@ -585,7 +585,7 @@ class Dialogue:
         if hold:
             # Context seeding is not an input second or an admission opportunity.
             self.park()
-            yield from session.step_g(samples, frames=frames, results=[], text=text, hold=True, ask=None)
+            yield from session.step_g(samples, frames=frames, results=[], text=text, hold=True, ask=None, context_only=True)
             self.units += 1
             return []
         self.input_seq += 1

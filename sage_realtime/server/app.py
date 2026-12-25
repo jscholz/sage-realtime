@@ -51,8 +51,7 @@ from fastapi.staticfiles import StaticFiles
 
 from sage_protocol import PROTOCOL, Profile
 
-from .. import echo
-from ..conditioning import input_conditioner
+from ..conditioning import input_conditioner, supported_input
 from ..config import ProcessConfig, SessionConfig, resolve, wake_names
 from .admission import Admission, DeviceTelemetry, WorkerSnapshot
 from .deployment import load_runtime, release_runtime, sweep_sessions
@@ -192,7 +191,7 @@ def command(message):
         name = "unknown"
     if name == "frames.clear":
         name = "frames_clear"
-    if name not in ("playback", "handover", "quiet", "mute", "cancel", "inject", "keepalive", "frames_clear", "grant", "speak"):
+    if name not in ("input.reset", "playback", "handover", "quiet", "mute", "cancel", "inject", "keepalive", "frames_clear", "grant", "speak"):
         name = "unknown"
     result = dict(message, type=name)
     result.pop("_local", None)
@@ -244,7 +243,7 @@ class DemoAdapter:
                 elif kind == "client":                       # what the page observed (playback gaps, errors): trace only
                     self.driver.trace.event("client", {k: v for k, v in message.items() if k != "type"})
                     continue
-                elif kind in ("keepalive", "speak", "grant", "frames.clear", "frames_clear", "handover", "quiet", "inject", "mute", "cancel",
+                elif kind in ("input.reset", "keepalive", "speak", "grant", "frames.clear", "frames_clear", "handover", "quiet", "inject", "mute", "cancel",
                               "response.cancel", "response.create", "session.update") or kind.startswith("sage."):
                     self.driver.touch()
                     message = command(message)
@@ -459,12 +458,7 @@ class SessionDriver:
             await self.send(dict(type="error", **receipt, code="unsupported_sage_setting", message=f"Unsupported protocol {options.get('protocol')!r}; this server speaks sage.2"), local=local)
             return
         audio = options.get("input")
-        if ("input" in options and (self.audio_started or not isinstance(audio, dict)
-                or audio.keys() - {"echo", "cleaned_audio"} or audio.get("echo") not in ("cancelled", "raw")
-                or (not isinstance(audio.get("cleaned_audio", False), bool)
-                    and audio["cleaned_audio"] not in ("linear", "aec3"))
-                or (audio.get("cleaned_audio") and (audio["echo"] != "raw" or not self.transport.realtime))
-                or (audio["echo"] == "raw" and not echo.available()))):
+        if "input" in options and (self.audio_started or not supported_input(audio, realtime=self.transport.realtime)):
             await self.send(dict(type="error", **receipt, code="unsupported_sage_setting",
                                  message="Choose cancelled or raw before audio. Raw requires the aec extra. Cleaned audio requires raw Realtime input."), local=local)
             return
@@ -481,6 +475,8 @@ class SessionDriver:
             try:
                 self._conditioner = input_conditioner(
                     self.capture_rate, audio["echo"], audio.get("cleaned_audio"), self.session_config.policy)
+                duration = audio.get("echo_warmup_ms", self.session_config.policy.echo_warmup_ms)
+                d.interruption.echo_warmup_ms = duration if audio["echo"] == "cancelled" else 0
             except Exception:
                 await self.send(dict(type="error", **receipt, code="unsupported_sage_setting",
                                      message="Could not initialize audio processing."), local=local)
@@ -509,7 +505,7 @@ class SessionDriver:
         effective = "none" if self.owner == "server" and not hosting else self.owner
         permit, mute, quiet = d.speech_settings()
         sage = dict(protocol=PROTOCOL, assists=effective, units=self.session_config.units, speak=permit, mute=mute, quiet=quiet)
-        sage["input"] = dict(echo=self.session_config.capture_mode)
+        sage["input"] = dict(echo=self.session_config.capture_mode, echo_warmup_ms=d.interruption.echo_warmup_ms)
         if self.session_config.cleaned_audio is not None:
             sage["input"]["cleaned_audio"] = self.session_config.cleaned_audio
         if self.transport.realtime:
@@ -583,7 +579,7 @@ class SessionDriver:
             return await self.settings(dict(speak=message.get("permit"), names=message.get("names")))
         key = message.get("event_id")
         if not isinstance(key, str) or not key:
-            if kind in ("handover", "quiet", "mute", "cancel", "inject") or (message.get("response_create") and (local or self.owner == "client")):
+            if kind in ("input.reset", "handover", "quiet", "mute", "cancel", "inject") or (message.get("response_create") and (local or self.owner == "client")):
                 return await self.send(dict(type="error", code="missing_event_id", message="A command requires event_id"), local=local)
             key = None
         if key:
@@ -595,6 +591,12 @@ class SessionDriver:
             if key:
                 await self.send(dict(type="sage.command", id=key, status=status, **fields))
 
+        if kind == "input.reset":
+            if not isinstance(message.get("reason", ""), str):
+                return await outcome("rejected", reason="invalid_command")
+            d.interruption.warm_units = 0
+            self.trace.event("client", dict(type=kind, reason=message.get("reason", "")))
+            return await outcome("applied")
         if kind in ("quiet", "mute") and not isinstance(message.get("on"), bool):
             return await outcome("rejected", reason="invalid_command")
         mode_changed = False

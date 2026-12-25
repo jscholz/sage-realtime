@@ -20,6 +20,19 @@ the mic block. A clear drops queued audio. Reflections from already played
 samples continue. Playback reports use cumulative played time per reply and
 a jittered, nondecreasing microphone sample index.
 
+Use `--scenario converging` to simulate a client canceller. Set
+`acoustics.converge_s` (default 3) to the required cumulative playback time.
+The synthetic room leaks at the configured gain until that point, then only
+near-end speech and noise remain. Pauses do not count. Optional top-level
+`"restart_at": 7.5` restarts the simulated canceller and sends `sage.input.reset`
+at the first 100 ms block boundary at or after 7.5 seconds of scenario time.
+The `double_talk_barge` scenario sets `input.echo_warmup_ms` to zero so its
+early voice interruption still tests barge-in. Use `--scenario late_barge`
+to test an interruption four seconds into playback with default warm-up.
+Set `acoustics.mode` to `decorrelated` in a converging scenario to simulate
+low-coherence leakage. The residual flips polarity randomly every 20 ms,
+preserving its power until convergence.
+
 ## Capture and replay
 
 Use a fresh private directory for each run. Captures include voices, transcripts
@@ -68,6 +81,8 @@ Copy a JSON file to customize it. All times are seconds except `jitter_ms`.
 
 | Name | Exercise |
 | --- | --- |
+| converging | Leak the first three seconds of played audio through the simulated room, then remove the leak. |
+| late_barge | Interrupt four seconds into playback after the canceller converges. |
 | echo_only | Inject a long answer three seconds in and listen for false cuts. |
 | double_talk_barge | Start speaking two seconds into playout. |
 | meeting_handover | Grant on wake, delegate, then speak three unrelated lines during the 24 s wait. The result should be spoken on arrival. |
@@ -105,7 +120,7 @@ Copy a JSON file to customize it. All times are seconds except `jitter_ms`.
   transcript context to that OpenAI-compatible base URL using `--model`
   and optional `--llm-key-env NAME`. The agent still uses `agent.answer` and
   `agent.delay` for each ask_agent call.
-- `acoustics.mode` is `none`, `synthetic` or `measured`. Set linear `gain`,
+- `acoustics.mode` is `none`, `synthetic`, `converging`, `decorrelated` or `measured`. Set linear `gain`,
   additional device `delay`, and `jitter_ms` (uniform offsets up to ±100 ms
   in the examples). Noise is present in all modes.
 

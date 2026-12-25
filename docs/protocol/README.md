@@ -40,6 +40,59 @@ decisions and hosted transcription. During raw playback the double-talk test rep
 voice interruption RMS threshold. The plain speech probability and duration
 checks still apply.
 
+### Client canceller warm-up
+
+**By default, you cannot interrupt by voice during the first three seconds
+of reply playback, counted in whole seconds across replies.** Some devices
+play the reply straight back into the microphone while their echo canceller
+adapts. The server silences protected microphone units before speech detection
+and model input. This blocks both barge-in and tail cuts, including those
+from real speech. Explicit commands such as `response.cancel`, `sage.cancel`
+and `sage.mute` still work.
+
+Check for `echo_warmup` in capabilities. `session.created` reports the default
+and `session.updated` reports the effective `session.sage.input.echo_warmup_ms`.
+To override the process default of 3000, send an integer from 0 through 60000
+before the first audio append. Zero disables warm-up. Raw sessions validate
+the value, ignore it and report zero.
+
+```json
+{"type":"session.update","session":{"sage":{"input":{"echo":"cancelled","echo_warmup_ms":3000}}}}
+```
+
+The server trusts the client’s cancellation setting. It runs no server canceller
+or double-talk detector for cancelled input.
+
+Each one-second input unit uses the same `playing` decision as interruption
+detection. The server uses playback reports when available and otherwise
+uses its playback estimate plus `playback_grace_s`. Each playing unit adds
+1000 ms to the counter after the unit is evaluated. For example, a setting
+of 1500 protects two playing units.
+
+While the counter is below the setting, the server silences a unit if it
+or the previous unit was playing. This one-unit hangover covers the reply
+tail. **During warm-up, up to one extra second after a reply ends is not
+heard.** Continuing speech passes through after that. The hangover and
+gaps between replies do not advance the counter.
+
+Protected `sage.unit` evidence includes
+`warmup:true`, `warmup_played_ms` at the start of the second, `near_end:false`
+and `echo_guard:true`.
+The first audio unit after the counter reaches the setting carries
+`warmup:false` and the elapsed count once, if units are enabled.
+No separate completion event is sent.
+
+After a route change or audio unit restart, send a new command ID before
+the next audio append. Keep the capture sample clock and reply playhead
+continuous. The optional `reason` is a string.
+
+```json
+{"type":"sage.input.reset","event_id":"route-2","reason":"route change"}
+```
+
+This restarts the counter at zero, including mid-reply. It leaves playback
+and pending commands intact. Raw sessions accept it without changing state.
+
 ### Returning the cleaned microphone
 
 For streaming transcription on the client, check for the `cleaned_audio`
@@ -226,6 +279,7 @@ they finish. Commands with ids receive one or more `sage.command` events.
 | `sage.quiet {on}` | `applied` |
 | `sage.inject {query, content, status?, utterance_id?, expires_ms?, call_id?, correction_of?}` | `queued` -> `admitted` (the model took it; it usually speaks it next) / `expired` (reason `superseded`: a newer utterance than `utterance_id` began; or `timeout`) / `cancelled` |
 | `response.create {sage: {held_id?}}` (a grant) | `applied` / `rejected` reason `stale_held` (that offer expired, was dropped or was already granted) / `rejected` reason `not_needed` (speak is `always` or no offer matches) |
+| `sage.input.reset {reason?}` | `applied` resets client canceller warm-up. Raw sessions acknowledge without changes. |
 | `sage.cancel {target}` | stops an active reply by `reply_id`, revokes a queued command by id (target gets `cancelled`) or abandons an outstanding call by call id or hand-over id. Returns `applied` or `rejected` with reason `not_queued` |
 
 Abandoning a dispatched hand-over by either ID sends its owner a
