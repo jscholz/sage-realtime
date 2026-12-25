@@ -337,7 +337,18 @@ async def coverage():
     await r.step()
     await r.finish()
     r.answered()
-    assert [c["voice"] for c in r.llm.compared] == ["Rome."]
+    assert [c["voice"] for c in r.llm.compared] == ["Rome."]  # A one-word answer is compared like any other.
+
+    # A one-word correct answer is not repeated when the comparison says the agent adds nothing.
+    r = Rig(speak=False)
+    await r.step(user_speaking=True, dt=0)
+    await r.step("speak", "Paris.", end_of_turn=True)
+    await r.step()
+    await r.hear("utt_1")
+    await r.step()
+    await r.finish()
+    assert [c["voice"] for c in r.llm.compared] == ["Paris."] and r.spoken == [("utt_1", "model", "completed", "Paris.")]
+    assert len(r.link.of("sage.cancel")) == 1 and not r.link.of("conversation.item.create") and not r.server.pending
 
     # A backchannel that ended while the user was still asking is a completed reply like any other.
     for text in ("Mm-hm, go on.", "Okay."):
@@ -353,7 +364,8 @@ async def coverage():
         await r.step()
         await r.finish()
         r.answered()
-        assert [c["voice"] for c in r.llm.compared] == [text]
+        # A bare filler is decided locally (the classifier calls it a promise). Anything else goes to the decider.
+        assert [c["voice"] for c in r.llm.compared] == [text] * (text != "Okay.")
     assert not [e for e in r.logs if e.get("decision") == "covered"]
 
 

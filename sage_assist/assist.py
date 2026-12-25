@@ -63,7 +63,7 @@ class Turn:
     short: bool = False
     end: int | None = None
     listening: asyncio.Task | None = None
-    retried: bool = False
+    retried: int = 0                # hand-overs sent again after expiring
     plain_scheduled: bool = False   # a plain grant is pending in case no held reply arrives
     grant_sent: bool = False        # any grant went out for this utterance
     after: str | None = None
@@ -353,11 +353,22 @@ class Assist:
     async def send_control(self, event: dict) -> None:
         await self.link.send(event)
 
-    async def answer_call(self, call_id: str, text: str) -> None:
-        """Return an answer. In a call, one that the voice already gave to our hand-over is withdrawn instead."""
-        turn = self.calls.get(call_id)
-        if not (turn and await self._repeats(turn, call_id, text)):
-            await self._output(call_id, dict(reply=text))
+    async def answer_call(self, call_id: str, text: str) -> bool:
+        """Return an answer and report whether it was delivered. In a call, an answer to our hand-over that
+        the voice already gave is withdrawn instead (False). A repeated call returns the first outcome."""
+        entry = self.calls.get(call_id)
+        if isinstance(entry, Turn):
+            entry = self.calls[call_id] = self._start(self._settle(entry, call_id, text))
+        if isinstance(entry, asyncio.Future):
+            return await asyncio.shield(entry)
+        await self._output(call_id, dict(reply=text))
+        return True
+
+    async def _settle(self, turn, cid, text):
+        if await self._repeats(turn, cid, text):
+            return False
+        await self._output(cid, dict(reply=text))
+        return True
 
     async def aclose(self) -> None:
         await self.link.aclose()
@@ -666,8 +677,12 @@ class Assist:
                 owner.asked = False
                 self.log(dict(type="assist.handover_failed", utterance_id=owner.uid,
                               status=status, reason=event.get("reason")))
-                if status == "expired" and not owner.retried and owner.uid == self.current and not self.muted:
-                    owner.retried = True
+                # A call sends an expired hand-over again, twice at most, also for an earlier utterance:
+                # the verdict may have arrived during a long reply. Elsewhere only the current one, once.
+                call = self._unchecked_call
+                if (status == "expired" and owner.retried < (2 if call else 1) and not self.muted
+                        and (call or owner.uid == self.current)):
+                    owner.retried += 1
                     self._decision(owner, "retry", "expired", owner.decision.query)
                     await self._handover(owner, owner.after)
         elif kind == wire.RESPONSE_FUNCTION_CALL_ARGUMENTS_DONE and event.get("name") == "ask_agent":
@@ -1063,13 +1078,16 @@ class Assist:
     async def _repeats(self, turn, cid, reply):
         """In a call, withdraw an answer to our hand-over that the voice has already given."""
         said = self._said(turn)
-        if not (said and self.decider and self._unchecked_call):
+        if not (said and self.decider and self._unchecked_call) or self.muted:
             return False  # Nothing to compare: the result is not delayed.
+        # The question is the transcript and nothing else. Without one, or after a filler, a promise or
+        # a refusal, the answer is spoken without asking the decider.
+        abilities = self.profile.abilities if self.profile else ""
+        if await adds_to_reply(self.decider, turn.text, said, reply, self.supervisor_options, abilities=abilities):
+            return False
+        if not self._unchecked_call or self.muted:
+            return False
         query = turn.decision.query if turn.decision else turn.text
-        if await adds_to_reply(self.decider, turn.text or query, said, reply, self.supervisor_options):
-            return False
-        if not self._unchecked_call:
-            return False
         self._decision(turn, "confirmed", "backend_agrees", query, call_id=cid)
         self.lines.append((None, "[backend confirmed the model's answer]"))
         # Abandon the call, so that the server neither waits for its result nor reports a timeout.

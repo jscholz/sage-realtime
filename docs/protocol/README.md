@@ -340,9 +340,12 @@ are never swallowed. Without `utterance_id` a hand-over is never covered.
   hand over and answers `covered` with that `reply_id` (and the text so far).
   With checks enabled (the default for `never` and `when_addressed`), Assist
   can check an answer and send a correction with `sage.inject`. In default
-  `always` calls, Assist accepts a completed answer without checking it and
-  retries after an interrupted or cancelled reply. In either mode a promise
-  ("let me check") can trigger a retry. Retries use `unless_replied_after: <that reply_id>` — covered
+  `always` calls, the client library does not use these flags: it sends plain
+  hand-overs, which no reply covers, and compares the agent's answer with the
+  model's completed reply before returning it (an answer the model already
+  gave is withdrawn with `sage.cancel`). In either mode a promise
+  ("let me check") can trigger a retry. Outside default calls, retries use
+  `unless_replied_after: <that reply_id>` — covered
   only by a reply that starts after it. Always (with or without these flags)
   a hand-over is `covered` if the model has already delegated for the same
   utterance, checked atomically when it is applied. A reply that starts while

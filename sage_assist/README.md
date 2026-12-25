@@ -291,7 +291,8 @@ utterance. A revision supersedes an unfinished decision. It cannot recall a
 grant or a request already sent. Send stable text for actions with side effects.
 Late delegates for a previous utterance carry `ttl_ms=2000`. In default
 calls every hand-over keeps the default 12 seconds instead.
-Only the current utterance gets one retry on expiry.
+Only the current utterance gets one retry on expiry. Default calls retry
+twice, for any utterance.
 
 For live typed messages sent after audio starts, keep the sent texts in
 a FIFO deque. The server sends the ID without the text. Pair them in
@@ -360,15 +361,26 @@ silent, speaking, cut off or finished, and whatever it said. No reply covers
 it. The server applies it when the voice is not speaking. Each utterance
 gets one hand-over. If one is already out (a personal request, a promise
 retry), the supervisor adds nothing, and after a delegation a promise or a
-cut reply triggers no retry. An expired command is still sent once more
-for the current utterance.
+cut reply triggers no retry. The server applies a hand-over only when the
+voice is not speaking, so one sent during a long reply can expire after its
+12 seconds. Assist then sends it again, up to three attempts in all (about
+36 seconds), also when the utterance is no longer the current one. Each
+expiry logs `assist.handover_failed`, and the last one is final. An expired
+command never became a call, so the agent is still asked once.
 
 When the agent's answer is ready, Assist looks at the model replies to that
 utterance that completed (not cut replies, results or injects):
 
 * None: the answer is returned as the function result and spoken, with no
   extra delay.
-* One or more: the decider gets one short question with the user's words,
+* A local test comes first, and it never withholds. The answer is spoken
+  without asking the decider when the utterance has no transcript or when
+  `classify_reply` calls what the voice said a promise or a refusal (bare
+  fillers such as “Okay.” or “Sure.” count as promises there). Length is
+  no test: a one-word answer such as “Rome.” can be correct and is
+  compared. Only a completed reply to a known question that is neither a
+  promise nor a refusal reaches the decider.
+* Otherwise the decider gets one short question with the user's words,
   the voice's replies joined, and the agent's answer, and returns
   `{"speak": true|false}` (`prompts/compare.txt`, `supervisor_options` apply).
   It answers false only if the voice already answered correctly and the
@@ -378,9 +390,20 @@ utterance that completed (not cut replies, results or injects):
 * False: the result is not sent. Assist abandons the call with
   `sage.cancel {target: call_id}`, so the server stops waiting for it, and
   logs decision `confirmed` with reason `backend_agrees` and the `call_id`.
-* No decider, an error, a timeout (6 seconds) or anything but a JSON object
+* No decider, an error, a timeout or anything but a JSON object
   with `speak: false`: the answer is spoken. Two answers are better than a
   lost one.
+* While the session is muted nothing is compared or withheld. The result is
+  returned as before, and the server's mute rules decide what happens to it.
+
+Run `python bench/compare_eval.py --llm-url URL --model NAME` to score the
+comparison, local test included, against a real decider. It exits nonzero
+if any answer that should be spoken was withheld.
+
+The decider gets 4 seconds, and Assist gives up on it after 5. So the
+comparison delays an answer by 5 seconds at worst, and by the decider's
+usual second or two otherwise. An answer with nothing to compare is not
+delayed at all.
 
 A reply that completes while the comparison runs is not part of it. A new
 utterance does not stop the comparison, and its verdict still applies.
@@ -392,8 +415,17 @@ the usual retry, and so does a promise or refusal that was cut. The voice
 has made a commitment, so that retry is unconditional too: a later filler
 does not cancel it. A second promise for the same utterance sends nothing
 while the first call is outstanding or after it was answered. Their answers
-go through the same comparison. `answer_call` runs the comparison as well,
-for integrators that answer `ask_agent` themselves.
+go through the same comparison.
+
+`answer_call(call_id, text)` is for integrators that answer `ask_agent`
+themselves, without an `agent` callable. It returns `True` when the answer
+was delivered. In a default call it runs the same comparison for a call
+that came from Assist's own hand-over. It can therefore take up to the
+5 seconds above before it returns, and it can withhold the answer: it then
+returns `False`, and the log has decision `confirmed` with reason
+`backend_agrees`. Await it outside the event handler, or run it as a
+task, so that events keep flowing meanwhile. A second `answer_call` for
+the same call compares nothing and returns the first outcome.
 
 Each utterance gets its own transcript and supervision. A new utterance
 does not cancel a dispatched hand-over, regardless of how long the voice
@@ -424,6 +456,10 @@ Accepted consequences in default calls:
   decider call, and the backend's answer waits for it.
 * If the comparison says speak, the user hears a second answer after the
   voice's.
+* Asking the same question again gets the backend's answer again. Each
+  utterance is compared with the voice's replies to that utterance only, not
+  with results spoken earlier. A repeated question is treated as a request
+  to hear the answer.
 * A wrong or made-up answer that the supervisor did not delegate still
   stands. Nothing checks it.
 * A result can be spoken after the user has moved on.
@@ -475,8 +511,10 @@ the default intact. Hosted configurations may set `assist.checks`.
 Run `python tests/test_one_answer.py` for the incident and admission tests,
 `python tests/test_delegate_always.py` for delegations in calls
 and `python tests/test_personal_handover.py` for requests about the user's data.
-`python tests/replay_one_answer.py origin/main` compares seeded event
-sequences with the specified Git revision. The difference counts can overlap.
+`python tests/replay_one_answer.py` compares seeded event sequences with
+the last revision before these call rules (its built-in baseline). Its
+classes describe the differences from that revision only. The counts can
+overlap.
 
 Run `python tests/test_assist.py` and `python tests/test_assist_v2.py`
 with the demo extra installed. The shadow comparison replays both hosted
@@ -569,7 +607,8 @@ hosted service config. Start with `shadow` to compare decisions.
 
 In default calls, `separate` routes questions through the supervisor without
 a checker. `merged` can choose `tool` for a hand-over or `leave` to let the
-voice handle it. A completed answer covers delegation and Assist suppresses
+voice handle it. A `tool` decision always reaches the backend, as described
+in [Answer checks in calls](#answer-checks-in-calls), and Assist suppresses
 all `say` decisions, even before the voice replies. `shadow` logs comparisons
 while the separate path acts.
 

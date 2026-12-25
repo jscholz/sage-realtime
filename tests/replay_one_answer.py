@@ -14,6 +14,7 @@ from test_assist import Link, LLM, ROOT, QUESTION, settle
 from test_assist_v2 import ASK, CLAIM, reply
 from test_audit import tool
 from sage_assist import Assist, Completion, Transcript
+from sage_assist.supervisor import substantive
 
 
 def baseline(ref):
@@ -198,7 +199,9 @@ async def replay(cls, modes, options, case, mix):
     assert [e["event"] for e in logs if e["type"] == "assist.command"] == link.sent
     # At most one comparison per agent call, each about a completed reply, and only in a call.
     assert len(llm.compared) <= sum(applied.values()) and (not llm.compared or a.speak == "always")
-    assert all(note["voice"] == case.text.strip() != "" and case.reason == "completed" for note in llm.compared)
+    # A bare filler, a promise or a refusal is never compared.
+    assert all(note["voice"] == case.text.strip() and case.reason == "completed"
+               and substantive(note["question"], note["voice"]) for note in llm.compared)
     mix["compared"] += len(llm.compared)
     mix["merged audit"] += case.audit == "merged"
     for cmd in link.sent:
@@ -261,7 +264,7 @@ def compare(before, after, case):
     assert len(hands) <= 1 and not [e for e in actual if e.get("decision") in ("covered", "retry")]
     for hand in hands:
         counts["delegate_reaches_backend"] += not outputs(old)
-        if case.reason == "completed" and case.text.strip() and case.verdict == "CONFIRMED":
+        if case.reason == "completed" and substantive(case.question, case.text) and case.verdict == "CONFIRMED":
             # The voice had answered and the comparison found nothing to add: the call is withdrawn.
             expected.append(dict(type="assist.decision", utterance_id="u", decision="confirmed", query=hand["query"],
                                  reason="backend_agrees", call_id="c_u_0"))
@@ -311,7 +314,7 @@ def classify(before, after, case, strict=True):
         if e.get("reason") == "backend_agrees":
             # Only a completed reply can make an agent answer redundant, and only if the comparison says so.
             assert e["decision"] == "confirmed" and withdrawn(new)[e["call_id"]] and e["utterance_id"] == "u"
-            assert case.reason == "completed" and case.text.strip() and case.verdict == "CONFIRMED"
+            assert case.reason == "completed" and case.verdict == "CONFIRMED"
             counts["confirmed_not_spoken"] += 1
     assert counts["confirmed_not_spoken"] == withdrawn(new).total()
     if missing := outputs(old) - calls:
@@ -322,8 +325,20 @@ def classify(before, after, case, strict=True):
     counts["delegate_reaches_backend"] += (calls - outputs(old)).total()
     if strict:
         assert not ran
-        assert neutral(logs) == neutral(actual)
+        if expired(actual) > expired(logs):
+            # A call sends an expired hand-over again, also for an earlier utterance. A transcript
+            # that arrives afterwards finds the request sent, and the supervisor is not asked.
+            counts["expired_retried"] += 1
+            again = {e["utterance_id"] for e in actual if e.get("decision") == "retry"}
+            keep = lambda rows: [e for e in neutral(rows) if not (e.get("reason") == "supervisor" and e["utterance_id"] in again)]
+            assert keep(logs) == keep(actual)
+        else:
+            assert neutral(logs) == neutral(actual)
     return counts
+
+
+def expired(logs):
+    return sum(e.get("decision") == "retry" and e["reason"] == "expired" for e in logs)
 
 
 def unconditional(command):

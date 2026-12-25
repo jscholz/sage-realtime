@@ -70,7 +70,8 @@ async def run(case, transport: Transport, *, tts: TTS | None = None, voice=None,
         agent = case.get("agent") or dict(delay=1, answer="No backend is available for that request.")
         await asyncio.sleep(agent["delay"])
         events.append((elapsed(), dict(type="answered", call_id=cid)))
-        await transport.answer_call(cid, agent["answer"])
+        if await transport.answer_call(cid, agent["answer"]) is False:
+            events.append((elapsed(), dict(type="withheld", call_id=cid)))  # the voice had already said it
 
     async def submit(e, matched):
         deadline = max(l["end"] for l in matched) + case.get("transcript_delay", .25)

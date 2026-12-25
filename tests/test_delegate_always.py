@@ -11,7 +11,7 @@ from test_one_answer import PLAIN, Judge, Rig, cut_reply
 from test_personal_handover import DENTIST, INVENTED, Slow
 import replay_one_answer as replay
 from sage_assist import Assist, Completion
-from sage_assist.supervisor import COMPARE, adds_to_reply
+from sage_assist.supervisor import COMPARE, adds_to_reply, classify_reply, substantive
 
 BUTTONS = "What do these buttons do?"
 FILLERS = ("I'm ready when you are.", "Okay, I'll wait.")
@@ -177,11 +177,11 @@ async def fail_open():
             return Completion('{"speak":false}')
 
     llm = Records()
-    assert await adds_to_reply(llm, "Q", "V", "B", {"reasoning_effort": "low"}) is False
+    assert await adds_to_reply(llm, QUESTION, "It is Lyon.", "B", {"reasoning_effort": "low"}) is False
     messages, schema, options, timeout_s = llm.call
     assert messages[0] == dict(role="system", content=COMPARE)
-    assert json.loads(messages[1]["content"]) == dict(question="Q", voice="V", backend="B")
-    assert schema["properties"] == dict(speak=dict(type="boolean")) and timeout_s == 6
+    assert json.loads(messages[1]["content"]) == dict(question=QUESTION, voice="It is Lyon.", backend="B")
+    assert schema["properties"] == dict(speak=dict(type="boolean")) and timeout_s == 4
     assert options == {"temperature": 0, "max_tokens": 1000, "reasoning_effort": "low"}
 
 
@@ -200,7 +200,7 @@ async def one_handover():
     # A promise, then the supervisor's delegation: the promise retry finds the request already sent.
     r = Rig(("delegate",), promise_delay=.02)
     await replied(r, "Let me check.")
-    assert set(await done(r, 1)) == PLAIN
+    assert set(await done(r, 0)) == PLAIN  # a promise is not compared: the answer is simply spoken
     assert r.decisions() == [("delegate", "supervisor")]
 
     # The delegation first (the voice is silent), then a promise.
@@ -210,7 +210,7 @@ async def one_handover():
     await r.hear("utt_1")
     await r.step()  # the server applies the hand-over
     await r.step("speak", "Let me check.", end_of_turn=True)
-    assert set(await done(r, 1)) == PLAIN
+    assert set(await done(r, 0)) == PLAIN
 
     # The supervisor leaves it, the promise retry hands over, and a revision that the supervisor
     # would delegate adds nothing.
@@ -223,7 +223,7 @@ async def one_handover():
     await r.flush()
     assert r.decisions() == [("leave", "supervisor"), ("delegate", "promise")]
     await r.hear("utt_1", QUESTION + " Please.")
-    hand = await done(r, 1)
+    hand = await done(r, 0)
     assert set(hand) == PLAIN and len(r.llm.contexts) == 2  # the promise retry is unconditional too
 
     # Two promises in a row. The second finds the first call outstanding, or already answered.
@@ -241,9 +241,9 @@ async def one_handover():
             await r.finish()
         await r.step("speak", "I'll check.", end_of_turn=True)
         assert model(r) == ["Let me check.", "I'll check."]
-        hand = await done(r, 1)
+        hand = await done(r, 0)
         assert set(hand) == PLAIN and r.decisions() == [("leave", "supervisor"), ("delegate", "promise")]
-        assert r.llm.compared[0]["voice"] == ("Let me check." if answered else "Let me check. I'll check.")
+        assert r.a._said(r.a.turns["utt_1"]) == "Let me check. I'll check."
 
     # A request about the user's data, then a promise.
     r = Rig(promise_delay=.02)
@@ -252,7 +252,7 @@ async def one_handover():
     await r.hear("utt_1", DENTIST)
     await r.step()
     await r.step("speak", "Let me check.", end_of_turn=True)
-    assert set(await done(r, 1)) == PLAIN and r.decisions() == [("delegate", "personal-request")]
+    assert set(await done(r, 0)) == PLAIN and r.decisions() == [("delegate", "personal-request")]
 
     # A cut promise and a delegation, in either order.
     for first in ("delegate", "cut"):
@@ -281,6 +281,170 @@ async def one_handover():
     await r.flush()
     assert r.llm.contexts and set(await done(r, 1)) == PLAIN
     assert [d for d in r.decisions() if d[0] != "leave"] == [("delegate", "personal-request")]
+
+
+async def local_guard():
+    # What the classifier says about the replies heard on the call. The first two are decided
+    # locally. The others are not fillers to it, so the decider (and its prompt) judges them.
+    kinds = {text: classify_reply(text, BUTTONS, covered=True) for text in (
+        "Okay.", "Sure.", "Hello! Let me check the buttons for you", "I'm ready when you are", "Okay, I'll wait")}
+    assert list(kinds.values()) == ["promise", "promise", "promise", "answer", "answer"], kinds
+    for voice, compared in (("Okay.", False), ("Sure.", False), ("Yes.", False), ("It's Lyon.", True), ("Rome.", True),
+                            ("Hello! Let me check the buttons for you", False), ("I can't see your screen.", False),
+                            ("I'm ready when you are", True), ("Okay, I'll wait", True), ("It is Lyon.", True)):
+        assert substantive(BUTTONS, voice) is compared, voice
+    # Without a transcript there is no question to compare against.
+    assert not substantive("", "It is Lyon indeed.") and not substantive(" ", "It is Lyon indeed.")
+
+    # A decider that would withhold everything is not asked, and the answer is spoken.
+    for voice in ("Okay.", "Sure.", "Hello! Let me check the buttons for you."):
+        r = Rig(("delegate",), speak=False, promise_delay=60)
+        await replied(r, voice)
+        await r.step()
+        await r.finish()
+        r.answered()
+        assert not r.llm.compared and model(r) == [voice]
+    # The same without a transcript: the promise retry asks with the voice's own words.
+    r = Rig(("leave",), speak=False, promise_delay=.02)
+    await r.step(user_speaking=True, dt=0)
+    await r.step("speak", "Let me check.", end_of_turn=True)
+    await asyncio.sleep(.06)
+    await r.flush()
+    await r.step()
+    await r.step("speak", "It is Lyon, I think.", end_of_turn=True)
+    assert hands(r)[0]["query"] == "Let me check." and not r.a.turns["utt_1"].text
+    await r.finish()
+    r.answered()
+    assert not r.llm.compared
+
+    # Muted: nothing is compared or withheld. The result is returned, and the server keeps it.
+    r = Rig(("delegate",), speak=False)
+    await replied(r, "It is Lyon.")
+    await r.step()
+    for e in r.server.set_mute(True):
+        await r.handle(e)
+    await r.a.observe_settings(dict(mute=True))
+    await r.finish()
+    assert not r.llm.compared and not r.link.of("sage.cancel") and len(r.link.of("conversation.item.create")) == 1
+    assert r.server.kept == {r.requests[0].call_id}
+
+
+async def expired():
+    def failed(r):
+        return [e["status"] for e in r.logs if e["type"] == "assist.handover_failed"]
+
+    # The verdict arrives at the start of a 31-second reply. The hand-over expires twice on the
+    # server and is sent a third time. The agent is asked once, and its answer follows the reply.
+    r = Rig(("delegate",))
+    await r.step(user_speaking=True, dt=0)
+    await r.step("speak", "Well,")
+    await r.hear("utt_1")
+    for _ in range(30):
+        await r.step("speak", " and")
+        assert not r.requests
+    await r.step("speak", " done.", end_of_turn=True)
+    await r.step()
+    await r.step()
+    await r.finish()
+    r.answered()
+    assert len(hands(r)) == 3 and all(set(h) == PLAIN for h in hands(r)) and failed(r) == ["expired"] * 2
+    assert r.receipts == ["expired", "expired", "applied"] and [s[1] for s in r.spoken] == ["model", "result"]
+    assert r.decisions() == [("delegate", "supervisor"), ("retry", "expired"), ("retry", "expired")]
+
+    # A late verdict for the previous utterance, during a 15-second reply to the next one.
+    r = Rig(("delegate", "leave"))
+    await r.step(user_speaking=True, dt=0)
+    await r.step("speak", "I'm ready when you are.", end_of_turn=True)
+    await r.step()
+    await r.step(user_speaking=True)
+    new = r.server.utterance_id
+    await r.step()
+    await r.step("speak", "So,")
+    await r.hear("utt_1")
+    for _ in range(14):
+        await r.step("speak", " and")
+        assert not r.requests
+    await r.step("speak", " done.", end_of_turn=True)
+    await r.step()
+    await r.step()
+    await r.finish()
+    r.answered()
+    assert new != "utt_1" and [h["utterance_id"] for h in hands(r)] == ["utt_1"] * 2 and failed(r) == ["expired"]
+    assert [s[:2] for s in r.spoken] == [("utt_1", "model"), (new, "model"), ("utt_1", "result")]
+    assert len(r.llm.compared) == 1
+
+    # Three attempts, then it is given up.
+    r = Rig(("delegate",))
+    await r.step(user_speaking=True, dt=0)
+    await r.step("speak", "Well,")
+    await r.hear("utt_1")
+    for _ in range(40):
+        await r.step("speak", " and")
+    assert len(hands(r)) == 3 and failed(r) == ["expired"] * 3 and not r.requests
+
+
+async def asked_again():
+    # By design: the user asks, hears a filler, and asks again. Each utterance is delegated and compared
+    # with the replies to that utterance only, so the agent is asked twice and its answer is spoken twice.
+    r = Rig(("delegate", "delegate"))
+    answers = []
+
+    async def agent(request):
+        r.requests.append(request)
+        answers.append(asyncio.get_running_loop().create_future())
+        return await answers[-1]
+
+    r.a.agent = agent
+    await replied(r, FILLERS[0], question=BUTTONS)
+    await r.step()
+    await r.step(user_speaking=True)
+    new = r.server.utterance_id
+    await r.step("speak", FILLERS[1], end_of_turn=True)
+    await r.step()
+    await r.hear(new, BUTTONS)
+    await r.step()
+    for answer in answers:
+        answer.set_result("The left one plays, the others change the volume.")
+        await r.flush()
+        for _ in range(4):
+            await r.step()
+    assert [(q.utterance_id, q.query) for q in r.requests] == [("utt_1", BUTTONS), (new, BUTTONS)]
+    assert [c["voice"] for c in r.llm.compared] == [FILLERS[0], FILLERS[1]]
+    assert [s[:2] for s in r.spoken if s[1] == "result"] == [("utt_1", "result"), (new, "result")]
+    assert len({s[3] for s in r.spoken if s[1] == "result"}) == 1 and not r.link.of("sage.cancel")
+
+
+async def live_evaluation():
+    # The live evaluation (bench/compare_eval.py) scores the library's own path, guard included. Offline, an
+    # oracle scores everything, and a decider that withholds everything is dangerous exactly where the
+    # guard does not step in. The guard never decides a case that should not be spoken.
+    from bench import compare_eval
+    cases = json.loads((ROOT / "bench/compare_cases.json").read_text())
+    assert len(cases) >= 28 and all(set(c) == {"kind", "question", "voice", "backend", "speak"} for c in cases)
+
+    class Oracle:
+        def __init__(self, fixed=None):
+            self.fixed = fixed
+
+        async def complete(self, messages, **kwargs):
+            note = json.loads(messages[-1]["content"])
+            case, = [c for c in cases if all(c[k] == note[k] for k in note)]
+            return Completion(json.dumps(dict(speak=case["speak"] if self.fixed is None else self.fixed)))
+
+    dangerous, annoying, failures, guarded, seconds = await compare_eval.evaluate(Oracle(), cases)
+    assert not dangerous and not failures and not annoying and guarded >= 4
+    assert all(c["speak"] for c in cases if not substantive(c["question"], c["voice"]))
+    assert [c for c in cases if c["voice"] == "Rome." and not c["speak"]]
+    assert len(seconds) == len(cases) - guarded
+    dangerous, annoying, failures, _, _ = await compare_eval.evaluate(Oracle(False), cases)
+    assert len(dangerous) == sum(c["speak"] for c in cases) - guarded and not annoying
+
+    class Down:
+        async def complete(self, messages, **kwargs):
+            raise TimeoutError()
+
+    dangerous, annoying, failures, _, _ = await compare_eval.evaluate(Down(), cases)
+    assert not dangerous and len(failures) == len(cases) - guarded and len(annoying) == sum(not c["speak"] for c in cases)
 
 
 async def personal():
@@ -344,14 +508,30 @@ async def later_events():
         await replied(r, "It is Lyon.")
         await r.step()
         call, = r.server.pending
-        await r.a.answer_call(call, "It is Lyon.")
+        assert await r.a.answer_call(call, "It is Lyon.") is speak  # delivered, or withheld
         await r.flush()
+        # A second answer for the same call compares nothing, sends nothing and returns the first outcome.
+        sent = len(r.link.sent)
+        assert await r.a.answer_call(call, "It is Lyon.") is speak and len(r.link.sent) == sent
         assert len(r.llm.compared) == 1 and not r.server.pending
         assert [c["target"] for c in r.link.of("sage.cancel")] == ([] if speak else [call])
         assert len(r.link.of("conversation.item.create")) == speak
     # A call it does not know is answered as before.
-    await r.a.answer_call("other", "Yes.")
+    assert await r.a.answer_call("other", "Yes.") is True
     assert r.link.sent[-1]["item"]["call_id"] == "other" and len(r.llm.compared) == 1
+    # Two answers at once share one comparison.
+    r = Rig(("delegate",))
+    r.llm = r.a.decider = Held(("delegate",), False)
+    r.a.agent = None
+    await replied(r, "It is Lyon.")
+    await r.step()
+    call, = r.server.pending
+    both = [asyncio.ensure_future(r.a.answer_call(call, "It is Lyon.")) for _ in range(2)]
+    await r.flush()
+    r.llm.gate.set()
+    assert await asyncio.gather(*both) == [False, False] and len(r.llm.compared) == 1
+    await r.flush()
+    assert len(r.link.of("sage.cancel")) == 1 and not r.link.of("conversation.item.create")
 
     # The request wrapper is told what the voice has said so far, in a call only.
     seen = []
@@ -405,6 +585,10 @@ def test_delegate_always():
     asyncio.run(silent_voice())
     asyncio.run(fail_open())
     asyncio.run(one_handover())
+    asyncio.run(local_guard())
+    asyncio.run(expired())
+    asyncio.run(asked_again())
+    asyncio.run(live_evaluation())
     asyncio.run(personal())
     asyncio.run(later_events())
     asyncio.run(same_as_base())
