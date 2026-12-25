@@ -99,7 +99,7 @@ async def replay():
     for case, verdict in [("promise_retry", ""), ("transit", "Paris.\nCONFIRMED"),
                           ("transit", "Paris.\nActually, Paris.")]:
         link, llm = Link(), LLM(["delegate"], verdict)
-        assist = Assist(link, STT(), llm)
+        assist = Assist(link, STT(), llm, checks=True)
         for event in published(case):
             if event["type"] == "sage.command" and event["id"] in ("ask", "check"):
                 event["id"] = link.sent[0]["event_id"]
@@ -261,7 +261,7 @@ async def shadow():
             verdict = "Paris.\nActually, it's Paris." if name == "correction" else "Paris.\nCONFIRMED"
             llm = LLM(script.get(name, ["leave"]), verdict)
             stt = STT("You") if name == "noise" and path == ws else None
-            assist = Assist(link, stt, llm, names=["Robin"] if name == "addressed" else (),
+            assist = Assist(link, stt, llm, checks=True, names=["Robin"] if name == "addressed" else (),
                             promise_delay=0, log=log.append)
             recording = read(path)
             for e in recording:

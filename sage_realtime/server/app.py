@@ -139,6 +139,7 @@ class Service(Admission):
                     limits=dict(max_session_seconds=self.cfg.max_session_seconds, idle_seconds=self.cfg.idle_seconds, keep_recordings_days=self.cfg.ttl_days,
                                 keep_frames=bool(self.cfg.keep_frames), record_default=bool(self.cfg.record_default)),
                     wake_names=bool(self.reference and self.reference.stt and self.wake_names()),
+                    checks=self.cfg.assist.checks if self.cfg.assist else None,
                     voices=sorted(self.voices), voice=self.default_voice, load=self.load_figure(), transcribes_listener=bool(self.reference and self.reference.stt),
                     supervisor=bool(self.reference), assist_bias=self.cfg.assist_bias, tail=self.cfg.tail,
                     served=self.served, up_seconds=round(time.time() - self.started), token_required=bool(self.cfg.token))
@@ -421,6 +422,7 @@ class SessionDriver:
         self.hosted = make_hosted(
             self.reference, link, self.display, clock=self.clock, uuid_factory=self.uuid_factory,
             demo=demo, camera=self.session_config.camera, names=names, supervised=self.session_config.supervised,
+            checks=self.session_config.checks,
             careful=self.session_config.check_thinking, fast_options=reference_options(self.reference.config).get("fast_check"))
 
     def _waited(self, received: float) -> float:

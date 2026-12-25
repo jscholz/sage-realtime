@@ -205,11 +205,12 @@ audio starts leave the voice model's existing context intact.
 The client tracks completed, interrupted and cancelled model replies per
 utterance. If another speaker cuts off a promise or refusal, the client
 immediately requests help for the original utterance. A completed promise or
-refusal can still trigger a hand-over after another reply. A claim about
-personal data gets an answer check even when the supervisor chose to leave
-the turn alone. The English patterns cover common sources such as mail and
-calendar entries and use the abilities text for extra topics. The checker
-also runs for granted meeting replies.
+refusal can still trigger a hand-over after another reply. When checks are
+on, a claim about personal data gets an answer check even when the supervisor
+chose to leave the turn alone, and the checker also runs for granted meeting
+replies. The English patterns cover common sources such as mail and
+calendar entries and use the abilities text for extra topics. Checks are off
+in default calls. See [Answer checks in calls](#answer-checks-in-calls).
 
 ## Replay a call
 
@@ -287,7 +288,8 @@ directly to the link. Unknown IDs are dropped. Text submitted before
 the last unit waits up to 30 seconds. Text can also arrive after another
 utterance. A revision supersedes an unfinished decision. It cannot recall a
 grant or a request already sent. Send stable text for actions with side effects.
-Late delegates for a previous utterance carry `ttl_ms=2000`.
+Late delegates for a previous utterance carry `ttl_ms=2000`. A call-mode
+retry after a cut reply keeps the default 12 seconds instead.
 Only the current utterance gets one retry on expiry.
 
 For live typed messages sent after audio starts, keep the sent texts in
@@ -313,7 +315,8 @@ Omit the agent to handle function outputs elsewhere. Early hand-off is off
 by default. Enable it only for agents safe to run speculatively, since a
 call may start on the model's words before it issues a function call.
 
-`supervisor`, `checks`, `promises` and `voice_filter` default to true.
+`supervisor`, `promises` and `voice_filter` default to true. The effective
+speech mode sets the default for `checks` as described below.
 Without a Decider
 you can still use transcription, wake names and your own agent. For wake
 names use `assist = await Assist.connect(url, stt, llm, names=["Robin"])`.
@@ -324,7 +327,60 @@ the effective state. A raw `sage.mute` receipt alone omits the switch value.
 The optional synchronous `log` callback sees decision dictionaries, commands,
 outcomes and errors. These can contain conversation text.
 
+## Answer checks in calls
+
+**Integrators need no changes.** With `speak="always"` and `checks` unset, the voice model
+answers or a hand-over returns a function result for the voice to speak.
+Assist skips answer checks and never sends `correction_of`. A completed
+model answer covers a supervisor delegation. A promise such as “let me
+check” still gets the usual retry. If the server reports coverage while
+the reply is in progress, Assist waits for `sage.reply.done`. An interrupted
+or cancelled reply lets the hand-over proceed with the original query.
+That retry keeps the default 12-second lifetime, so it can wait out a
+reply to the next utterance. A call already dispatched keeps its call ID.
+A reply that ended before the user finished the utterance, such as a
+backchannel, does not cover it (compared by `last_seq` and `ended_seq`).
+
+Each utterance gets its own transcript and supervision. A new utterance
+does not cancel a dispatched hand-over, regardless of how long the voice
+spoke before the interruption. As with existing hand-overs, the result can
+be spoken after the user has moved on. If the model answers the follow-up
+itself, the user can hear two answers.
+
+Accepted consequences in default calls:
+
+* A wrong or made-up completed answer stands. No backend call follows it.
+* A result can be spoken after the user has moved on.
+* The user can hear two answers if the model also answers a follow-up itself.
+* With `audit="merged"`, a `tool` decision that arrives after the next
+  utterance began is not sent. This is unchanged.
+
+The log shows each case. A delegation that a completed reply covers is an
+`assist.decision` with decision `covered`, reason `model_replied` and the
+`reply_id`. A suppressed merged `say` is an `assist.dropped` with reason
+`call_mode`. A retry after a cut reply has decision `retry` and the reply's
+end reason. Set `checks=True` to restore checks and corrections.
+
+This follows three call failures. Twice a correction arrived during playback
+and became part of the answer. In a third call, a reply cut after three
+seconds was treated as an answer to check. A new utterance began 2.2 seconds
+later. The backend answer arrived 10.8 seconds after the cut as a correction
+that went unspoken. The model then invented an answer to a follow-up.
+
+Assist reads `link.settings["speak"]` at construction (fallback `"always"`).
+`Assist.observe_settings` applies `session.updated.session.sage.speak` as
+events arrive, including on the hosted link. With `checks` unset, switching
+to `"never"` or `"when_addressed"` enables the existing meeting checks and
+grant rules. Switching to `"always"` disables checks immediately and
+suppresses any pending correction. Explicit `checks=True` retains the
+previous behavior across switches. Supplying only `check_options` leaves
+the default intact. Hosted configurations may set `assist.checks`.
+
 ## Offline tests
+
+Run `python tests/test_one_answer.py` for the incident and admission tests.
+`python tests/replay_one_answer.py origin/main` compares seeded event
+sequences with the specified Git revision. The difference counts can overlap.
 
 Run `python tests/test_assist.py` and `python tests/test_assist_v2.py`
 with the demo extra installed. The shadow comparison replays both hosted
@@ -412,7 +468,14 @@ attention, mute, quiet and speaking policy once for both links.
 Set `audit` on `Assist` or `Assist.connect`, or set `assist.audit` in the
 hosted service config. Start with `shadow` to compare decisions.
 
-* `separate` (default) keeps the supervisor, checker and reference answer prompts.
+In default calls, `separate` routes questions through the supervisor without
+a checker. `merged` can choose `tool` for a hand-over or `leave` to let the
+voice handle it. A completed answer covers delegation and Assist suppresses
+all `say` decisions, even before the voice replies. `shadow` logs comparisons
+while the separate path acts.
+
+* `separate` (default) uses separate supervisor and reference answer prompts,
+  plus the checker when enabled.
 * `shadow` runs the merged prompt alongside the separate path. Only the
   separate path can act. Both `log` and `on_decision` receive one
   `assist.audit_shadow` comparison per audited utterance, with
@@ -423,7 +486,7 @@ hosted service config. Start with `shadow` to compare decisions.
   A reply completed after the comparison gets its own `assist.audit` timing.
 * `merged` uses a single chat completion for the stable transcript and
   can audit the completed voice reply once more. Voice continues independently.
-  Answers and corrections use the result filter. Only a native `ask_agent`
+  Answers and enabled corrections use the result filter. Only a native `ask_agent`
   function call with a single `query` field requests delegation from the
   auditor. The normal request wrapper and conditional hand-over still apply.
   A malformed decision or 12-second timeout is logged. Addressed personal

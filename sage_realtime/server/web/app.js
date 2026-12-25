@@ -36,7 +36,7 @@ const b64 = bytes => { let s = ''; for (let i = 0; i < bytes.length; i += 0x8000
 const unb64 = text => Uint8Array.from(atob(text), c => c.charCodeAt(0));
 
 // ---- settings (remembered in this browser) --------------------------------------
-const SETTINGS = ['tail', 'frameEvery', 'micSelect', 'camSelect', 'voice'], CHECKS = ['raw', 'aec', 'ns', 'agc', 'camera', 'nudge', 'echo', 'barge', 'supervisor', 'checkThink', 'record'];
+const SETTINGS = ['tail', 'frameEvery', 'micSelect', 'camSelect', 'voice'], CHECKS = ['raw', 'aec', 'ns', 'agc', 'camera', 'nudge', 'echo', 'barge', 'supervisor', 'record'];
 function stored() {
   try {
     const current = localStorage.getItem('sage-settings');
@@ -49,12 +49,17 @@ function stored() {
     return settings;
   } catch { return {}; }
 }
-function saveSettings() { const s = {}; for (const id of SETTINGS) s[id] = $(id).value; for (const id of CHECKS) s[id] = $(id).checked; try { localStorage.setItem('sage-settings', JSON.stringify(s)); } catch (e) {} }
+function saveSettings() { const s = {}; for (const id of SETTINGS) s[id] = $(id).value; for (const id of CHECKS) s[id] = $(id).checked; if (checksChosen) s.answerChecks = $('answerChecks').checked; try { localStorage.setItem('sage-settings', JSON.stringify(s)); } catch (e) {} }
 function loadSettings() {
   const s = stored();
   for (const id of SETTINGS) if (s[id] !== undefined && [...$(id).options].some(o => o.value === s[id])) $(id).value = s[id];
   for (const id of CHECKS) if (s[id] !== undefined) $(id).checked = s[id];
+  if (typeof s.answerChecks === 'boolean') $('answerChecks').checked = s.answerChecks;
 }
+// Sent only once chosen here. Otherwise the server setting and speech mode decide. The key is new, so a value
+// saved under the old name (careful checks, on by default) does not turn checks on.
+let checksChosen = typeof stored().answerChecks === 'boolean';
+$('answerChecks').addEventListener('change', () => { checksChosen = true; saveSettings(); });
 for (const id of [...SETTINGS, ...CHECKS]) $(id).addEventListener('change', saveSettings);
 $('record').addEventListener('change', () => { if (health) $('notice').textContent = $('record').checked ? `Logging is on: audio of both sides${health.limits.keep_frames ? ', camera frames' : ''} and the transcript are kept on the server for ${health.limits.keep_recordings_days} days.` : 'Nothing from this conversation is kept on the server.'; showFacts(); });
 
@@ -115,6 +120,7 @@ $('precision').addEventListener('change', async () => {
 async function poll() {
   try {
     health = await (await fetch('api/health', { cache: 'no-store' })).json();
+    if (!checksChosen) $('answerChecks').checked = health.checks ?? !!health.wake_names;
     if (health && health.max_conversations) $('load').textContent = `${health.conversations || 0} of ${health.max_conversations} in use` + (health.load && health.load.busy !== undefined ? ` · GPU ${Math.round(health.load.busy * 100)}% busy` : '');
     $('name').textContent = health.name; document.title = health.name;
     showPrecision();
@@ -281,7 +287,7 @@ function onSecond(samples) {
   ws.send(JSON.stringify(message)); sent++;
   if (sent - done > 4) state('The service is falling behind…');
 }
-const LOCKED = ['camera', 'micSelect', 'camSelect', 'voice', 'tail', 'raw', 'aec', 'ns', 'agc', 'nudge', 'echo', 'barge', 'supervisor', 'checkThink', 'record'];
+const LOCKED = ['camera', 'micSelect', 'camSelect', 'voice', 'tail', 'raw', 'aec', 'ns', 'agc', 'nudge', 'echo', 'barge', 'supervisor', 'answerChecks', 'record'];
 async function start() {
   $('talk').disabled = true; note = null; state('Asking for the microphone…');
   try {
@@ -306,7 +312,7 @@ async function start() {
     const silent = ctx.createGain(); silent.gain.value = 0;
     ctx.createMediaStreamSource(mic).connect(node).connect(silent).connect(ctx.destination);
     ws = openSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}${location.pathname.replace(/[^/]*$/, '')}ws`);
-    ws.onopen = () => ws.send(JSON.stringify({ type: 'hello', sage: { input: { echo: $('raw').checked ? 'raw' : 'cancelled' } }, speak: health?.wake_names ? 'when_addressed' : undefined, camera: !!cam, tail: $('tail').value || undefined, assist: $('nudge').checked ? undefined : 0, echo: $('echo').checked, barge: $('barge').checked, supervisor: $('supervisor').checked, check_thinking: $('checkThink').checked, record: $('record').checked, voice: $('voice').value || undefined,
+    ws.onopen = () => ws.send(JSON.stringify({ type: 'hello', sage: { input: { echo: $('raw').checked ? 'raw' : 'cancelled' } }, speak: health?.wake_names ? 'when_addressed' : undefined, camera: !!cam, tail: $('tail').value || undefined, assist: $('nudge').checked ? undefined : 0, echo: $('echo').checked, barge: $('barge').checked, supervisor: $('supervisor').checked, checks: checksChosen ? $('answerChecks').checked : undefined, record: $('record').checked, voice: $('voice').value || undefined,
       page: { agent: navigator.userAgent, rate: ctx.sampleRate, mic: (mic.getAudioTracks()[0] || {}).label, cam: cam ? (cam.getVideoTracks()[0] || {}).label : null,
               processing: { echoCancellation: !$('raw').checked && $('aec').checked, noiseSuppression: $('ns').checked, autoGainControl: $('agc').checked }, frame_every: Number($('frameEvery').value || 1) } }));
     ws.onmessage = onMessage;

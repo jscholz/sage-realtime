@@ -1,0 +1,360 @@
+"""Seeded offline policy comparison. Run python tests/replay_one_answer.py [git-ref]."""
+import asyncio
+import json
+import os
+import random
+import subprocess
+import sys
+from collections import Counter
+from copy import deepcopy
+from itertools import count
+from types import ModuleType, SimpleNamespace
+
+from test_assist import Link, LLM, ROOT, QUESTION, settle
+from test_assist_v2 import ASK, CLAIM, reply
+from test_audit import tool
+from sage_assist import Assist, Completion, Transcript
+
+
+def baseline(ref):
+    path = ref + ":sage_assist/assist.py"
+    source = subprocess.check_output(["git", "show", path], cwd=ROOT)
+    module = ModuleType("sage_assist._baseline")
+    module.__package__ = "sage_assist"
+    sys.modules[module.__name__] = module
+    exec(compile(source, path, "exec"), module.__dict__)
+    return module.Assist
+
+
+class Auditor:
+    """Scripted merged decisions. Later audits leave the turn alone."""
+
+    def __init__(self, steps):
+        self.steps = list(steps)
+
+    async def complete(self, messages, *, options, timeout_s):
+        step = self.steps.pop(0) if self.steps else "leave"
+        if step == "tool":
+            return tool(json.loads(messages[-1]["content"])["latest"])
+        return Completion("say short\nParis." if step == "say" else "leave")
+
+
+# Generate ordered versions of the review fuzz events. A receipt must refer
+# to a real command, and only a reply to the same utterance can cover it.
+def generate(rng):
+    pick = rng.choice
+    return SimpleNamespace(
+        age=pick([2., 2.9, 3., 3.05, 3.1, 6., 12.]),
+        reason=pick(["completed", "interrupted", "cancelled"]),
+        text=pick([CLAIM, "Paris.", "The capital", "Let me check.", "", "Your next appointment starts at noon."]),
+        question=pick([QUESTION, ASK, "Robin, " + QUESTION]),
+        decision=pick(["delegate", "delegate", "leave", "answer"]),
+        verdict=pick(["CONFIRMED", "Actually, tomorrow."]),
+        follow=pick(["", "In French please.", "Okay, thanks.", ASK]),
+        held=pick([True, False]), revision=pick([True, False]),
+        receipt=pick(["early", "late", "dispatch", "expired"]), onset_first=pick([True, False]),
+        # The decision can follow the end of the reply, or the start of the next utterance.
+        decide=pick(["before", "before", "reply", "next"]),
+        audit=pick(["separate", "separate", "merged"]), audited=pick(["leave", "say", "tool"]))
+
+
+def original(case):
+    """The event orders that the exact prediction in compare() models."""
+    return case.audit == "separate" and case.decide == "before" and case.receipt != "expired"
+
+
+async def replay(cls, modes, options, case, mix):
+    decisions = (["leave"] if case.revision else []) + [case.decision, "leave"]
+    link, llm, logs, ids = Link(), LLM(decisions, case.verdict), [], count()
+    now = 11.347
+    gate = asyncio.Event()
+    if case.audit == "merged":
+        options = dict(options, audit="merged", auditor=Auditor((["leave"] if case.revision else []) + [case.audited]))
+
+    async def agent(request):
+        await gate.wait()
+        return "Agent answer"
+
+    def log(event):
+        # Record the mode in which Assist acted, for the invariants in classify().
+        logs.append(dict(event, speak=a.speak) if event["type"] in ("assist.command", "assist.check_started") else event)
+
+    a = cls(link, decider=llm, agent=agent, clock=lambda: now, log=log,
+            names=["Robin"], promise_delay=0, voice_filter=False,
+            uuid_factory=lambda: SimpleNamespace(hex=str(next(ids))), **options)
+    a.observe_grant_delay(0)
+    served, applied = 0, Counter()
+
+    async def send(kind, /, **fields):
+        mix[kind] += 1
+        await a.handle(dict(type=kind, **fields))
+        await settle()
+
+    async def hear(uid, text):
+        await a.transcript(Transcript(uid, text))
+        await settle()
+
+    async def next_turn():
+        await send("sage.utterance", utterance_id="v", started_seq=20)
+
+    async def receipt(hand, status):
+        uid = hand["utterance_id"]
+        mix["receipt:" + status] += 1
+        if status == "covered":
+            await send("sage.command", id=hand["event_id"], status="covered", reason="model_replied",
+                       utterance_id=uid, reply_id="r")
+        elif status == "expired":
+            await send("sage.command", id=hand["event_id"], status="expired", reason="timeout")
+        else:
+            call = f"c_{uid}_{applied[uid]}"
+            applied[uid] += 1
+            await send("sage.command", id=hand["event_id"], status="applied", utterance_id=uid, call_id=call)
+            await send("response.function_call_arguments.done", call_id=call, name="ask_agent",
+                       arguments=json.dumps(dict(request=hand["query"])), sage=dict(origin="handover", utterance_id=uid))
+
+    async def serve(status=None):
+        """Answer new commands as the server would once the reply to u exists."""
+        nonlocal served
+        while served < len(hands := link.of("sage.handover")):
+            hand, first = hands[served], not served
+            served += 1
+            if status:
+                await receipt(hand, status)
+            elif first and case.receipt == "expired":
+                await receipt(hand, "expired")
+            else:
+                covered = hand.get("unless_replied") and hand["utterance_id"] == "u"
+                await receipt(hand, "covered" if covered else "applied")
+
+    await send("session.updated", session=dict(sage=dict(speak=modes[0])))
+    await send("sage.utterance", utterance_id="u", started_seq=1)
+    await send("sage.utterance", utterance_id="u", started_seq=1, ended_seq=3)
+    if case.held:
+        await send("sage.reply_held", utterance_id="u", held_id="h", kind="model", held_seq=4)
+    if case.revision:
+        await hear("u", "What about")
+    if case.decide == "before":
+        await hear("u", case.question)
+    if len(modes) > 1:
+        mix["switch:" + modes[1]] += 1
+        await send("session.updated", session=dict(sage=dict(speak=modes[1])))
+    if case.held:
+        await send("sage.reply_dropped", held_id="h", reason="granted")
+    if case.receipt == "dispatch":
+        await serve("applied")
+    await send("sage.unit", input_seq=5, utterance_id="u", action="speak", reply_id="r", text=case.text)
+    if case.receipt == "early":
+        await serve("covered")
+    now += case.age
+    if case.onset_first:
+        await next_turn()
+    event = dict(reply(case.text), reason=case.reason)
+    await send(event.pop("type"), **event)
+    if case.decide == "reply":
+        mix["decision after reply"] += 1
+        await hear("u", case.question)
+    await serve()
+    if not case.onset_first:
+        now += 2.2
+        await next_turn()
+    if case.reason == "interrupted":
+        mix[f"barge+utterance@{case.age}"] += 1
+    if case.decide == "next":
+        mix["decision after next utterance"] += 1
+        await hear("u", case.question)
+        await serve()
+    if case.follow:
+        await hear("v", case.follow)
+        await serve()
+    gate.set()
+    await settle()
+    for output in link.of("conversation.item.create"):
+        call = output["item"]["call_id"]
+        if case.held and a.speak != "always":
+            await send("sage.reply_held", utterance_id="u", held_id="held" + call, kind="result", call_id=call)
+        await send("sage.unit", input_seq=21, utterance_id="v", action="speak", reply_id="result" + call,
+                   admitted=[dict(kind="result", id=call)])
+        await send("sage.reply.done", utterance_id="u", reply_id="result" + call, reason="completed",
+                   source=dict(kind="result", call_id=call), text="Agent answer")
+    await settle()
+    assert not any(e["type"] == "assist.error" for e in logs), logs
+    assert [e["event"] for e in logs if e["type"] == "assist.command"] == link.sent
+    mix["merged audit"] += case.audit == "merged"
+    for cmd in link.sent:
+        mix[cmd["type"]] += 1
+        if cmd.get("correction_of"):
+            mix["correction"] += 1
+    for e in logs:
+        if e.get("decision") == "retry":
+            mix["retry:" + e["reason"]] += 1
+        if e.get("reason") == "promise":
+            mix["promise"] += 1
+        if e["type"] == "assist.audit":
+            mix["audit:" + e["outcome"]] += 1
+    mix["checks"] += len(llm.checks)
+    return link.sent, [e for e in logs if e["type"].startswith("assist.")], llm.checks
+
+
+def outputs(commands):
+    return Counter(c["item"]["call_id"] for c in commands if c["type"] == "conversation.item.create")
+
+
+def compare(before, after, case):
+    """Predict the new log exactly from the baseline log and the case."""
+    old, logs, checks = before
+    new, actual, ran = after
+    assert not ran
+    counts = Counter(no_check=len(checks))
+    assert len(checks) == sum(e["type"] == "assist.check_started" for e in logs)
+    # Remove just the check lifecycle, including its logged wire command.
+    expected = []
+    for e in logs:
+        if e["type"] in ("assist.check_started", "assist.check"):
+            continue
+        if e["type"] == "assist.decision" and (e["decision"] == "check" or e["reason"] in ("answer_check", "correction")):
+            continue
+        if e["type"] == "assist.command" and e["event"].get("correction_of") == "r":
+            counts["no_correction"] += 1
+            continue
+        expected.append(deepcopy(e))
+
+    # Predict the outcome of a covered command from the baseline receipt, independently of the new logs.
+    initial = [c for c in old if c.get("unless_replied")]
+    retried = any(c.get("unless_replied_after") for c in old)
+    covered = bool(initial) and not retried and case.receipt != "dispatch"
+    if covered and case.reason != "completed":
+        hand, = initial
+        retry = dict(type="assist.decision", utterance_id="u", decision="retry",
+                     reason=case.reason, query=hand["query"])
+        i = next((i for i, e in enumerate(expected) if e.get("utterance_id") == "v"), len(expected))
+        # The retry keeps the default lifetime even after the next utterance began.
+        command = dict(type="sage.handover", event_id=None,
+                       utterance_id="u", query=hand["query"], unless_replied_after="r")
+        expected[i:i] = [retry, dict(type="assist.command", event=command, speak="always")]
+        item = dict(type="function_call_output", call_id="c_u_0", output=json.dumps(dict(reply="Agent answer")))
+        expected.append(dict(type="assist.command", speak="always", event=dict(
+            type="conversation.item.create", event_id=None, item=item)))
+        counts["unfinished"] += 1
+    # The baseline already retried a covered command after a cut promise, with two seconds to live
+    # once the next utterance began. That is the same cut reply, so it gets the default lifetime too.
+    for i, e in enumerate(expected):
+        if e.get("decision") == "retry" and case.reason != "completed":
+            if expected[i + 1]["event"].pop("ttl_ms", None):
+                counts["retry_lifetime"] += 1
+    # A completed reply stands. The only trace is one log entry that names it.
+    notes = [e for e in actual if e.get("decision") == "covered"]
+    actual = [e for e in actual if e.get("decision") != "covered"]
+    if covered and case.reason == "completed":
+        hand, = initial
+        assert notes == [dict(type="assist.decision", utterance_id="u", decision="covered",
+                              reason="model_replied", query=hand["query"], reply_id="r")]
+        counts["covered"] += 1
+    else:
+        assert not notes
+    # IDs shift when a correction disappears or a retry is added.
+    for i, cmd in enumerate(e["event"] for e in expected if e["type"] == "assist.command"):
+        cmd["event_id"] = str(i)
+    assert expected == actual
+    assert [e["event"] for e in expected if e["type"] == "assist.command"] == new
+    return counts
+
+
+def classify(before, after, case, strict=True):
+    """Invariants for orders that compare() does not model. Every difference must belong to a named class."""
+    old, logs, checks = before
+    new, actual, ran = after
+    counts = Counter()
+    sent = [e for e in actual if e["type"] == "assist.command"]
+    # No check runs, and nothing is injected, while the session is a call.
+    assert not [e for e in actual if e["type"] == "assist.check_started" and e["speak"] == "always"]
+    assert not [e for e in sent if e["speak"] == "always" and e["event"]["type"] == "sage.inject"]
+    for e in logs:
+        if e.get("speak") == "always":
+            counts["no_check"] += e["type"] == "assist.check_started"
+            if e["type"] == "assist.command" and e["event"]["type"] == "sage.inject":
+                counts["no_correction" if e["event"].get("correction_of") else "no_say"] += 1
+    for e in actual:
+        if e.get("decision") == "covered":
+            assert e["reply_id"] == "r" and case.reason == "completed" and e["utterance_id"] == "u"
+            counts["covered"] += 1
+        if e.get("decision") == "retry" and e["reason"] in ("interrupted", "cancelled"):
+            assert e["reason"] == case.reason and e["utterance_id"] == "u"
+        if e["type"] == "assist.dropped" and e.get("reason") == "call_mode":
+            assert case.audit == "merged"
+            counts["say_dropped"] += 1
+    if missing := outputs(old) - outputs(new):
+        # The merged baseline sent a tool decision after a completed reply. That reply now stands.
+        assert case.audit == "merged" and case.reason == "completed" and counts["covered"] and missing.total() == 1
+        counts["answer_stands"] += 1
+    extra = outputs(new) - outputs(old)
+    if extra:
+        # Only an unfinished reply can add an agent answer, and only one.
+        assert case.reason != "completed" and extra.total() == 1 and outputs(new).total() == 1
+        counts["unfinished"] += 1
+    if strict:
+        assert not ran
+        assert neutral(logs) == neutral(actual)
+    return counts
+
+
+def neutral(logs):
+    """What must not change: transcripts, grants, quiet and the decisions that are not about checks or coverage."""
+    kept = []
+    for e in logs:
+        if e["type"] == "assist.transcript":
+            kept.append(e)
+        elif e["type"] == "assist.command" and e["event"]["type"] not in (
+                "sage.handover", "sage.inject", "conversation.item.create"):
+            kept.append(dict(e, event=dict(e["event"], event_id=None)))
+        elif (e["type"] == "assist.decision" and e["reason"] not in ("audit", "audit_error")
+              and e["decision"] in ("grant", "quiet", "resume", "leave", "answer", "delegate")):
+            # Merged decisions are left out: the auditor is not asked again about a reply that stands.
+            kept.append(e)
+    return kept
+
+
+async def main(ref):
+    base, rng = baseline(ref), random.Random(731)
+    cases = [generate(rng) for _ in range(768)]
+    failures = []
+    same, on = "same", dict(checks=True)
+    for name, modes, options, expect in [
+        ("never", ("never",), {}, same), ("when_addressed", ("when_addressed",), {}, same),
+        ("switching", ("never", "when_addressed"), {}, same),
+        ("always checks=True", ("always",), on, same),
+        ("always<->never checks=True", ("always", "never"), on, same),
+        ("always<->when_addressed checks=True", ("always", "when_addressed"), on, same),
+        ("always default", ("always",), {}, "classes"),
+        ("always<->never default", ("always", "never"), {}, "invariants"),
+        ("always<->when_addressed default", ("always", "when_addressed"), {}, "invariants")]:
+        mix, counts = Counter(), Counter(unexpected=0, missing_outputs=0)
+        for i, case in enumerate(cases):
+            order = modes if i % 2 else modes[::-1]
+            before = await replay(base, order, options, case, mix)
+            after = await replay(Assist, order, options, case, Counter())
+            counts["different"] += before != after
+            counts["missing_outputs"] += (outputs(before[0]) - outputs(after[0])).total()
+            try:
+                if expect == same:
+                    assert before == after
+                elif expect == "invariants":
+                    counts.update(classify(before, after, case, strict=False))
+                elif original(case):
+                    counts["predicted"] += 1
+                    counts.update(compare(before, after, case))
+                else:
+                    counts.update(classify(before, after, case))
+            except (AssertionError, ValueError, KeyError, IndexError):
+                if len(failures) < int(os.environ.get("SHOW", 1)):
+                    import traceback
+                    traceback.print_exc()
+                    print("Unexpected", name, i, case, *before, "--", *after, sep="\n", file=sys.stderr)
+                failures.append((name, i))
+                counts["unexpected"] += 1
+        print(name, len(cases), dict(counts))
+        print("  base mix", dict(sorted(mix.items())))
+    assert not failures, failures
+
+
+if __name__ == "__main__":
+    asyncio.run(main(sys.argv[1] if len(sys.argv) > 1 else "origin/main"))

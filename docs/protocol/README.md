@@ -284,9 +284,11 @@ are never swallowed. Without `utterance_id` a hand-over is never covered.
 - `unless_replied: true` (with `utterance_id`): at the step where the hand-over
   would go out, if a reply **to that utterance** started, the server does not
   hand over and answers `covered` with that `reply_id` (and the text so far).
-  The client classifies the reply: a real answer -> check it (and
-  `sage.inject` a correction if needed); a promise ("let me check") -> send
-  the hand-over again with `unless_replied_after: <that reply_id>` — covered
+  With checks enabled (the default for `never` and `when_addressed`), Assist
+  can check an answer and send a correction with `sage.inject`. In default
+  `always` calls, Assist accepts a completed answer without checking it and
+  retries after an interrupted or cancelled reply. In either mode a promise
+  ("let me check") can trigger a retry. Retries use `unless_replied_after: <that reply_id>` — covered
   only by a reply that starts after it. Always (with or without these flags)
   a hand-over is `covered` if the model has already delegated for the same
   utterance, checked atomically when it is applied. A reply that starts while

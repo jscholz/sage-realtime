@@ -46,13 +46,13 @@ async def hear(a, words=QUESTION):
 
 
 async def actions():
-    a, _ = await session("say short\nParis.", result_filter=str.upper)
+    a, _ = await session("say short\nParis.", checks=True, result_filter=str.upper)
     await hear(a)
     inject, = a.link.of("sage.inject")
     assert inject["content"] == "PARIS." and "correction_of" not in inject
     assert not a.decider.contexts and not a.decider.checks
 
-    a, _ = await session("leave", "say short\nActually, Paris.")
+    a, _ = await session("leave", "say short\nActually, Paris.", checks=True)
     await hear(a)
     assert not a.link.sent
     await a.handle(reply("London."))
@@ -66,7 +66,7 @@ async def actions():
         assert a.link.of("sage.quiet")[0]["on"] == (action == "quiet")
 
     agent = AsyncMock(return_value="done")
-    a, _ = await session(tool("verify"), request_wrapper=lambda q, ctx: "wrapped " + q,
+    a, _ = await session(tool("verify"), checks=True, request_wrapper=lambda q, ctx: "wrapped " + q,
                          agent=agent, result_filter=str.upper)
     await a.handle(reply("Your meeting is tomorrow."))
     await hear(a, ASK)
@@ -133,7 +133,7 @@ async def guards():
 
 
 async def races():
-    a, _ = await session("say short\nParis.", tool("Verify the claimed appointment."))
+    a, _ = await session("say short\nParis.", tool("Verify the claimed appointment."), checks=True)
     await hear(a)
     await a.handle(reply("Paris. Your appointment is at noon."))
     await settle()
@@ -296,7 +296,7 @@ async def comparisons():
     agent.assert_awaited_once()
 
     for words, outcome in [(CLAIM, "say"), ("I'll ask the agent.", "tool")]:
-        a, events = await session("leave", "leave", "leave", mode="shadow",
+        a, events = await session("leave", "leave", "leave", mode="shadow", checks=True,
                                   current=LLM(answer="Actually, no."))
         await hear(a, ASK)
         await hear(a, ASK + " Please.")
@@ -365,7 +365,7 @@ async def executor_kinds():
         ("unknown", [], []),
     ):
         for mode, expected in (("separate", separate), ("merged", merged)):
-            a, _ = await session(mode=mode)
+            a, _ = await session(mode=mode, checks=True)
             turn = a.turns["u"]
             turn.text = QUESTION
             a.quiet = kind == "resume" or (mode == "merged" and kind in ("answer", "unknown"))
@@ -440,7 +440,7 @@ async def delayed_check():
                         await gate.wait()
                     return await super().complete(messages, **kwargs)
 
-            a, events = await session("quiet", "quiet", "quiet",
+            a, events = await session("quiet", "quiet", "quiet", checks=True,
                                       current=Checker(answer="Actually, there is a meeting."),
                                       supervisor=mode != "unavailable",
                                       mode="merged" if mode == "unavailable" else mode)

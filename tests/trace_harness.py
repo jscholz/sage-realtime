@@ -47,6 +47,7 @@ class Scenario:
     speak: str = "always"
     names: tuple = ()
     assists: str = "server"
+    checks: bool | None = None
     answer_delay: float = 0
     seeds: tuple = ()  # expected text fragments in held context steps before first input
     trailing: tuple = ()  # extra messages without a model step
@@ -291,7 +292,7 @@ async def run(case, path, clock, session_factory=Session, cfg=None, batched=Fals
     models = Models(case)
     reference = None
     if case.assists == "server":
-        reference = hosted.Reference(dict(llm=dict(model="fake"), whisper=dict(model="fake")),
+        reference = hosted.Reference(dict(checks=case.checks, llm=dict(model="fake"), whisper=dict(model="fake")),
                                      decider_factory=lambda **kw: models, transcriber_factory=lambda **kw: models)
     service = Service(case, reference=reference, cfg=cfg)
     if batched:
