@@ -803,11 +803,13 @@ class SessionDriver:
                     # queueing behind other conversations, which happens on the GPU thread)
                     waited = self.clock() - received
                     s.note_wait(waited)
-                    return self.dialogue.step(samples, frames=frames, text=text, seq=seq, levels=message.get("levels"), waited=waited)
+                    return self.dialogue.step(samples, frames=frames, text=text, seq=seq, levels=message.get("levels"), waited=waited,
+                                              filler=source == "filler")
 
                 if s.batcher is not None:
                     outs = await s.run_step(lambda samples=samples, frames=frames, text=text, seq=message.get("seq"): self.dialogue.step_g(
-                        samples, frames=frames, text=text, seq=seq, levels=message.get("levels"), waited=self._waited(received)))
+                        samples, frames=frames, text=text, seq=seq, levels=message.get("levels"), waited=self._waited(received),
+                        filler=source == "filler"))
                 else:
                     outs = await s.on_gpu(timed_step)
                 latency = round(self.clock() - received, 3)

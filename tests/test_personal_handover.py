@@ -12,7 +12,7 @@ from sage_assist import Assist, Profile, Transcript
 
 DENTIST = "What time is my dentist appointment on Thursday?"
 INVENTED = "Your appointment is at 10:30 a.m."
-BASE = "origin/main"
+BASE = "6d0f5c2"  # the last commit before this rule
 
 
 class Slow(LLM):

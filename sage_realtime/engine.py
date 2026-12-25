@@ -172,6 +172,7 @@ class SessionOperations:
         self.rt, self.thinker = rt, thinker
         self._inbox = inbox if inbox is not None else ResultInbox()
         self._tail_open = False
+        self.owed_result = False  # a result or inject was admitted and has not been voiced yet
 
     @property
     def turn_ended(self) -> bool:
@@ -388,6 +389,8 @@ class Session(SessionOperations):
                 yield from thinker.read_text_g(text)
             if not self.policy.unprompted_replies and (released or (text and not context_only)):
                 self.awaiting = True
+            if released:
+                self.owed_result = True
             t = time.monotonic()
             embeds = self.listener.hear(chunk)
             if embeds is None:
@@ -420,11 +423,16 @@ class Session(SessionOperations):
                 # held has usually passed by the time a client's grant arrives (21 Dec, meeting mode).
                 if force is None and reply_now and not speaking:
                     force = "reply"
+                # An admitted result is only offered to the model. Left to choose, it sometimes stays
+                # silent (25 Dec: an opening line admitted at the first second of two calls was never
+                # said). Once the listener is not talking, it is voiced now, as a granted reply is.
+                if force is None and self.owed_result and not speaking and self.policy.speak_admitted:
+                    force = "reply"
                 if force is None and not self.awaiting and not self.policy.unprompted_replies:
                     force = "listen"
             result = yield from thinker.act_g(allow_interruption=self.allow_interruption, speak_bias=0.0 if force else bias, force=force, query=ask)
             if result.action in ("speak", "delegate") and not result.is_listen:
-                self.awaiting = False
+                self.awaiting = self.owed_result = False
             torch.cuda.synchronize()
             seconds["think"] = time.monotonic() - t
             self._inbox.observe(self.index, user_speaking=speaking, reply_finished=(result.action == "speak" and result.end_of_turn))

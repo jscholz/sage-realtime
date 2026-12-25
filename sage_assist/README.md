@@ -442,6 +442,9 @@ await assist.playback(reply_id, played_ms, at_sample, queued_ms=remaining_ms)
 
 Use the audio delta's `item_id` and the capture sample count at actual
 playout. The helper sends `sage.playback` and records the same timing locally.
+The filter is on for raw microphones, and for any session once playback
+reports arrive, because a device canceller can let a short reply through
+after a long silence. `self_speech_filter=True` or `False` overrides this.
 Hosted STT receives cleaned audio. Client-side Whisper and external STT
 can still hear the original mic. `SelfSpeechFilter` compares either transcript
 with reply units aligned to playback reports or, if absent, generation times.
