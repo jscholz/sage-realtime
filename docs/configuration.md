@@ -39,6 +39,10 @@ sends `check_thinking`.
 By default, `unprompted_replies` is false, so the model waits for speech, live text, a result or an explicit request before starting a reply or delegation.
 Set it to true to let the model start a turn during silence without a prompt.
 
+By default, `speak_admitted` is true: once a result or inject has been admitted and the listener is not
+talking, the next free second is a reply, so the model cannot take a result and stay silent. Set it to
+false to leave that choice to the model.
+
 ## Startup silence
 
 `prime_silence_units` is a nonnegative integer process setting. It defaults to

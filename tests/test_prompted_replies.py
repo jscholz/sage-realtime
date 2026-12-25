@@ -63,11 +63,23 @@ class PromptedReplies(unittest.TestCase):
         for _ in range(4):
             self.assertEqual(self.step("speak").forced, "listen")
         result = engine.ReadyResult("call", "question", "answer")
-        self.assertEqual(self.step(results=[result]).released, ["call"])
+        unit = self.step(results=[result])  # The model would rather listen. The admitted result is spoken anyway.
         self.session.thinker.inject_g.assert_called_once_with(result.text())
-        self.step()
-        self.assertEqual(self.step("speak").action, "speak")
+        self.assertEqual((unit.released, unit.action, unit.forced), (["call"], "speak", "reply"))
         self.assertEqual(self.step("speak").action, "listen")
+
+    def test_admitted_result_is_spoken_in_its_own_second(self):
+        result = engine.ReadyResult("inject:open", "greet", "Hey, what's up?")
+        unit = self.step(results=[result])
+        self.assertEqual((unit.released, unit.action, unit.forced), (["inject:open"], "speak", "reply"))
+        self.assertEqual(self.step("speak").forced, "listen")  # Spoken once, then nothing is owed.
+
+    def test_model_may_decline_when_disabled(self):
+        self.session.policy = self.session.policy.model_copy(update=dict(speak_admitted=False))
+        result = engine.ReadyResult("call", "question", "answer")
+        self.assertEqual(self.step(results=[result]).action, "listen")
+        self.assertEqual(self.step().action, "listen")
+        self.assertEqual(self.step("speak").action, "speak")
 
     def test_live_text_and_context(self):
         self.dialogue.step(self.samples, text="history", hold=True)

@@ -202,7 +202,8 @@ def test_recognition_gap():
 
 
 async def integration():
-    for raw, override, drop in [(True, None, True), (False, None, False), (True, False, False), (False, True, True)]:
+    # The test reports playback, so an integrator who has not chosen gets the filter in either echo mode.
+    for raw, override, drop in [(True, None, True), (False, None, True), (False, False, False), (True, False, False), (False, True, True)]:
         for external in [True, False]:
             link, logs = AsyncMock(), []
             link.settings = {}

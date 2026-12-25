@@ -718,7 +718,9 @@ class Assist:
         if turn is None:
             self.log(dict(type="assist.error", utterance_id=uid, error="Unknown utterance"))
             return
-        enabled = self.raw if self.self_speech_filter is None else self.self_speech_filter
+        # Raw microphones carry the agent's voice. So can a cancelled one, briefly: playback reports
+        # make it possible to tell, so the filter follows them when the integrator has not chosen.
+        enabled = (self.raw or bool(self.self_speech.reports)) if self.self_speech_filter is None else self.self_speech_filter
         if text and enabled:
             removed = []
             text = self.self_speech.clean(text, turn.start, turn.end or max(turn.start, self.second),

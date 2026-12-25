@@ -46,6 +46,7 @@ class Settings(BaseModel):
 
 class Policy(Settings):
     unprompted_replies: bool = False
+    speak_admitted: bool = True
     prime_silence_units: Count = 2
     echo_guard_rms: Level = .015
     speaking_rms: Level = .002
