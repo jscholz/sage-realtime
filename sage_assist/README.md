@@ -354,6 +354,9 @@ Accepted consequences in default calls:
 * The user can hear two answers if the model also answers a follow-up itself.
 * With `audit="merged"`, a `tool` decision that arrives after the next
   utterance began is not sent. This is unchanged.
+* An integrator's own correction handling (a "corrected" verdict, filters
+  applied to an injected correction) is reached only outside call mode, or
+  with `checks=True`. Test it there.
 
 The log shows each case. A delegation that a completed reply covers is an
 `assist.decision` with decision `covered`, reason `model_replied` and the
