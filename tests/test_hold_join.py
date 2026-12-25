@@ -358,17 +358,26 @@ async def ends():
     assert (hand["utterance_id"], hand["query"], hand["unless_replied_after"]) == ("u", HALF, "r")
     assert decisions()[2:] == [("u", "retry", "interrupted")]
 
-    # A cut promise is a retry too. It ends the hold at once, so words that follow are a request of their own.
+    # The voice starts a promise at the pause and the user talks on over it. The cut promise does not
+    # end the hold: the words that follow still join, and one request goes out for the whole sentence.
     a, say, decisions, logs = await plain(continuation_s=NEVER)
     await say("u", HALF)
     await a.handle(cut_reply("Let me check"))
     await settle()
+    assert not a.link.of("sage.handover") and a.turns["u"].hold_timer
+    await say("v", REST, start=6)
+    assert hands(a) == [("v", BOTH)] and [d for d in decisions() if d[1] == "joined"]
+
+    # If nobody continues, the cut promise is retried once with the held words when the window ends.
+    a, say, decisions, logs = await plain(continuation_s=.05)
+    await say("u", HALF)
+    await a.handle(cut_reply("Let me check"))
+    await settle()
+    assert not a.link.of("sage.handover")
+    await asyncio.sleep(.15)
+    await settle()
     hand, = a.link.of("sage.handover")
     assert (hand["utterance_id"], hand["query"], hand["unless_replied_after"]) == ("u", HALF, "r")
-    assert not a.turns["u"].hold_timer
-    await say("v", REST, start=6)
-    assert hands(a) == [("u", HALF), ("v", REST)] and not [d for d in decisions() if d[1] == "joined"]
-
 
 NAME = "Robin"
 ASKED = f"Hey {NAME}, look up the weather in Lisbon and"

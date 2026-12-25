@@ -839,9 +839,11 @@ class Assist:
 
     def _hold(self, turn, result):
         """Keep back a call's hand-over whose transcript stops mid-sentence, once. True when it is held."""
-        if (self.audit != "separate" or self.speak != "always" or not self.continuation_s or result.promised
+        # A retry after a reply the user cut by talking on is still mid-sentence: it can be held and joined.
+        retry = result.promised and not getattr(result, "cut", False)
+        if (self.audit != "separate" or self.speak != "always" or not self.continuation_s or retry
                 or turn.held_once or not unfinished(turn.text)):
-            self._unhold(turn)  # A retry, like a revision to a whole sentence, ends the hold and goes out now.
+            self._unhold(turn)  # A retry after a finished reply, like a revision to a whole sentence, goes out now.
             return False
         if not turn.hold:
             if late := turn.uid != self.current:  # The next utterance began before this decision: it can still join.
