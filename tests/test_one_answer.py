@@ -11,7 +11,28 @@ from test_assist import Link, LLM, QUESTION, STT, settle
 from test_assist_v2 import ASK, CLAIM, reply
 from test_audit import Script, session, hear, tool
 from trace_harness import Second, Session, dialogue
-from sage_assist import Assist, Transcript
+from sage_assist import Assist, Completion, Transcript
+
+
+PLAIN = {"type", "event_id", "utterance_id", "query"}  # a hand-over that no reply covers, with the default lifetime
+
+
+class Judge(LLM):
+    """The scripted supervisor. It also compares an agent answer with what the voice said."""
+
+    def __init__(self, decisions=(), speak=True):
+        super().__init__(decisions)
+        self.speak, self.compared = speak, []
+
+    async def complete(self, messages, **kwargs):
+        note = json.loads(messages[-1]["content"])
+        if "backend" not in note:
+            return await super().complete(messages, **kwargs)
+        assert set(note) == {"question", "voice", "backend"} and kwargs["schema"]["required"] == ["speak"]
+        self.compared.append(note)
+        if isinstance(self.speak, Exception):
+            raise self.speak
+        return Completion(self.speak if isinstance(self.speak, str) else json.dumps(dict(speak=self.speak)))
 
 
 class BargeSession(Session):
@@ -90,7 +111,8 @@ async def incident(words, age=3, onset_first=False, dispatched=False, ready=Fals
             now = start + min(2, age - .1)
             await a.transcript(Transcript("utt_1", QUESTION))
             await flush()
-            assert len(a.covered) == 1, logs
+            # The delegation is sent at once and waits on the server for the reply to end.
+            assert len(link.of("sage.handover")) == 1 and not a.covered and not requests, logs
     now = start + age
     cut = await step("barge", user_speaking=onset_first)
     assert any(e.get("cause") == "barge_in" for e in cut)
@@ -116,9 +138,8 @@ async def incident(words, age=3, onset_first=False, dispatched=False, ready=Fals
     assert requests[0].utterance_id == "utt_1"
     assert a.turns["utt_1"].text == QUESTION and a.current == new != "utt_1"
     assert [c["latest"] for c in llm.contexts] == [QUESTION] + ([words] if words else [])
-    if not dispatched:
-        assert link.of("sage.handover")[-1]["unless_replied_after"] == next(
-            e["reply_id"] for e in cut if e["type"] == "sage.reply.done")
+    hand, = link.of("sage.handover")
+    assert dispatched or set(hand) == PLAIN
     if not ready:
         events = await step("result", end_of_turn=True)
     events.extend(await step())
@@ -135,14 +156,14 @@ async def incident(words, age=3, onset_first=False, dispatched=False, ready=Fals
 class Rig:
     """Assist wired to the server Dialogue. Commands keep their own time to live."""
 
-    def __init__(self, decisions=("delegate", "leave"), **options):
+    def __init__(self, decisions=("delegate", "leave"), speak=True, **options):
         self.now = 37.147
         self.steps, self.logs, self.requests, self.spoken, self.receipts = deque(), [], [], [], []
         session = BargeSession(SimpleNamespace(steps=self.steps, llm=None), "")
         session.voice_results = True
         self.server = dialogue.Dialogue(session, clock=lambda: self.now)
         self.result = asyncio.get_running_loop().create_future()
-        self.link, self.llm, self.cursor = Link(), LLM(list(decisions)), 0
+        self.link, self.llm, self.cursor = Link(), Judge(decisions, speak), 0
         self.a = Assist(self.link, decider=self.llm, agent=self.agent, voice_filter=False,
                         clock=lambda: self.now, log=self.logs.append, **options)
 
@@ -159,6 +180,9 @@ class Rig:
                 _, events = self.server.enqueue_handover(
                     cmd["event_id"], cmd["query"], cmd["utterance_id"], self.now + cmd.get("ttl_ms", 12000) / 1000,
                     unless_replied=cmd.get("unless_replied", False), after=cmd.get("unless_replied_after"))
+            elif cmd["type"] == "sage.cancel":
+                status, events = self.server.cancel_target(cmd["target"])
+                assert status == "applied", status
             else:
                 assert cmd["type"] == "conversation.item.create", cmd
                 item = cmd["item"]
@@ -239,21 +263,22 @@ async def late_decisions():
         if decide == "after_new":
             await r.hear("utt_1")
         hand, = r.link.of("sage.handover")
-        assert hand["unless_replied_after"] and "ttl_ms" not in hand and "unless_replied" not in hand
+        assert set(hand) == PLAIN
         await r.step()
         await r.hear(new, "I can try to do that.")
         await r.finish()
         r.answered()
-        assert r.decisions() == [("delegate", "supervisor"), ("retry", "interrupted"), ("leave", "supervisor")]
+        # A cut reply is nothing to compare the agent's answer with.
+        assert r.decisions() == [("delegate", "supervisor"), ("leave", "supervisor")] and not r.llm.compared
 
     # The model answers the new utterance for three seconds while the decision arrives.
-    # The retry must outlive that reply. Two seconds did not.
+    # The hand-over must outlive that reply. Two seconds did not.
     r = Rig()
     new = await cut_reply(r, None)
     await r.step("speak", "Sure, I")
     await r.hear("utt_1")
-    retry, = r.link.of("sage.handover")
-    assert retry["unless_replied_after"] and "ttl_ms" not in retry
+    hand, = r.link.of("sage.handover")
+    assert set(hand) == PLAIN
     for _ in range(2):
         await r.step("speak", " can")
         assert not r.requests and r.receipts == []
@@ -264,38 +289,41 @@ async def late_decisions():
     await r.finish()
     r.answered()
     assert (new, "model", "completed", "Sure, I can can do.") in r.spoken
+    assert not r.llm.compared  # The completed reply answered another utterance.
 
-    # An empty cut fragment covers the conditional command without answering.
+    # An empty cut fragment answers nothing and covers nothing.
     r = Rig()
     await r.step(user_speaking=True, dt=0)
     await r.step(dt=.4)
     await r.step("speak", "", dt=.3)
     await r.step("barge", user_speaking=True, dt=.35)
     await r.hear("utt_1")
-    assert r.receipts == ["covered"] and r.spoken == [("utt_1", "model", "interrupted", "")]
+    assert set(r.link.of("sage.handover")[0]) == PLAIN and r.spoken == [("utt_1", "model", "interrupted", "")]
     await r.step()
+    assert r.receipts == ["applied"]
     await r.finish()
     r.answered()
-    assert r.decisions() == [("delegate", "supervisor"), ("retry", "interrupted")]
+    assert r.decisions() == [("delegate", "supervisor")] and not r.llm.compared
 
 
 async def coverage():
-    # A completed answer after the question covers the delegation, and the log says so.
+    # A completed answer no longer covers the delegation: the agent is asked, and its answer is
+    # compared with the reply. Here the comparison says that it adds something, so it is spoken.
     r = Rig()
     await r.step(user_speaking=True, dt=0)
-    done = await r.step("speak", "It is Lyon.", end_of_turn=True)
-    rid, = [e["reply_id"] for e in done if e["type"] == "sage.reply.done"]
+    await r.step("speak", "It is Lyon.", end_of_turn=True)
     await r.step()
     await r.hear("utt_1")
+    hand, = r.link.of("sage.handover")
+    assert set(hand) == PLAIN
+    await r.step()
     await r.finish()
-    assert not r.link.sent and not r.requests
-    covered, = [e for e in r.logs if e.get("decision") == "covered"]
-    assert covered == dict(type="assist.decision", utterance_id="utt_1", decision="covered",
-                           reason="model_replied", query=QUESTION, reply_id=rid)
-    r.quiet()
+    r.answered()
+    assert r.llm.compared == [dict(question=QUESTION, voice="It is Lyon.", backend="Paris.")]
+    assert r.decisions() == [("delegate", "supervisor")]
 
-    # A short answer can finish before the server closes the utterance, about a
-    # second after the speech stops. It still covers: the user had stopped talking.
+    # The same for a short answer that finished before the server closed the utterance,
+    # about a second after the speech stopped.
     r = Rig()
     await r.step(user_speaking=True, dt=0)
     await r.step(user_speaking=True)
@@ -306,28 +334,39 @@ async def coverage():
     turn = r.a.turns["utt_1"]
     assert turn.end is None or quick["last_seq"] <= turn.end
     await r.hear("utt_1")
+    await r.step()
     await r.finish()
-    assert not r.link.of("sage.handover") and not r.requests
-    assert [e["reply_id"] for e in r.logs if e.get("decision") == "covered"] == [quick["reply_id"]]
-    r.quiet()
+    r.answered()
+    assert [c["voice"] for c in r.llm.compared] == ["Rome."]  # A one-word answer is compared like any other.
 
-    # A backchannel that ended while the user was still asking is not an answer.
+    # A one-word correct answer is not repeated when the comparison says the agent adds nothing.
+    r = Rig(speak=False)
+    await r.step(user_speaking=True, dt=0)
+    await r.step("speak", "Paris.", end_of_turn=True)
+    await r.step()
+    await r.hear("utt_1")
+    await r.step()
+    await r.finish()
+    assert [c["voice"] for c in r.llm.compared] == ["Paris."] and r.spoken == [("utt_1", "model", "completed", "Paris.")]
+    assert len(r.link.of("sage.cancel")) == 1 and not r.link.of("conversation.item.create") and not r.server.pending
+
+    # A backchannel that ended while the user was still asking is a completed reply like any other.
     for text in ("Mm-hm, go on.", "Okay."):
         r = Rig()
         await r.step(user_speaking=True, dt=0)
-        done = await r.step("speak", text, end_of_turn=True, user_speaking=True)
-        early, = [e for e in done if e["type"] == "sage.reply.done"]
+        await r.step("speak", text, end_of_turn=True, user_speaking=True)
         for _ in range(4):
             await r.step(user_speaking=True)
         await r.step()
-        assert early["last_seq"] < r.a.turns["utt_1"].spoke
         await r.hear("utt_1", "So I was thinking about the trip. " + QUESTION)
         hand, = r.link.of("sage.handover")
-        assert hand["unless_replied_after"] == early["reply_id"] and "unless_replied" not in hand
+        assert set(hand) == PLAIN
         await r.step()
         await r.finish()
         r.answered()
-        assert not [e for e in r.logs if e.get("decision") == "covered"]
+        # A bare filler is decided locally (the classifier calls it a promise). Anything else goes to the decider.
+        assert [c["voice"] for c in r.llm.compared] == [text] * (text != "Okay.")
+    assert not [e for e in r.logs if e.get("decision") == "covered"]
 
 
 async def merged_calls():
@@ -357,29 +396,29 @@ async def merged_calls():
     assert not r.link.sent and drops(r) == [(rid, "call_mode")] and not filtered
     assert r.spoken == [("utt_1", "model", "completed", "It is Lyon.")]
 
-    # A tool decision after a completed reply is covered.
+    # A tool decision after a completed reply still reaches the agent.
     r = rig(tool(QUESTION))
     await r.step(user_speaking=True, dt=0)
-    done = await r.step("speak", "It is Lyon.", end_of_turn=True)
-    rid, = [e["reply_id"] for e in done if e["type"] == "sage.reply.done"]
+    await r.step("speak", "It is Lyon.", end_of_turn=True)
     await r.step()
     await r.hear("utt_1")
+    hand, = r.link.of("sage.handover")
+    assert set(hand) == PLAIN
+    await r.step()
     await r.finish()
-    assert not r.link.sent and not r.requests
-    assert r.decisions() == [("tool", "audit"), ("covered", "model_replied")]
-    assert [e["reply_id"] for e in r.logs if e.get("decision") == "covered"] == [rid]
+    r.answered()
+    assert r.decisions() == [("tool", "audit")] and [c["voice"] for c in r.llm.compared] == ["It is Lyon."]
 
-    # A tool decision during a reply waits for its end. A cut reply hands over once.
+    # A tool decision during a reply waits on the server for its end. A cut reply hands over once.
     r = rig(tool(QUESTION), "leave")
     new = await cut_reply(r, "before")
     await r.step()
     await r.hear(new, "I can try to do that.")
     await r.finish()
     r.answered()
-    first, retry = r.link.of("sage.handover")
-    assert first["unless_replied"] and retry["unless_replied_after"] and "ttl_ms" not in retry
-    assert r.receipts[:2] == ["covered", "applied"]
-    assert r.decisions() == [("tool", "audit"), ("retry", "interrupted"), ("leave", "audit")]
+    hand, = r.link.of("sage.handover")
+    assert set(hand) == PLAIN and r.receipts[:1] == ["applied"] and not r.llm.compared
+    assert r.decisions() == [("tool", "audit"), ("leave", "audit")]
 
     # A saved meeting answer is dropped, unfiltered, when the session becomes a call.
     a, logs = await session("say short\nParis.", result_filter=filtered.append)
@@ -393,14 +432,17 @@ async def merged_calls():
 
 async def policy():
     # Each completed claim is still playing out when a checker could have intervened.
+    # No check runs and nothing is injected: the delegation goes to the agent, unconditionally.
     for text in (CLAIM, "Your next appointment starts at noon."):
         link, llm = Link(), LLM(["delegate"], "Actually, tomorrow.")
-        a = Assist(link, decider=llm)
+        a = Assist(link, decider=llm, personal_handover=False)
         await a.handle(dict(type="sage.utterance", utterance_id="u", started_seq=1))
         await a.handle(dict(type="sage.unit", input_seq=2, action="speak", utterance_id="u", reply_id="r"))
         await a.handle(reply(text))
         await hear(a, ASK)
-        assert not link.sent and not llm.checks
+        hand, = link.sent
+        assert set(hand) == PLAIN and hand["type"] == "sage.handover"
+        assert not llm.checks
     a, _ = await session("say short\nParis.")
     await hear(a)
     assert not a.link.sent
@@ -437,7 +479,7 @@ async def policy():
     assert not a.link.sent and not a.checks
 
     for mode in ("merged", "shadow"):
-        a, logs = await session("leave", "say short\nActually, tomorrow.", mode=mode)
+        a, logs = await session("leave", "say short\nActually, tomorrow.", mode=mode, personal_handover=False)
         await hear(a, ASK)
         await a.handle(reply(CLAIM))
         await settle()
@@ -451,7 +493,7 @@ async def policy():
     await a.handle(dict(type="sage.command", status="covered", reason="model_replied",
                         id=hand["event_id"], reply_id="r"))
     await a.handle(dict(reply("Partial"), reason="cancelled"))
-    assert a.link.sent[-1]["unless_replied_after"] == "r"
+    assert len(a.link.sent) == 2 and set(a.link.sent[-1]) == PLAIN
 
 
 def test_one_answer():

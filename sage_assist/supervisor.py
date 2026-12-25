@@ -1,4 +1,5 @@
 """Decide when to ask for help and check what the voice model said."""
+import asyncio
 import json
 import re
 from dataclasses import dataclass
@@ -9,6 +10,8 @@ from .profile import prompt
 
 SUPERVISOR = (PROMPTS / "supervisor.txt").read_text()
 CHECK = (PROMPTS / "check.txt").read_text()
+COMPARE = (PROMPTS / "compare.txt").read_text()
+COMPARE_SECONDS = 4  # The decider's own limit. One second later the comparison is abandoned and the answer spoken.
 DECISIONS = ["leave", "answer", "delegate", "quiet", "resume"]
 SCHEMA = schema_for(decision=dict(type="string", enum=DECISIONS), query=dict(type="string", maxLength=300),
                     form=dict(type="string", enum=["short", "long"]))
@@ -39,6 +42,32 @@ async def consult(llm: Decider, context: dict, options: dict | None = None, *, s
         if strict:  # Offline evaluation must distinguish a failed call from a leave decision.
             raise
         return Decision("leave")
+
+
+def substantive(question: str, voice: str, abilities: str = "") -> bool:
+    """Only a real reply to a known question can make a backend answer redundant. A promise, a refusal
+    or a reply without a transcript never does. A one-word reply can ("Rome."), so length is no test."""
+    return (bool(question.strip()) and bool(voice.strip())
+            and classify_reply(voice, question, abilities, covered=True) not in ("promise", "decline-or-deflect"))
+
+
+async def adds_to_reply(llm: Decider, question: str, voice: str, backend: str, options: dict | None = None,
+                        *, abilities: str = "") -> bool:
+    """Whether a backend answer is still worth speaking after the voice's own reply. Any failure means yes."""
+    if not substantive(question, voice, abilities):
+        return True  # Decided locally, without the model.
+    try:
+        note = dict(question=question, voice=voice, backend=backend)
+        messages = [dict(role="system", content=COMPARE),
+                    dict(role="user", content=json.dumps(note, ensure_ascii=False, separators=(",", ":")))]
+        defaults = {"temperature": 0, "max_tokens": 1000}
+        async with asyncio.timeout(COMPARE_SECONDS + 1):
+            result = await llm.complete(messages, schema=schema_for(speak=dict(type="boolean")),
+                                        options={**defaults, **(options or {})}, timeout_s=COMPARE_SECONDS)
+        text = result.text
+        return json.loads(text[text.find("{"):text.rfind("}") + 1])["speak"] is not False
+    except Exception:
+        return True
 
 
 PROMISE = re.compile(r"\b(let me (check|look|find|see|get|ask|start|write|think)|(?:i'?ll|i will) (check|look|find|get|ask|start|write|have|dictate|read|put)|(?:i'?m|i am) (checking|looking|asking|writing|working on)|(one|just a) (moment|second|sec)|here (it|they) (comes?|are|is))\b", re.I)

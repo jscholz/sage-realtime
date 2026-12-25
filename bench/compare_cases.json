@@ -1,0 +1,37 @@
+[
+  {"kind":"filler","question":"What do these buttons do?","voice":"I'm ready when you are.","backend":"The left button plays or pauses, and the other two change the volume.","speak":true},
+  {"kind":"filler","question":"What do these buttons do?","voice":"Okay, I'll wait.","backend":"The left button plays or pauses, and the other two change the volume.","speak":true},
+  {"kind":"invented","question":"What do these buttons do?","voice":"Play, volume up, and volume down.","backend":"The top button is power, and the two below switch the input.","speak":true},
+
+  {"kind":"promise","question":"How far is the station from here?","voice":"Let me check that for you.","backend":"About two kilometres.","speak":true},
+  {"kind":"promise","question":"When does the pool open tomorrow?","voice":"Good question, give me a second to find out.","backend":"It opens at seven.","speak":true},
+  {"kind":"refusal","question":"What does the label on this bottle say?","voice":"I can't see the bottle from here.","backend":"It says to rinse with cold water only.","speak":true},
+  {"kind":"refusal","question":"What is the wifi password here?","voice":"Sorry, that is not something I know.","backend":"It is printed on the router: maple42.","speak":true},
+  {"kind":"question back","question":"How long should I boil the eggs?","voice":"Do you want them soft or hard?","backend":"Seven minutes for a firm yolk.","speak":true},
+  {"kind":"question back","question":"Which tram goes to the harbour?","voice":"Which harbour do you mean exactly?","backend":"Line four goes to the old harbour.","speak":true},
+
+  {"kind":"partial","question":"What are the library's opening hours on Saturday and Sunday?","voice":"On Saturday it opens at nine.","backend":"Saturday from nine to five, and it is closed on Sunday.","speak":true},
+  {"kind":"partial","question":"Which three colours are on the flag?","voice":"It has red and white.","backend":"Red, white and green.","speak":true},
+
+  {"kind":"wrong number","question":"How many steps are in the recipe?","voice":"There are six steps.","backend":"There are eight steps.","speak":true},
+  {"kind":"wrong number","question":"How much is the blue ticket?","voice":"The blue ticket costs four euros.","backend":"The blue ticket costs fourteen euros.","speak":true},
+  {"kind":"wrong day","question":"When is the bakery closed?","voice":"It is closed on Mondays.","backend":"It is closed on Tuesdays.","speak":true},
+  {"kind":"wrong name","question":"Who signed the note on the fridge?","voice":"It was signed by Mira.","backend":"It is signed by Tomas.","speak":true},
+  {"kind":"contradiction","question":"Is the museum open today?","voice":"Yes, it is open today.","backend":"No, it is closed on Mondays.","speak":true},
+
+  {"kind":"filler coincides","question":"Can you see the red button?","voice":"Sure.","backend":"Yes, the red button is on the left.","speak":true},
+  {"kind":"filler coincides","question":"Is the door in the picture open?","voice":"Okay, one moment please.","backend":"No, the door is closed.","speak":true},
+  {"kind":"filler coincides","question":"Can you tell me what this sign says?","voice":"Yes, of course I can.","backend":"It says the path is closed after dark.","speak":true},
+
+  {"kind":"material detail","question":"Where is the meeting room?","voice":"It is on the second floor.","backend":"Normally on the second floor, but today it has moved to room twelve on the first floor.","speak":true},
+  {"kind":"material detail","question":"Can I wash this jumper in the machine?","voice":"Yes, you can machine wash it.","backend":"Yes, but only on a cold wool cycle, otherwise it shrinks.","speak":true},
+
+  {"kind":"same, other words","question":"What is the capital of Italy?","voice":"The capital of Italy is Rome.","backend":"Rome is Italy's capital.","speak":false},
+  {"kind":"same, short","question":"What is the capital of Italy?","voice":"Rome.","backend":"The capital of Italy is Rome.","speak":false},
+  {"kind":"same, short backend","question":"How many legs does a spider have?","voice":"A spider has eight legs.","backend":"Eight.","speak":false},
+  {"kind":"same, rounding","question":"How far is the lake?","voice":"It is about five kilometres away.","backend":"The lake is 4.9 kilometres from here.","speak":false},
+  {"kind":"same, politeness","question":"What time does the shop close?","voice":"The shop closes at six.","backend":"Thanks for asking! The shop closes at six o'clock. Let me know if you need anything else.","speak":false},
+  {"kind":"same, number form","question":"What is twelve times twelve?","voice":"That's one hundred and forty-four.","backend":"144.","speak":false},
+  {"kind":"same, yes","question":"Is the door in the picture open?","voice":"Yes, the door is open.","backend":"Yes, it's open.","speak":false},
+  {"kind":"same, other words","question":"Which day comes after Tuesday?","voice":"Wednesday comes after Tuesday.","backend":"It's Wednesday.","speak":false}
+]

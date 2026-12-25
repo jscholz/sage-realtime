@@ -17,7 +17,8 @@ from .link import RealtimeLink, SageLink
 from .playback import valid_playback, wire_playback
 from .self_speech import SelfSpeechFilter
 from .profile import DEFAULT_USER_NAME, Profile
-from .supervisor import CHECK, HANDOFF, Decision, check_question, check_verdict, classify_reply, consult, personal_request
+from .supervisor import (CHECK, HANDOFF, Decision, adds_to_reply, check_question, check_verdict, classify_reply, consult,
+                         personal_request)
 from .transcribe import AudioChunk, ExternalTranscripts, Transcriber, Transcript, UtteranceCutter, plausible_transcript
 from .wake import addressed, dismissed, follow_up, unfinished
 
@@ -54,15 +55,16 @@ class Turn:
     waiting_handover: str | None = None
     handled: set[str] = field(default_factory=set)
     handed_over: bool = False
+    personal: bool = False          # call: handed over on the transcript, without waiting for the supervisor
+    echo: bool = False              # its only transcript was the agent's own speech
     pending_call: str | None = None
     handover_id: str | None = None
     early: asyncio.Task | None = None
     partial: str = ""
     short: bool = False
     end: int | None = None
-    spoke: int | None = None        # last second in which the listener was speaking
     listening: asyncio.Task | None = None
-    retried: bool = False
+    retried: int = 0                # hand-overs sent again after expiring
     plain_scheduled: bool = False   # a plain grant is pending in case no held reply arrives
     grant_sent: bool = False        # any grant went out for this utterance
     after: str | None = None
@@ -359,8 +361,22 @@ class Assist:
     async def send_control(self, event: dict) -> None:
         await self.link.send(event)
 
-    async def answer_call(self, call_id: str, text: str) -> None:
+    async def answer_call(self, call_id: str, text: str) -> bool:
+        """Return an answer and report whether it was delivered. In a call, an answer to our hand-over that
+        the voice already gave is withdrawn instead (False). A repeated call returns the first outcome."""
+        entry = self.calls.get(call_id)
+        if isinstance(entry, Turn):
+            entry = self.calls[call_id] = self._start(self._settle(entry, call_id, text))
+        if isinstance(entry, asyncio.Future):
+            return await asyncio.shield(entry)
         await self._output(call_id, dict(reply=text))
+        return True
+
+    async def _settle(self, turn, cid, text):
+        if await self._repeats(turn, cid, text):
+            return False
+        await self._output(cid, dict(reply=text))
+        return True
 
     async def aclose(self) -> None:
         self._clear_holds()
@@ -552,8 +568,6 @@ class Assist:
                 turn.short = turn.end - turn.start <= 1 and event.get("source") != "text"
         elif kind == "sage.unit":
             self.second = event.get("input_seq")
-            if turn and event.get("user_speaking") and self.second is not None:
-                turn.spoke = self.second
             for admitted in event.get("admitted", ()):
                 if admitted.get("kind") == "result":
                     for pending in self.turns.values():
@@ -678,8 +692,12 @@ class Assist:
                 owner.asked = False
                 self.log(dict(type="assist.handover_failed", utterance_id=owner.uid,
                               status=status, reason=event.get("reason")))
-                if status == "expired" and not owner.retried and owner.uid == self.current and not self.muted:
-                    owner.retried = True
+                # A call sends an expired hand-over again, twice at most, also for an earlier utterance:
+                # the verdict may have arrived during a long reply. Elsewhere only the current one, once.
+                call = self._unchecked_call
+                if (status == "expired" and owner.retried < (2 if call else 1) and not self.muted
+                        and (call or owner.uid == self.current)):
+                    owner.retried += 1
                     self._decision(owner, "retry", "expired", owner.decision.query)
                     await self._handover(owner, owner.after)
         elif kind == wire.RESPONSE_FUNCTION_CALL_ARGUMENTS_DONE and event.get("name") == "ask_agent":
@@ -688,7 +706,7 @@ class Assist:
                 raise ValueError("Missing call_id")
             if cid in self.calls:
                 return
-            remember(self.calls, cid, True)
+            remember(self.calls, cid, None)
             try:
                 uid = (event.get("sage") or {}).get("utterance_id")
                 turn = self.turns.get(uid)
@@ -731,7 +749,9 @@ class Assist:
         if turn is None:
             self.log(dict(type="assist.error", utterance_id=uid, error="Unknown utterance"))
             return
-        enabled = self.raw if self.self_speech_filter is None else self.self_speech_filter
+        # Raw microphones carry the agent's voice. So can a cancelled one, briefly: playback reports
+        # make it possible to tell, so the filter follows them when the integrator has not chosen.
+        enabled = (self.raw or bool(self.self_speech.reports)) if self.self_speech_filter is None else self.self_speech_filter
         if text and enabled:
             removed = []
             text = self.self_speech.clean(text, turn.start, turn.end or max(turn.start, self.second),
@@ -741,9 +761,11 @@ class Assist:
             if not text:
                 turn.text = ""
                 self.log(dict(type="assist.dropped", utterance_id=uid, text=transcript.text, reason="self_speech"))
+                turn.echo = True  # The agent's own echo asked nothing: no promise made to it is honoured.
                 return
         if turn.joined or turn.prefix + text == turn.text:
             return
+        turn.echo = False
         if not text or (self.voice_filter and turn.voice_ms is not None and not plausible_transcript(text, turn.voice_ms)):
             turn.text = ""
             self.log(dict(type="assist.dropped", utterance_id=uid, text=text, voice_ms=turn.voice_ms))
@@ -785,13 +807,26 @@ class Assist:
                 break
         else:
             self.lines.append((uid, "You: " + text))
+        if (self._unchecked_call and self.personal_handover and not self.quiet
+                and not turn.handed_over and not turn.dispatched
+                and personal_request(text, self.profile.abilities if self.profile else "")):
+            # The owner's own data: the voice model can only invent it, and a finished invention would
+            # cover a later hand-over. Ask the agent now, unconditionally, and skip the supervisor.
+            # Half a question is no better here than anywhere: one that stops mid-sentence is held like any other.
+            turn.personal, turn.asked = True, False
+            turn.decision = decision = Decision("delegate", text)
+            self._decision(turn, "delegate", "personal-request", text)
+            await self._act(turn, Consultation(decision, "personal-request", text, None, None), decision)
+        elif not turn.handed_over:
+            turn.personal = False  # A held request revised into something else is the supervisor's again.
         if self.auditor:
             # Freeze history once. A reply can arrive before its transcript.
             history = [line for key, line in self.lines if key not in (uid, ("reply", uid))]
             turn.audit_context = dict(latest=text, conversation=history)
             if self.audit == "shadow" or not (turn.asked or turn.injected):
                 self._audit(turn, next(reversed(turn.replies.values()), None))
-        if self.audit != "merged" and self.supervisor and self.decider and not turn.asked:
+        if (self.audit != "merged" and self.supervisor and self.decider and not turn.asked
+                and not (turn.personal and turn.hold)):
             self._separate(turn, self._consult(turn, text, context))
 
     async def _wake(self, turn, plain=False):
@@ -928,6 +963,8 @@ class Assist:
             return query
         context = dict(utterance_id=turn.uid if turn else None, latest=turn.text if turn else "",
                        conversation=[line for _, line in self.lines], profile=self.profile, user_name=self.user_name)
+        if turn and self._unchecked_call:
+            context["voice_reply"] = self._said(turn)
         return await self._transform("request_wrapper", query, context)
 
     async def _consult(self, turn, text, lines, promised=None):
@@ -946,7 +983,7 @@ class Assist:
             decision = Decision("delegate", text)
         await self._execute(turn, Consultation(decision, reason, text, promised, cut))
 
-    async def _handover(self, turn, after=None, granted=False, cut=False):
+    async def _handover(self, turn, after=None, granted=False):
         if self.turns.get(turn.uid) is not turn or (turn.asked and not after):
             return
         # While the model may not speak (speak "never" / "when_addressed"), nothing goes to the agent
@@ -958,9 +995,12 @@ class Assist:
         turn.asked = True
         turn.after = after
         condition = dict(unless_replied_after=after) if after else dict(unless_replied=True)
-        # A retry after a cut reply keeps the default lifetime. It must outlast
-        # a reply to the next utterance, and nothing retries it on expiry.
-        if turn.uid != self.current and not cut:
+        if turn.personal or self._unchecked_call:
+            # In a call every hand-over reaches the agent, a retry after a promise or a cut reply included:
+            # no reply covers it, and it keeps the default lifetime, which must outlast a reply to the next
+            # utterance. The answer is compared with the voice's reply before it is spoken.
+            condition = {}
+        elif turn.uid != self.current:
             condition["ttl_ms"] = 2000
         try:
             revision = turn.revision
@@ -985,7 +1025,8 @@ class Assist:
         kind = self._classify(turn, reply)
         if kind == "fabrication-risk":
             self._schedule_check(turn, reply, kind)
-        elif not transcript and self.promises and not turn.asked and kind in ("promise", "decline-or-deflect"):
+        elif (not transcript and self.promises and not turn.asked and not turn.personal and not turn.echo
+              and kind in ("promise", "decline-or-deflect")):  # A personal request is already with the agent.
             self._separate(turn, self._promise(turn, reply))
 
     async def _promise(self, turn, reply):
@@ -994,7 +1035,7 @@ class Assist:
             await self._consult(turn, turn.text or reply["text"], [], reply)
             return
         await asyncio.sleep(self.promise_delay)
-        if not self.muted and not turn.asked and turn.uid == self.current:
+        if not self.muted and not turn.asked and not turn.echo and turn.uid == self.current:
             await self._consult(turn, turn.text or reply["text"], [line for _, line in self.lines], reply)
 
     def _schedule_check(self, turn, reply, reason):
@@ -1034,7 +1075,7 @@ class Assist:
                 # The conditional command never ran. Retain the original query.
                 reason = kind if promise and reply["text"].strip() else reply["reason"]
                 self._decision(turn, "retry", reason if cut else "promise", turn.decision.query)
-                await self._handover(turn, rid, cut=cut)
+                await self._handover(turn, rid)
             elif self._unchecked_call:
                 self._decision(turn, "covered", "model_replied", turn.decision.query, reply_id=rid)
             elif turn.audit_context and turn.audited_reply != rid:
@@ -1096,6 +1137,31 @@ class Assist:
         self.log(dict(type="assist.early", utterance_id=turn.uid, query=text))
         return await self.agent(request)
 
+    @staticmethod
+    def _said(turn):
+        """What the voice model finished saying in reply to this utterance (results and injects are not kept)."""
+        texts = [reply["text"].strip() for reply in turn.replies.values() if reply["reason"] == "completed"]
+        return " ".join(text for text in texts if text)
+
+    async def _repeats(self, turn, cid, reply):
+        """In a call, withdraw an answer to our hand-over that the voice has already given."""
+        said = self._said(turn)
+        if not (said and self.decider and self._unchecked_call) or self.muted:
+            return False  # Nothing to compare: the result is not delayed.
+        # The question is the transcript and nothing else. Without one, or after a filler, a promise or
+        # a refusal, the answer is spoken without asking the decider.
+        abilities = self.profile.abilities if self.profile else ""
+        if await adds_to_reply(self.decider, turn.text, said, reply, self.supervisor_options, abilities=abilities):
+            return False
+        if not self._unchecked_call or self.muted:
+            return False
+        query = turn.decision.query if turn.decision else turn.text
+        self._decision(turn, "confirmed", "backend_agrees", query, call_id=cid)
+        self.lines.append((None, "[backend confirmed the model's answer]"))
+        # Abandon the call, so that the server neither waits for its result nor reports a timeout.
+        await self._send("sage.cancel", target=cid)
+        return True
+
     async def _respond(self, request, early, turn, wrapped):
         try:
             if not early and not wrapped and self.request_wrapper:
@@ -1103,12 +1169,14 @@ class Assist:
             reply = await (early or self.agent(request))
             if self.result_filter:
                 reply = await self._filter_result(reply)
-            self.observe_agent_answer(reply)
-            output = dict(reply=reply)
         except Exception as error:
             self.log(dict(type="assist.error", call_id=request.call_id, error=str(error)))
-            output = dict(error="The agent did not answer.")
-        await self._output(request.call_id, output)
+            await self._output(request.call_id, dict(error="The agent did not answer."))
+            return
+        if wrapped and await self._repeats(turn, request.call_id, reply):
+            return
+        self.observe_agent_answer(reply)
+        await self._output(request.call_id, dict(reply=reply))
 
     async def _output(self, cid, output):
         item = wire.output_item(cid, output)
@@ -1268,17 +1336,6 @@ class Assist:
                 return
             if self._hold(turn, result):
                 return
-            last = next(reversed(turn.replies.values()), None)
-            # A reply that ended while the user was still talking, such as a backchannel,
-            # answers nothing. The utterance itself closes about a second after the
-            # speech stops, by which time a short answer may already be finished.
-            early = bool(self._unchecked_call and last and not promised and turn.spoke is not None
-                         and last.get("last_seq", turn.spoke) < turn.spoke)
-            if self._unchecked_call and last and not promised and not early:
-                turn.decision = Decision("delegate", decision.query) if merged else decision
-                turn.asked = True
-                await self._covered_reply(turn, last)
-                return
             if promised or (merged and rid):
                 reply_id = promised["reply_id"] if promised else rid
                 if reply_id in turn.handled:
@@ -1292,7 +1349,7 @@ class Assist:
                 turn.asked = True
                 await self._covered_reply(turn, next(reversed(turn.replies.values())))
             else:
-                await self._handover(turn, next(reversed(turn.replies)) if promised or early else None)
+                await self._handover(turn, next(reversed(turn.replies)) if promised else None)
         elif kind == "leave" and not promised and turn.waiting_handover is None:
             turn.decision = decision
         elif kind == "say":
@@ -1346,10 +1403,11 @@ class Assist:
                 turn.waiting_handover = None
                 self._drop_say(turn, "dispatched")
         self.lines.append((None, f"[asked backend: {query}]"))
+        wrapped = turn and turn.handed_over and (event.get("sage") or {}).get("origin") == "handover"
+        self.calls[cid] = turn if wrapped else None  # answer_call compares the answer to a hand-over too
         if self.agent:
             form = turn.decision.form if turn and turn.decision else "short"
             early = turn.early if turn else None
-            wrapped = turn and turn.handed_over and (event.get("sage") or {}).get("origin") == "handover"
             request = Request(cid, query, uid, form, self._frames(turn), self.profile)
             if turn:
                 turn.early = None

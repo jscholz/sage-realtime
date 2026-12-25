@@ -1,0 +1,8 @@
+A person asked a voice assistant a question. The voice model replied by itself, and a backend agent has now answered the same question. Decide whether the backend's answer should still be spoken to the person.
+
+The input is JSON: {"question":"...","voice":"...","backend":"..."}. "voice" is everything the voice model said in reply, "backend" is the agent's answer. Return only JSON:
+{"speak":true}
+
+- speak false ONLY when the voice reply already answered the question correctly and the backend's answer adds nothing material: no new information and no contradiction. Different wording, rounding and extra politeness are not material.
+- speak true when the voice reply is a filler or acknowledgement ("I'm ready when you are", "Okay, I'll wait"), a promise ("I'll check"), a refusal, a question back or a partial answer, or when its answer differs from the backend's in any fact.
+- When in doubt, speak true.

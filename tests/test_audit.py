@@ -94,7 +94,7 @@ async def guards():
     await a.handle(dict(type="sage.reply_held", held_id="h", utterance_id="u"))
     await hear(a, "Helper, " + QUESTION)
     assert [c["type"] for c in a.link.sent] == ["response.create"]
-    a, events = await session(TimeoutError())
+    a, events = await session(TimeoutError(), checks=True)
     await hear(a, ASK)
     assert a.link.of("sage.handover")[0]["query"] == ASK
     assert any(e.get("error") == "TimeoutError" for e in events)
@@ -108,7 +108,7 @@ async def guards():
     assert [c["type"] for c in a.link.sent] == ["sage.handover", "response.create"]
     assert not a.auditor.snapshots
 
-    a, _ = await session(tool("lookup"), "leave")
+    a, _ = await session(tool("lookup"), "leave", personal_handover=False)
     await hear(a, ASK)
     hand, = a.link.of("sage.handover")
     await a.handle(dict(type="sage.command", id=hand["event_id"], status="covered",
@@ -116,7 +116,7 @@ async def guards():
     await a.handle(reply("Sure,"))
     await settle()
     retry = a.link.of("sage.handover")[1]
-    assert retry["unless_replied_after"] == "r" and retry["query"] == "lookup"
+    assert set(retry) == {"type", "event_id", "utterance_id", "query"} and retry["query"] == "lookup"
 
     # Inside the attention window the audit's judgment decides: "leave" (people talking to each other) grants nothing.
     a, _ = await session("leave", names=["Helper"])
@@ -140,11 +140,13 @@ async def races():
     assert a.link.of("sage.handover")[0]["unless_replied_after"] == "r"
     assert len(a.auditor.snapshots) == 2
 
+    # In a call the audit's hand-over is unconditional.
     a, _ = await session("leave", "leave")
     await hear(a)
     await a.handle(reply("Sure,"))
     await settle()
-    assert a.link.of("sage.handover")[0]["unless_replied_after"] == "r"
+    hand, = a.link.of("sage.handover")
+    assert set(hand) == {"type", "event_id", "utterance_id", "query"}
 
     for change in ("revision", "reply", "mute"):
         pending = asyncio.get_running_loop().create_future()

@@ -93,6 +93,7 @@ the playback delay. During the window the user cannot interrupt by voice.
 
 ## Rules that follow from call failures
 
-These are recorded in `sage_assist/README.md` with their evidence: one answer
-per question in calls (no after-the-fact check or correction), and a hand-over
-that goes ahead whenever the model's own reply did not finish.
+These are recorded in `sage_assist/README.md` with their evidence: no
+after-the-fact check or correction in calls, and a supervisor delegation that
+always reaches the backend, whose answer is spoken unless the voice already
+gave it.

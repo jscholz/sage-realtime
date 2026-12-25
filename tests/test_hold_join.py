@@ -5,7 +5,7 @@ from uuid import UUID
 
 from test_assist import Link, LLM, STT, settle
 from test_audit import Script, tool
-from test_one_answer import Rig
+from test_one_answer import PLAIN, Rig
 import sage_assist.assist as module
 from sage_assist import Assist, Transcript
 from sage_assist.wake import TRAILING, unfinished
@@ -55,6 +55,7 @@ def dropped(logs):
 
 async def calls():
     # The next utterance begins inside the window: one request, with the joined words, for the new utterance.
+    # Like every hand-over in a call it is plain: no reply covers it.
     r = Rig(("delegate", "delegate"), continuation_s=NEVER)
     first = await said(r)
     await r.hear(first, HALF)
@@ -62,7 +63,7 @@ async def calls():
     new = await said(r)
     assert new != first and not r.link.sent
     await r.hear(new, REST)
-    assert hands(r) == [(new, BOTH)] and r.link.of("sage.handover")[0]["unless_replied"]
+    assert hands(r) == [(new, BOTH)] and set(r.link.of("sage.handover")[0]) == PLAIN
     await r.finish()
     r.answered(new)
     assert r.decisions() == HOLD + [JOINED, ("delegate", "supervisor")]
@@ -102,7 +103,7 @@ async def calls():
         r.answered(first)
         assert r.decisions() == (HOLD if window else HOLD[:1]) and not r.a.turns[first].hold and not dropped(r.logs)
         sent.append([{k: v for k, v in c.items() if k != "event_id"} for c in r.link.of("sage.handover")])
-    assert sent[0] == sent[1] == [dict(type="sage.handover", utterance_id=first, query=HALF, unless_replied=True)]
+    assert sent[0] == sent[1] == [dict(type="sage.handover", utterance_id=first, query=HALF)]
 
     # A question or an exclamation is complete whatever its last word.
     for text in ("Can you tell me what the weather is?", "Look up the weather in Lisbon and!"):
@@ -147,7 +148,8 @@ async def calls():
     assert not r.a.turns[first].hold_timer
     await r.finish()
 
-    # The next utterance never gets a transcript: released after the bound, with the short lifetime of a late request.
+    # The next utterance never gets a transcript: released after the bound. In a call a late request keeps the
+    # default lifetime too: its answer must outlast a reply to the next utterance.
     r = Rig(continuation_s=NEVER)
     first = await said(r)
     await r.hear(first, HALF)
@@ -160,32 +162,42 @@ async def calls():
     await asyncio.sleep(.2)
     await settle()
     hand, = r.link.of("sage.handover")
-    assert (hand["utterance_id"], hand["query"], hand["ttl_ms"]) == (first, HALF, 2000)
+    assert (hand["utterance_id"], hand["query"]) == (first, HALF) and set(hand) == PLAIN
     await r.a.transcript(Transcript(new, REST))
     assert r.a.turns[new].text == REST and not [e for e in r.logs if e.get("decision") == "joined"]
     await r.finish()
 
 
 async def replies():
-    # A reply that completed, before or during the hold, stands: the request is covered and nothing is handed over.
+    # A reply that completed, before or during the hold, covers nothing in a call: the request goes out when the
+    # wait ends, and the agent's answer is spoken unless the comparison finds that the voice already gave it.
     for before in (True, False):
-        r = Rig(continuation_s=.05)
-        first = await said(r, quiet=0)
-        if not before:
-            await r.step()
-            await r.hear(first, HALF)
-        done = await r.step("speak", "It is sunny.", end_of_turn=True)
-        rid, = [e["reply_id"] for e in done if e["type"] == "sage.reply.done"]
-        if before:
-            await r.step()
-            await r.hear(first, HALF)
-        assert r.decisions() == HOLD
-        await asyncio.sleep(.2)
-        await r.finish()
-        assert not r.link.sent and not r.requests
-        assert r.decisions() == HOLD + [("covered", "model_replied")]
-        assert [e["reply_id"] for e in r.logs if e.get("decision") == "covered"] == [rid]
-        r.quiet()
+        for adds in (True, False):
+            r = Rig(continuation_s=.05, speak=adds)
+            first = await said(r, quiet=0)
+            if not before:
+                await r.step()
+                await r.hear(first, HALF)
+            await r.step("speak", "It is sunny.", end_of_turn=True)
+            if before:
+                await r.step()
+                await r.hear(first, HALF)
+            assert r.decisions() == HOLD and not r.link.sent
+            await asyncio.sleep(.2)
+            await r.flush()
+            hand, = r.link.of("sage.handover")
+            assert (hand["utterance_id"], hand["query"]) == (first, HALF) and set(hand) == PLAIN
+            await r.finish()
+            assert r.llm.compared == [dict(question=HALF, voice="It is sunny.", backend="Paris.")]
+            assert len(r.requests) == len(r.link.of("sage.handover")) == 1 and not dropped(r.logs)
+            if adds:
+                r.answered(first)
+                assert r.decisions() == HOLD
+            else:
+                call, = r.link.of("sage.cancel")
+                assert not r.link.of("conversation.item.create") and not [s for s in r.spoken if s[1] != "model"]
+                assert r.decisions() == HOLD + [("confirmed", "backend_agrees")]
+                assert [e["call_id"] for e in r.logs if e.get("decision") == "confirmed"] == [call["target"]]
 
     # A promise made during the hold ends it: the retry goes out now with the held words, and only once.
     r = Rig(("delegate", "delegate", "delegate"), continuation_s=.2, promise_delay=0)
@@ -195,15 +207,15 @@ async def replies():
     done = await r.step("speak", "Let me check.", end_of_turn=True)
     rid, = [e["reply_id"] for e in done if e["type"] == "sage.reply.done"]
     hand, = r.link.of("sage.handover")
-    assert (hand["utterance_id"], hand["query"], hand["unless_replied_after"]) == (first, HALF, rid)
+    assert (hand["utterance_id"], hand["query"]) == (first, HALF) and set(hand) == PLAIN and rid in r.a.turns[first].handled
     assert timer.cancelled() and not r.a.turns[first].hold and r.decisions() == HOLD + [("delegate", "promise")]
     await asyncio.sleep(.4)
     await r.finish()
     r.answered(first)
     assert len(r.link.of("sage.handover")) == 1 and not dropped(r.logs)
 
-    # The speaker goes on over the reply to the half sentence: the joined request is the only one, and it is
-    # conditional on a reply to the new utterance, not on the cut one.
+    # The speaker goes on over the reply to the half sentence: the joined request is the only one, and the cut
+    # reply is not retried.
     r = Rig(("delegate", "delegate"), continuation_s=NEVER, promise_delay=0)
     first = await said(r)
     await r.hear(first, HALF)
@@ -215,7 +227,7 @@ async def replies():
     assert new != first and not r.link.sent
     await r.hear(new, REST)
     hand, = r.link.of("sage.handover")
-    assert (hand["utterance_id"], hand["query"], hand.get("unless_replied")) == (new, BOTH, True)
+    assert (hand["utterance_id"], hand["query"]) == (new, BOTH) and set(hand) == PLAIN
     await r.finish()
     r.answered(new)
     assert not [d for d in r.decisions() if d[0] == "retry"]
@@ -346,17 +358,18 @@ async def ends():
     await settle()
     assert hands(a) == [("v", BOTH)] and [d[1] for d in decisions()] == ["delegate", "hold", "joined", "delegate"]
 
-    # A reply cut during the hold answers nothing: the release retries once, with the held words.
+    # A reply cut during the hold neither ends it nor covers the request: the release sends the held words,
+    # once. Nothing was covered, so there is nothing to retry.
     a, say, decisions, logs = await plain(continuation_s=.05)
     await say("u", HALF)
     await a.handle(cut_reply("It is"))
     await settle()
-    assert not a.link.sent
+    assert not a.link.sent and a.turns["u"].hold
     await asyncio.sleep(.15)
     await settle()
     hand, = a.link.of("sage.handover")
-    assert (hand["utterance_id"], hand["query"], hand["unless_replied_after"]) == ("u", HALF, "r")
-    assert decisions()[2:] == [("u", "retry", "interrupted")]
+    assert (hand["utterance_id"], hand["query"]) == ("u", HALF) and set(hand) == PLAIN
+    assert [d[1:] for d in decisions()] == HOLD and not dropped(logs)
 
     # The voice starts a promise at the pause and the user talks on over it. The cut promise does not
     # end the hold: the words that follow still join, and one request goes out for the whole sentence.
@@ -377,7 +390,9 @@ async def ends():
     await asyncio.sleep(.15)
     await settle()
     hand, = a.link.of("sage.handover")
-    assert (hand["utterance_id"], hand["query"], hand["unless_replied_after"]) == ("u", HALF, "r")
+    assert (hand["utterance_id"], hand["query"]) == ("u", HALF) and set(hand) == PLAIN and a.turns["u"].handled == {"r"}
+    assert [d[1:] for d in decisions()] == HOLD + [("delegate", "promise")] and not dropped(logs)
+
 
 async def kept():
     # A joined request was already judged to need the backend. If the supervisor's verdict on the
@@ -393,6 +408,115 @@ async def kept():
     a, say, decisions, logs = await plain(decisions=("leave",), continuation_s=NEVER)
     await say("u", BOTH)
     assert not a.link.of("sage.handover")
+
+
+MINE, WHEN = "What's on my calendar for", "tomorrow afternoon?"
+PERSONAL = [("delegate", "personal-request"), ("hold", "trailing_word")]
+
+
+async def personal():
+    # A request about the user's own data skips the supervisor, not the hold: half of it is no question either.
+    # The words that follow join it, and the whole question is handed over once, plain, without the supervisor.
+    r = Rig((), continuation_s=NEVER)
+    first = await said(r)
+    await r.hear(first, MINE)
+    assert not r.link.sent and r.decisions() == PERSONAL and r.a.turns[first].hold and not r.llm.contexts
+    new = await said(r)
+    await r.hear(new, WHEN)
+    hand, = r.link.of("sage.handover")
+    assert (hand["utterance_id"], hand["query"]) == (new, MINE + " " + WHEN) and set(hand) == PLAIN
+    await r.finish()
+    r.answered(new)
+    assert r.decisions() == PERSONAL + [JOINED, PERSONAL[0]] and not r.llm.contexts
+    assert r.a.turns[first].joined and not r.a.turns[first].handed_over and r.a.turns[new].personal
+
+    # Nobody continues: it goes out as it was when the wait ends. At zero, or ending on "?", at once as before.
+    for window, text in ((.05, MINE), (0, MINE), (NEVER, MINE + "?")):
+        r = Rig((), continuation_s=window)
+        first = await said(r)
+        await r.hear(first, text)
+        held = text == MINE and bool(window)
+        assert bool(r.link.sent) != held
+        await asyncio.sleep(.2 if held else 0)
+        await r.flush()
+        hand, = r.link.of("sage.handover")
+        assert (hand["utterance_id"], hand["query"]) == (first, text) and set(hand) == PLAIN
+        await r.finish()
+        r.answered(first)
+        assert r.decisions() == (PERSONAL if held else PERSONAL[:1]) and not r.llm.contexts and not dropped(r.logs)
+
+    # One hold, one join: joined words that are about the user's data go out at once, whatever their last word.
+    for half, source in ((MINE, PERSONAL), ("Look up the weather and", HOLD)):
+        r = Rig(("delegate",), continuation_s=NEVER)
+        first = await said(r)
+        await r.hear(first, half)
+        new = await said(r)
+        await r.hear(new, "what's on my calendar tomorrow and")
+        assert hands(r) == [(new, half + " what's on my calendar tomorrow and")] and not r.a.turns[new].hold_timer
+        assert r.decisions() == source + [JOINED, PERSONAL[0]] and len(r.llm.contexts) == (source is HOLD)
+        await r.finish()
+        r.answered(new)
+
+    # A promise the voice makes meanwhile does not end this hold, and is not retried: the request is on its way.
+    a, say, decisions, logs = await plain((), continuation_s=NEVER, promise_delay=0)
+    await say("u", MINE)
+    await a.handle(dict(cut_reply("Let me check."), reason="completed"))
+    await settle()
+    assert not a.link.sent and a.turns["u"].hold
+    await say("v", WHEN, start=6)
+    assert hands(a) == [("v", MINE + " " + WHEN)] and not a.decider.contexts
+    await a.aclose()
+
+    # A held request revised into one that is not about the user's data is the supervisor's again.
+    for verdict, sent, reasons in (("delegate", [("u", "What's on the calendar for")], []), ("leave", [], [("u", "superseded")])):
+        a, say, decisions, logs = await plain((verdict,), continuation_s=.05)
+        await say("u", MINE)
+        timer = a.turns["u"].hold_timer
+        await a.transcript(Transcript("u", "What's on the calendar for"))
+        await settle()
+        assert not a.link.sent and a.turns["u"].hold_timer is timer and not a.turns["u"].personal
+        await asyncio.sleep(.15)
+        await settle()
+        assert hands(a) == sent and dropped(logs) == reasons
+        assert [d[1:] for d in decisions()] == PERSONAL + [(verdict, "supervisor")]
+
+    # Outside the hold's scope (answer checks on, or the merged audit) nothing changes: see unchanged().
+
+
+async def once():
+    # One request, one hand-over, one answer. A request released as it was is never joined afterwards: the words
+    # that follow are a request of their own, and each agent call is answered once, for its own utterance.
+    r = Rig(("delegate", "delegate"), continuation_s=.05)
+    first = await said(r)
+    await r.hear(first, HALF)
+    await asyncio.sleep(.2)
+    await r.flush()
+    assert hands(r) == [(first, HALF)]
+    new = await said(r)
+    await r.hear(new, REST)
+    assert hands(r) == [(first, HALF), (new, REST)] and not [d for d in r.decisions() if d[0] == "joined"]
+    assert not r.a.turns[new].prefix and not r.a.turns[first].joined
+    await r.finish(8)
+    outputs = [c["item"]["call_id"] for c in r.link.of("conversation.item.create")]
+    assert [q.utterance_id for q in r.requests] == [first, new] and len(set(outputs)) == len(outputs) == 2
+    assert [s[:3] for s in r.spoken if s[1] != "model"] == [(first, "result", "completed"), (new, "result", "completed")]
+    r.quiet()
+
+    # After a join the held utterance has no request of its own left: neither the timer, nor a late revision,
+    # nor an expired or cut command can send its words, and the joined answer is delivered once.
+    r = Rig(("delegate", "delegate"), continuation_s=.05)
+    first = await said(r)
+    await r.hear(first, HALF)
+    timer = r.a.turns[first].hold_timer
+    new = await said(r)
+    await r.hear(new, REST)
+    assert timer.cancelled() and r.a.turns[first].asked and not r.a.turns[first].handed_over
+    await asyncio.sleep(.2)
+    await r.hear(first, HALF + " then")
+    await r.flush()
+    assert hands(r) == [(new, BOTH)] and not dropped(r.logs)
+    await r.finish()
+    r.answered(new)
 
 
 NAME = "Robin"
@@ -458,7 +582,7 @@ async def unchanged():
 
 def test_hold_join():
     table()
-    for scenario in (calls, replies, ends, kept, unchanged):
+    for scenario in (calls, replies, ends, kept, personal, once, unchanged):
         asyncio.run(scenario())
 
 

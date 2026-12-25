@@ -425,9 +425,10 @@ async def failures():
         for event in speech():
             await assist.handle(event)
         await settle()
-        for _ in range(2 if status == "expired" else 1):
+        # A call sends an expired hand-over again twice at most: three attempts in all.
+        for _ in range(3 if status == "expired" else 1):
             await assist.handle(dict(type="sage.command", id=link.sent[-1]["event_id"], status=status))
-        assert len(link.sent) == (2 if status == "expired" else 1)
+        assert len(link.sent) == (3 if status == "expired" else 1)
         assert assist.turns["u"].asked == (status in ("applied", "covered"))
         if not assist.turns["u"].asked:
             assert log[-1]["type"] == "assist.handover_failed"
@@ -442,7 +443,7 @@ async def failures():
                  source=dict(kind="model"), text="Let me check.")
     link = Link(speech() + [reply])
     await Assist(link, decider=llm, promise_delay=0).run()
-    assert llm.contexts[0]["latest"] == reply["text"] and link.sent[0]["unless_replied_after"] == "r"
+    assert llm.contexts[0]["latest"] == reply["text"] and set(link.sent[0]) == {"type", "event_id", "utterance_id", "query"}
 
     stopped = asyncio.Event()
 
@@ -521,9 +522,12 @@ async def streaming():
     await assist.handle(dict(speech()[0], source="text"))
     await assist.handle(speech("v")[0])
     await settle()
-    assert llm.contexts[0]["latest"] == QUESTION and link.sent[-1]["ttl_ms"] == 2000
+    # In a call a late delegation keeps the default lifetime, and no reply covers it.
+    assert llm.contexts[0]["latest"] == QUESTION
+    assert set(link.sent[-1]) == {"type", "event_id", "utterance_id", "query"}
+    # In a call an expired hand-over is sent again, also when its utterance is no longer the current one.
     await assist.handle(dict(type="sage.command", id=link.sent[-1]["event_id"], status="expired"))
-    assert len(link.of("sage.handover")) == 1
+    assert len(link.of("sage.handover")) == 2 and link.sent[-1]["utterance_id"] == "u"
     for i in range(300):
         await assist.handle(speech(str(i))[0])
     assert len(assist.turns) <= 256 and "u" not in assist.turns

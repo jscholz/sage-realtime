@@ -48,18 +48,19 @@ async def policy():
         assert classify_reply(text) == reason
         decisions = []
         link = Link(speech() + [reply(text)])
-        await Assist(link, STT(ASK), LLM(), promise_delay=0, on_decision=decisions.append).run()
-        assert link.sent[0]["unless_replied_after"] == "r" and link.sent[0]["query"] == ASK
+        await Assist(link, STT(ASK), LLM(), promise_delay=0, personal_handover=False, on_decision=decisions.append).run()
+        # In a call the retry is unconditional: a later filler must not cancel the promise.
+        assert set(link.sent[0]) == {"type", "event_id", "utterance_id", "query"} and link.sent[0]["query"] == ASK
         assert decisions[-1]["reason"] == reason
         link = Link()
-        assist = Assist(link, STT(ASK), LLM(), promise_delay=0)
+        assist = Assist(link, STT(ASK), LLM(), promise_delay=0, personal_handover=False)
         for event in speech():
             await assist.handle(event)
         await settle()
         await assist.handle(reply(text))
         await assist.handle(reply("Anyway, what else?", "later"))
         await settle()
-        assert link.sent[0]["unless_replied_after"] == "later"
+        assert set(link.sent[0]) == {"type", "event_id", "utterance_id", "query"} and len(link.sent) == 1
         await assist.handle(reply("Still talking.", "last"))
         await assist.handle(dict(type="sage.command", id=link.sent[0]["event_id"], status="covered",
                                  reason="model_replied", reply_id="last"))
@@ -131,7 +132,7 @@ async def interrupted():
                              reason="model_replied", reply_id="r"))
     await settle()
     _, retry = link.of("sage.handover")
-    assert retry["unless_replied_after"] == "r" and retry["query"] == question
+    assert set(retry) == {"type", "event_id", "utterance_id", "query"} and retry["query"] == question
 
     for profile in (None, Profile(agent={"name": "assistant"})):
         system = prompt(SUPERVISOR, profile)

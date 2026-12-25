@@ -47,8 +47,9 @@ async def exercise(name, *, mode=None, **settings):
     if mode:
         case["acoustics"]["mode"] = mode
     meeting = name == "meeting_handover"
+    late = name == "call_delegate_after_reply"
     if not meeting:
-        case["seconds"] = 10
+        case["seconds"] = 14 if late else 10
     if name == "converging":
         case["restart_at"] = 7.5
     steps = [Second() for _ in range(case["seconds"])]
@@ -57,6 +58,11 @@ async def exercise(name, *, mode=None, **settings):
             i = line["at"]
             steps[i] = Second(user_speaking=True, plain_ms=700)
             steps[i+1] = Second("speak", "Held", end_of_turn=True)
+    elif late:
+        # The voice completes its own reply two seconds before the transcript, and so before the delegation.
+        case["agent"]["delay"] = 3
+        steps[1] = Second(user_speaking=True, plain_ms=700)
+        steps[2] = Second("speak", "They do things.", end_of_turn=True, audio=np.full(4800, .1))
     elif name in ("double_talk_barge", "late_barge"):
         case["lines"][0]["wav"] = str(Path(__file__).parent / "live/ask_bread.wav")
         case["lines"][0]["level"] = .08
@@ -69,8 +75,10 @@ async def exercise(name, *, mode=None, **settings):
             steps[i+2] = Second("speak", "Answer", end_of_turn=True, audio=np.full(4800, .1))
 
     async def client(url):
-        transport = SageRealtimeTransport(url)
+        transport = SageRealtimeTransport(url, active_assist=bool(case.get("active_assist")))
         result = await run(case, transport, tts=TestTone())
+        if late:
+            result["compared"] = transport.decider.compared
         if name == "converging":
             assert any(e["status"] == "applied" for e in transport.link.outcomes.values())
         return result
@@ -184,10 +192,11 @@ class Bench(unittest.TestCase):
                     exercise("followup_attention"), exercise("converging"),
                     exercise("converging", echo_warmup_ms=0),
                     exercise("converging", mode="decorrelated", echo_warmup_ms=0),
-                    exercise("converging", mode="decorrelated"), exercise("late_barge"))
+                    exercise("converging", mode="decorrelated"), exercise("late_barge"),
+                    exercise("call_delegate_after_reply"))
 
         (cls.echo, cls.barge, cls.meeting, cls.attention, cls.converging, cls.unprotected,
-         cls.unprotected_decorrelated, cls.decorrelated, cls.late) = asyncio.run(replay())
+         cls.unprotected_decorrelated, cls.decorrelated, cls.late, cls.after_reply) = asyncio.run(replay())
 
     def test_passive_always_counts(self):
         for metrics in (self.echo, self.barge):
@@ -240,6 +249,26 @@ class Bench(unittest.TestCase):
         self.assertEqual(delegate["query"], delegate["utterance"])
         self.assertIn(delegate["latency"], self.meeting["decision_latency"])
         self.assertEqual(len(self.meeting["handover_to_spoken"]), 1)
+
+    def test_delegate_after_reply(self):
+        # The voice had finished its own reply. The delegation still reaches the agent, and its
+        # answer is spoken after one comparison with that reply.
+        case, m = load("call_delegate_after_reply"), self.after_reply
+        self.assertEqual(failures(m, case["expect"]), [])
+        self.assertEqual((m["handovers"], m["replies"]), (1, 2))
+        delegate, = (d for d in m["decisions"] if d["decision"] == "delegate")
+        self.assertEqual((delegate["reason"], delegate["query"]), ("supervisor", case["lines"][0]["text"]))
+        self.assertEqual(m["compared"], [dict(question=delegate["query"], voice="They do things.",
+                                              backend=case["agent"]["answer"])])
+        self.assertFalse([d for d in m["decisions"] if d["decision"] in ("covered", "retry", "confirmed")])
+
+    def test_scripted_comparison(self):
+        async def speak(voice, backend):
+            note = json.dumps(dict(question="Q", voice=voice, backend=backend))
+            return json.loads((await ScriptedDecider([]).complete([dict(role="user", content=note)])).text)
+
+        self.assertEqual(asyncio.run(speak("Okay.", "Noon.")), dict(speak=True))
+        self.assertEqual(asyncio.run(speak("Noon.", "Noon.")), dict(speak=False))
 
     def test_handover_spoken(self):
         self.assertEqual(failures(self.meeting, load("meeting_handover")["expect"]), [])
