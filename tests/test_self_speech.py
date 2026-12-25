@@ -223,9 +223,21 @@ async def integration():
                 await assist._listen(assist.turns["u"], None, None)
             assert (logs[-1].get("reason") == "self_speech") == drop, logs
             assert assist.turns["u"].text == ("" if drop else TEXT)
+            # An utterance that was only the agent's own echo asked nothing. A promise the voice
+            # makes to it ("I'll check that") is not honoured with a hand-over.
+            assert assist.turns["u"].echo == drop
+            if drop:
+                sent = link.send.await_count
+                promise = dict(type="sage.reply.done", reply_id="p", utterance_id="u", reason="completed",
+                               source=dict(kind="model"), text="I'll check that for you.")
+                assist.promise_delay = 0
+                await assist.handle(promise)
+                await asyncio.sleep(.02)
+                assert link.send.await_count == sent, link.send.await_args_list[sent:]
             if drop:
                 await assist.transcript(Transcript("u", "Check the weather Wait,  please!"))
                 assert assist.turns["u"].text == "Wait,  please!"
+                assert not assist.turns["u"].echo
                 stripped = [event for event in logs if event["type"] == "assist.stripped"]
                 assert [event["text"] for event in stripped] == ["Check the weather"]
 

@@ -54,6 +54,7 @@ class Turn:
     handled: set[str] = field(default_factory=set)
     handed_over: bool = False
     personal: bool = False          # call: handed over on the transcript, whatever the voice says
+    echo: bool = False              # its only transcript was the agent's own speech
     pending_call: str | None = None
     handover_id: str | None = None
     early: asyncio.Task | None = None
@@ -727,9 +728,11 @@ class Assist:
             if not text:
                 turn.text = ""
                 self.log(dict(type="assist.dropped", utterance_id=uid, text=transcript.text, reason="self_speech"))
+                turn.echo = True  # The agent's own echo asked nothing: no promise made to it is honoured.
                 return
         if text == turn.text:
             return
+        turn.echo = False
         if not text or (self.voice_filter and turn.voice_ms is not None and not plausible_transcript(text, turn.voice_ms)):
             turn.text = ""
             self.log(dict(type="assist.dropped", utterance_id=uid, text=text, voice_ms=turn.voice_ms))
@@ -933,7 +936,8 @@ class Assist:
         kind = self._classify(turn, reply)
         if kind == "fabrication-risk":
             self._schedule_check(turn, reply, kind)
-        elif not transcript and self.promises and not turn.asked and kind in ("promise", "decline-or-deflect"):
+        elif (not transcript and self.promises and not turn.asked and not turn.personal and not turn.echo
+              and kind in ("promise", "decline-or-deflect")):  # A personal request is already with the agent.
             self._separate(turn, self._promise(turn, reply))
 
     async def _promise(self, turn, reply):
@@ -942,7 +946,7 @@ class Assist:
             await self._consult(turn, turn.text or reply["text"], [], reply)
             return
         await asyncio.sleep(self.promise_delay)
-        if not self.muted and not turn.asked and turn.uid == self.current:
+        if not self.muted and not turn.asked and not turn.echo and turn.uid == self.current:
             await self._consult(turn, turn.text or reply["text"], [line for _, line in self.lines], reply)
 
     def _schedule_check(self, turn, reply, reason):
