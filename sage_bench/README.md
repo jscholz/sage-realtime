@@ -28,7 +28,7 @@ near-end speech and noise remain. Pauses do not count. Optional top-level
 at the first 100 ms block boundary at or after 7.5 seconds of scenario time.
 The `double_talk_barge` scenario sets `input.echo_warmup_ms` to zero so its
 early voice interruption still tests barge-in. Use `--scenario late_barge`
-to test an interruption four seconds into playback with default warm-up.
+to test an interruption five seconds into playback with default warm-up.
 Set `acoustics.mode` to `decorrelated` in a converging scenario to simulate
 low-coherence leakage. The residual flips polarity randomly every 20 ms,
 preserving its power until convergence.
@@ -82,7 +82,7 @@ Copy a JSON file to customize it. All times are seconds except `jitter_ms`.
 | Name | Exercise |
 | --- | --- |
 | converging | Leak the first three seconds of played audio through the simulated room, then remove the leak. |
-| late_barge | Interrupt four seconds into playback after the canceller converges. |
+| late_barge | Interrupt five seconds into playback, after the default warm-up and the canceller have settled. |
 | echo_only | Inject a long answer three seconds in and listen for false cuts. |
 | double_talk_barge | Start speaking two seconds into playout. |
 | meeting_handover | Grant on wake, delegate, then speak three unrelated lines during the 24 s wait. The result should be spoken on arrival. |

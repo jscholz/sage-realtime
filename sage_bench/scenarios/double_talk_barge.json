@@ -3,13 +3,14 @@
   "settings": {
     "speak": "always",
     "input": {
-      "echo": "cancelled", "echo_warmup_ms": 0
+      "echo": "cancelled",
+      "echo_warmup_ms": 0
     },
     "interrupt_response": true
   },
   "lines": [
     {
-      "after_start": 2,
+      "after_start": 1,
       "text": "Tell me about ancient Rome."
     }
   ],

@@ -76,7 +76,7 @@ async def exercise(name, *, mode=None, **settings):
         return result
 
     return await session(steps, client, detect=name in ("converging", "late_barge"),
-                         reply_seconds=7 if name == "late_barge" else 4)
+                         reply_seconds=10 if name == "late_barge" else 4)
 
 
 async def session(steps, client, socket_type=Socket, *, detect=False, reply_seconds=4):
