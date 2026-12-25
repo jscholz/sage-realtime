@@ -95,6 +95,9 @@ async def replay(cls, modes, options, case, mix):
 
     def log(event):
         # Record the mode in which Assist acted, for the invariants in classify().
+        if event["type"] == "assist.result":  # Newer than the baseline. The scripted answers are within the spoken budget.
+            assert not event["truncated"]
+            return
         logs.append(dict(event, speak=a.speak) if event["type"] in ("assist.command", "assist.check_started") else event)
 
     a = cls(link, decider=llm, agent=agent, clock=lambda: now, log=log,

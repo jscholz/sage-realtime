@@ -16,6 +16,7 @@ from .decider import Decider
 from .link import RealtimeLink, SageLink
 from .playback import valid_playback, wire_playback
 from .self_speech import SelfSpeechFilter
+from .shaping import shape
 from .profile import DEFAULT_USER_NAME, Profile
 from .supervisor import (CHECK, HANDOFF, Decision, adds_to_reply, check_question, check_verdict, classify_reply, consult,
                          consult_context, personal_request)
@@ -179,7 +180,8 @@ class Assist:
                  audit: str = "separate", auditor: dict | Decider | None = None,
                  voice_filter: bool = True, self_speech_filter: bool | None = None, camera: bool = False, promise_delay: float = 2,
                  supervisor_options: dict | None = None, check_options: dict | None = None,
-                 continuation_s: float = 2.0,
+                 continuation_s: float = 2.0, spoken_words: int = 90, long_spoken_words: int = 130,
+                 truncated_note: str = "",
                  rate: int = 24000, float32: bool = False, on_event=None, on_utterance=None,
                  clock: Callable[[], float] = monotonic, uuid_factory=uuid4, log: Callable[[dict], None] = lambda event: None):
         self.clock = clock
@@ -217,6 +219,7 @@ class Assist:
         self.early_handoff, self.voice_filter, self.camera = early_handoff and self.audit != "merged", voice_filter, camera
         self.promise_delay, self.continuation_s = promise_delay, continuation_s
         self._closed = False
+        self.spoken_words, self.long_spoken_words, self.truncated_note = spoken_words, long_spoken_words, truncated_note
         self.supervisor_options, self.check_options = supervisor_options, check_options
         if self.names and isinstance(link, RealtimeLink) and link.settings.get("speak") != "never":
             raise ValueError('Use Assist.connect(..., names=...) or connect with speak="never"')
@@ -370,14 +373,24 @@ class Assist:
             entry = self.calls[call_id] = self._start(self._settle(entry, call_id, text))
         if isinstance(entry, asyncio.Future):
             return await asyncio.shield(entry)
-        await self._output(call_id, dict(reply=text))
+        await self._output(call_id, dict(reply=self._shape(call_id, None, text)))
         return True
 
     async def _settle(self, turn, cid, text):
         if await self._repeats(turn, cid, text):
             return False
-        await self._output(cid, dict(reply=text))
+        form = turn.decision.form if turn.decision else "short"
+        await self._output(cid, dict(reply=self._shape(cid, turn.uid, text, form)))
         return True
+
+    def _shape(self, cid, uid, text, form="short"):
+        """What is said of an answer: a short answer in full, a long one up to a sentence end. The integrator
+        keeps the full text; the log says what was left out."""
+        spoken, remainder = shape(text, self.spoken_words and (self.long_spoken_words if form == "long" else self.spoken_words),
+                                  self.truncated_note)
+        self.log(dict(type="assist.result", call_id=cid, utterance_id=uid, spoken=spoken, remainder=remainder,
+                      truncated=bool(remainder)))
+        return spoken
 
     async def aclose(self) -> None:
         self._closed = True  # A decision still in flight must not arm a new hold.
@@ -1179,6 +1192,7 @@ class Assist:
             return
         if wrapped and await self._repeats(turn, request.call_id, reply):
             return
+        reply = self._shape(request.call_id, request.utterance_id, reply, request.form)
         self.observe_agent_answer(reply)
         await self._output(request.call_id, dict(reply=reply))
 

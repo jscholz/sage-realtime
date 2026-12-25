@@ -608,6 +608,32 @@ held one as `held_utterance_id`). A held request that is not sent logs
 or `superseded`. `assist.transcript` keeps the words of each utterance as
 spoken.
 
+## How much of an answer is spoken
+
+An agent's answer can be much longer than anyone wants to listen to, and
+very long unbroken speech degrades (see `docs/model-limits.md`). Assist
+therefore speaks a bounded part of each answer and tells the integrator
+what it left out. Hand it the whole answer.
+
+* `spoken_words=90`: the spoken part ends at a sentence end within this
+  many words. A short answer is unchanged.
+* If the answer closes with a question, that question is kept as the last
+  thing said, because the listener is expected to answer it.
+* `long_spoken_words=130` applies instead when the request asked for
+  something long (the supervisor's `form: "long"`, such as "read it to me").
+  The rest of such a text is not yet spoken in further parts.
+* `truncated_note=""`: a sentence said where text was left out, for example
+  a pointer to where the full answer can be read. None by default.
+* `spoken_words=0` switches all of this off.
+
+For every answer delivered, Assist logs `assist.result` with `call_id`,
+`utterance_id` (when known), `spoken`, `remainder` and `truncated`. The
+comparison with the voice's own reply (above) sees the full answer; the
+shaping happens after it. A single sentence longer than the budget is cut
+inside and ends with "…". The split is by punctuation and line ends, so an
+abbreviation such as "e.g." can end the spoken part. Run
+`python tests/test_result_shaping.py` for the rules.
+
 ## Offline tests
 
 Run `python tests/test_one_answer.py` for the incident and admission tests,
