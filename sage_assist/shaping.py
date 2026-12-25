@@ -3,6 +3,9 @@ import re
 
 _SENTENCE = re.compile(r"(?<=[.!?…])\s+|(?<=[.!?…][\"')\]])\s+|\s*\n+\s*")
 _QUESTION = re.compile(r"\?[\"')\]]*$")
+# The request itself can ask for a reading, whoever decided to hand it over.
+_READING = re.compile(r"\b(read\s+(me|us|it|this|that|them|out|aloud)\b|read\s+\S+(\s+\S+){0,5}?\s+(to\s+(me|us)|aloud|out\s+loud)\b|word[\s-]for[\s-]word|in\s+full\b|"
+                      r"the\s+(whole|entire|full)\s+\w+|tell\s+(me|us)\s+(a|the|another)\s+(story|tale|joke)|recite)", re.I)
 RESULT_CHARS = 700  # The server cuts a result or an inject at this length, wherever that falls.
 
 
@@ -37,3 +40,8 @@ def shape(text: str, words: int, note: str = "", *, closing: bool = True, chars:
     else:
         rest = parts[len(kept):]
     return " ".join(kept + tail), " ".join(rest)
+
+
+def wants_reading(request: str) -> bool:
+    """Whether the words of a request ask for a text to be read or told at length."""
+    return bool(_READING.search(request or ""))
