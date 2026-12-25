@@ -327,6 +327,23 @@ the effective state. A raw `sage.mute` receipt alone omits the switch value.
 The optional synchronous `log` callback sees decision dictionaries, commands,
 outcomes and errors. These can contain conversation text.
 
+## Timed transcripts and canceller warm-up
+
+If your own speech-to-text produces lines with times, let
+`sage_assist.observations.TranscriptMatcher(rate, overlap=True)` attach them to
+utterances. Give each line `start` and `end` in seconds of audio sent to the
+server (the clock of `client_samples`), feed the matcher every `sage.unit` and
+`sage.utterance` event, and submit what `observe()` returns.
+
+On a session that cancels its own echo, the server protects the first seconds
+of reply playback while the device canceller adapts (`echo_warmup_ms`). The
+model does not hear the microphone in those seconds, and each protected
+`sage.unit` has `evidence.warmup: true`. Your recogniser still hears the leaked
+reply. The matcher never attaches a line whose audio lies mostly in protected
+seconds. `matcher.warm(line)` tells you which pending lines to discard, and
+`matcher.dropped` lists the lines it refused, for your log. Do not show them as
+the listener's words.
+
 ## Answer checks in calls
 
 **Integrators need no changes.** With `speak="always"` and `checks` unset, the voice model

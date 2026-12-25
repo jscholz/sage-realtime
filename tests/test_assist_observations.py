@@ -356,6 +356,33 @@ class Observations(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(matcher.observe(start, lines), lines[1:2])
         self.assertEqual(matcher.observe(end, lines[2:]), lines[2:])
 
+    def test_warmup_lines(self):
+        # Seconds 0-3 were reply playback while a client canceller warmed up.
+        for overlap in (True, False):
+            matcher = TranscriptMatcher(RATE, overlap=overlap)
+            leak = dict(start=.2, end=2.6, text="the agent's own words")
+            tail = dict(start=2.8, end=4.9, text="mostly the listener")
+            user = dict(start=4.2, end=5.5, text="hello")
+            lines = [leak, tail, user]
+            units = [dict(type="sage.unit", client_samples=[i*RATE, (i+1)*RATE], evidence=dict(warmup=i < 3))
+                     for i in range(4)]
+            for unit in units:
+                for projected in project_events(unit):
+                    self.assertEqual(projected.get("warmup", False), unit["evidence"]["warmup"])
+                self.assertEqual(matcher.observe(unit, lines), [])
+            self.assertEqual([matcher.warm(line) for line in lines], [True, False, False])
+            start = dict(type="utterance_start", client_samples=[4*RATE, 5*RATE])
+            end = dict(type="utterance_end", client_samples=[6*RATE, 7*RATE])
+            matched = matcher.observe(start, lines) + matcher.observe(end, lines)
+            self.assertNotIn(leak, matched)
+            self.assertIn(user, matched)
+            if overlap:
+                self.assertEqual(matcher.dropped, [leak])
+        # A session with no warm-up marks never drops anything.
+        plain = TranscriptMatcher(RATE, overlap=True)
+        plain.observe(dict(type="sage.unit", client_samples=[0, RATE], evidence=dict(warmup=False)), [])
+        self.assertFalse(plain.warm(dict(start=0, end=1)))
+
     def test_capture_clock(self):
         lines = [dict(start=i, end=i+1, text=str(i)) for i in range(3)]
         events = [
