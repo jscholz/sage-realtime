@@ -43,6 +43,13 @@ By default, `speak_admitted` is true: once a result or inject has been admitted 
 talking, the next free second is a reply, so the model cannot take a result and stay silent. Set it to
 false to leave that choice to the model.
 
+A detected utterance makes a reply owed only once it has held `reply_min_speech_ms` (250) of speech at a
+level of at least `reply_min_rms` (0.005). In the second after the model's own playback, the level must
+reach `barge_rms`, as an interruption must. A click, a breath or the tail of the model's own voice then
+opens an utterance for transcripts and supervision but does not make the model speak. Measured on three
+real calls: the four spurious utterances held 64 to 416 ms at 0.002 to 0.014, the weakest real one 616 ms
+at 0.03.
+
 ## Startup silence
 
 `prime_silence_units` is a nonnegative integer process setting. It defaults to
