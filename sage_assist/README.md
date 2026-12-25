@@ -451,9 +451,11 @@ The limits:
   `continuation_s` later.
 * If the voice answers during the wait, that answer stands and nothing is
   handed over.
-* After a join or a revision, the supervisor's verdict on the fuller words
-  decides. If it says the whole sentence needs no hand-over, none is sent,
-  even when the voice had started a promise that the speaker cut.
+* A joined request is always handed over. If the supervisor's verdict on
+  the whole sentence is not a hand-over, the joined words go to the backend
+  as they are (`delegate`, reason `joined`), because the first half was
+  already judged to need it. After a revision without a join, the
+  supervisor's verdict on the fuller words decides.
 * The wait starts at the supervisor's decision, not at the pause. If the
   next utterance has already begun by then and has no words yet, the
   request still joins it, and waits up to 8 seconds for those words. A

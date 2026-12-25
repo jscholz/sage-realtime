@@ -1226,6 +1226,10 @@ class Assist:
             if not self._consult_current(turn, result):
                 return
             decision, reason, promised = result.decision, result.reason, result.promised
+            if turn.prefix and decision.decision in ("leave", "answer") and not promised:
+                # The first half was already judged to need the backend. A joined
+                # request never ends with nobody answering.
+                decision, reason = Decision("delegate", turn.text), "joined"
 
         kind = decision.decision
         if merged and self._unchecked_call and kind == "say":

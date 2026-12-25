@@ -379,6 +379,22 @@ async def ends():
     hand, = a.link.of("sage.handover")
     assert (hand["utterance_id"], hand["query"], hand["unless_replied_after"]) == ("u", HALF, "r")
 
+async def kept():
+    # A joined request was already judged to need the backend. If the supervisor's verdict on the
+    # whole sentence is not a hand-over, the joined words are handed over anyway: never silence.
+    for verdict in ("leave", "answer"):
+        a, say, decisions, logs = await plain(decisions=("delegate", verdict), continuation_s=NEVER)
+        await say("u", HALF)
+        await say("v", REST, start=6)
+        hand, = a.link.of("sage.handover")
+        assert (hand["utterance_id"], hand["query"]) == ("v", BOTH)
+        assert ("v", "delegate", "joined") in decisions()
+    # A request that was never held follows the supervisor as before.
+    a, say, decisions, logs = await plain(decisions=("leave",), continuation_s=NEVER)
+    await say("u", BOTH)
+    assert not a.link.of("sage.handover")
+
+
 NAME = "Robin"
 ASKED = f"Hey {NAME}, look up the weather in Lisbon and"
 OWN = f"{NAME}, can you check my calendar for Friday and"
@@ -442,7 +458,7 @@ async def unchanged():
 
 def test_hold_join():
     table()
-    for scenario in (calls, replies, ends, unchanged):
+    for scenario in (calls, replies, ends, kept, unchanged):
         asyncio.run(scenario())
 
 
