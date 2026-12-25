@@ -74,6 +74,24 @@ class PromptedReplies(unittest.TestCase):
         self.assertEqual((unit.released, unit.action, unit.forced), (["inject:open"], "speak", "reply"))
         self.assertEqual(self.step("speak").forced, "listen")  # Spoken once, then nothing is owed.
 
+    def test_results_wait_for_the_first_real_input(self):
+        # A client that is still connecting gets filler seconds. A result queued then (an opening
+        # line sent at connect) is not admitted until real input has arrived.
+        d = self.dialogue
+        d.permit = "always"
+        d.ready.append(engine.ReadyResult("inject:open", "greet", "Hey, what's up?"))
+        for _ in range(2):
+            d.step(self.samples, filler=True)
+            self.session.thinker.inject_g.assert_not_called()
+            self.assertEqual(len(d.ready), 1)
+        d.step(self.samples)
+        self.session.thinker.inject_g.assert_called_once()
+        self.assertFalse(d.ready)
+        # Later filler seconds, when a client pauses its stream, admit as usual.
+        d.ready.append(engine.ReadyResult("call", "question", "answer"))
+        d.step(self.samples, filler=True)
+        self.assertEqual(self.session.thinker.inject_g.call_count, 2)
+
     def test_model_may_decline_when_disabled(self):
         self.session.policy = self.session.policy.model_copy(update=dict(speak_admitted=False))
         result = engine.ReadyResult("call", "question", "answer")

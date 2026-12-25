@@ -68,6 +68,7 @@ class Dialogue:
         self.utterance_id = None
         self.speaking = False
         self.input_seq = 0
+        self.live = False  # real input (audio or text) has arrived; before it, seconds are filler
         self.reply = None
         self.latest = {}          # utterance id -> most recent reply, including one in progress
         self.reply_order = {}
@@ -577,7 +578,8 @@ class Dialogue:
                 self.granted = False
             out.append(dict(type="request", task_id=task_id, query=unit.query, by="supervisor" if w else "model", sage=meta))
 
-    def step_g(self, samples: np.ndarray, *, frames=(), text: str | None = None, seq=None, levels=None, waited: float = 0.0, hold: bool = False):
+    def step_g(self, samples: np.ndarray, *, frames=(), text: str | None = None, seq=None, levels=None, waited: float = 0.0, hold: bool = False,
+               filler: bool = False):
         """One second in -> messages out, in sending order. An "audio" message
         carries its samples under "samples" (float32, 24 kHz); a "request"
         message asks the caller to query the backend."""
@@ -603,7 +605,11 @@ class Dialogue:
         if blocked or not allowed:
             self.park()
         results = []
-        if not blocked and self.queued() <= self.result_playback_slack:
+        # Before the first real input the client is still connecting: the server has not yet seeded
+        # the profile and history or warmed the model up. A result admitted in such a filler second
+        # (an opening line sent at connect) would be spoken across that set-up and lose its end.
+        self.live = self.live or not filler
+        if not blocked and self.live and self.queued() <= self.result_playback_slack:
             waiting, self.ready = self.ready, []
             for result in waiting:
                 key = result.task_id
