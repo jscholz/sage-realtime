@@ -22,7 +22,10 @@ def project_events(event):
                 if source["kind"] == "result":
                     yield dict(type="result", reply_id=event["reply_id"], call_id=source["id"])
         if event.get("client_samples"):
-            yield dict(type="unit", client_samples=event["client_samples"])
+            unit = dict(type="unit", client_samples=event["client_samples"])
+            if (event.get("evidence") or {}).get("warmup"):
+                unit["warmup"] = True
+            yield unit
     elif kind == wire.SAGE_UTTERANCE:
         yield dict(event, type="utterance_end" if "ended_seq" in event else "utterance_start")
     elif kind == wire.ERROR:
@@ -36,8 +39,18 @@ _KINDS = {wire.SAGE_REPLY_DONE: "done", wire.SAGE_REPLY_HELD: "held", wire.SAGE_
 
 
 class TranscriptMatcher:
-    """Match line midpoints at utterance end, or overlaps at both boundaries."""
+    """Match line midpoints at utterance end, or overlaps at both boundaries.
+
+    Seconds the server protected while a client canceller warmed up are reply
+    playback, not the listener. A line that lies mostly inside them is never
+    matched. `warm(line)` tells an integrator which pending lines to discard,
+    and `dropped` collects the ones this matcher refused.
+    """
+    WARM_SPANS = 120  # protected seconds remembered
+
     def __init__(self, rate=24000, *, replay=False, overlap=False):
+        self.protected = []
+        self.dropped = []
         self.overlap = overlap
         self.replay = replay
         self.rate = rate
@@ -49,6 +62,8 @@ class TranscriptMatcher:
         span = event.get("client_samples")
         if kind in (wire.SAGE_UNIT, "unit") and span:
             self.consumed = span[1]
+            if event.get("warmup") or (event.get("evidence") or {}).get("warmup"):
+                self.protected = (self.protected + [tuple(span)])[-self.WARM_SPANS:]
         if kind not in (wire.SAGE_UTTERANCE, "utterance_start", "utterance_end"):
             return []
         boundary = span[0] if span else self.consumed
@@ -72,6 +87,10 @@ class TranscriptMatcher:
 
         if self.overlap:
             def overlaps(line):
+                if self.warm(line):
+                    if line not in self.dropped:
+                        self.dropped.append(line)
+                    return False
                 start, end = line["start"] * self.rate, line["end"] * self.rate
                 # The end event reports the first non-speaking unit. A clip
                 # starting there and continuing into the next unit has no
@@ -85,7 +104,13 @@ class TranscriptMatcher:
         def midpoint(line):
             return (line["start"] + line["end"]) * self.rate / 2
 
-        matched = (line for line in lines if self.start <= midpoint(line) < boundary)
+        matched = (line for line in lines if self.start <= midpoint(line) < boundary and not self.warm(line))
         if self.replay:
             return sorted(matched, key=lambda line: (midpoint(line), line["text"]))
         return sorted(matched, key=midpoint)
+
+    def warm(self, line) -> bool:
+        """Whether at least half of a line's audio fell in warm-up seconds."""
+        start, end = line["start"] * self.rate, line["end"] * self.rate
+        inside = sum(max(0, min(end, b) - max(start, a)) for a, b in self.protected)
+        return inside > 0 and inside >= (end - start) / 2
