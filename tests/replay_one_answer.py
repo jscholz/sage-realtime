@@ -421,4 +421,5 @@ async def main(ref):
 
 
 if __name__ == "__main__":
+    # The baseline is the last commit before the one-answer rule.
     asyncio.run(main(sys.argv[1] if len(sys.argv) > 1 else "176de30"))

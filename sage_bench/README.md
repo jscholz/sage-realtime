@@ -88,6 +88,8 @@ Copy a JSON file to customize it. All times are seconds except `jitter_ms`.
 | meeting_handover | Grant on wake, delegate, then speak three unrelated lines during the 24 s wait. The result should be spoken on arrival. |
 | followup_attention | Address the assistant once and ask again inside the attention window. |
 | call_always | Ask two questions with unrestricted speech. |
+| call_handover | Ask something only the backend knows in a call. Its answer must be spoken once. |
+| call_cut_handover | Interrupt the voice one second into its own reply to a request the supervisor delegates. The backend's answer must still be spoken. |
 
 - Each line has `text`. Supply a matching `wav` relative to the JSON file or
   synthesize the text locally before the session starts. The bench downmixes
@@ -105,7 +107,7 @@ Copy a JSON file to customize it. All times are seconds except `jitter_ms`.
   and `input.echo`. The transport keeps one client Assist for every speak mode,
   including `always`. In `always` it observes playback and transcripts
   without calling the decider, even with `--llm-url`. Use `--active-assist`
-  to enable supervision, promise handling and checks in this mode.
+  to enable supervision, promise handling and checks in this mode. A scenario can also set top-level `"active_assist": true`. Active supervision uses the library's defaults, so calls run without answer checks.
   Scripted checks return `CONFIRMED`. The transport emulates `when_addressed`
   using `never` plus the configured wake names. Native `when_addressed`
   requires hosted STT. At utterance start and end, the bench matches

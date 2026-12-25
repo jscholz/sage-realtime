@@ -1,0 +1,37 @@
+{
+  "seconds": 40,
+  "settings": {
+    "speak": "always",
+    "input": {
+      "echo": "cancelled",
+      "echo_warmup_ms": 0
+    },
+    "interrupt_response": true
+  },
+  "acoustics": {
+    "mode": "none",
+    "gain": 0.6,
+    "delay": 0,
+    "jitter_ms": 100
+  },
+  "active_assist": true,
+  "lines": [
+    {
+      "at": 1,
+      "text": "Can you tell me in detail what is on my calendar for next week?",
+      "decision": "delegate"
+    },
+    {
+      "after_start": 1,
+      "text": "Hold on a second."
+    }
+  ],
+  "agent": {
+    "answer": "Next week you have a dentist appointment on Thursday at half past two and a team lunch on Friday.",
+    "delay": 8
+  },
+  "expect": {
+    "false_interrupts_max": 0,
+    "handover_spoken_within_s": 25
+  }
+}

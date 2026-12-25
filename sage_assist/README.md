@@ -419,9 +419,11 @@ of these happens:
   voice): then it is dropped and logged.
 * The voice answers during the wait. A completed answer stands and
   nothing is handed over, as in [Answer checks in calls](#answer-checks-in-calls).
-  A promise (“Let me check.”) is retried as usual: the retry ends the hold
-  at once and carries the held words. A reply that was cut answers
-  nothing, so the held request follows it when the wait ends.
+  A promise (“Let me check.”) that finishes is retried as usual: the retry
+  ends the hold at once and carries the held words. A reply the user cut by
+  talking on, promise or not, answers nothing and does not end the hold: the
+  words that follow still join, and otherwise the held request follows it
+  when the wait ends.
 
 A request is held once and joined once. Words after a join, or after a
 hold that ended in any other way, are a request of their own. The next
