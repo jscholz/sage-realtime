@@ -48,14 +48,14 @@ def dismissed(text: str) -> bool:
 
 
 # English only. Words that rarely end a sentence: a transcript that stops on one was probably cut at a pause.
-TRAILING = frozenset(("and or but so because if when then that which um uh er hmm like well a an the my your this these those "
-                      "to of for in on at with about from by is are was can could would should will do does").split())
+# "?" and "!" end a sentence whatever its last word, so this depends on a recogniser that punctuates questions.
+TRAILING = frozenset("and or but because if when which um uh er hmm a an the my your to of for with about from by at is are".split())
 
 
 def unfinished(text: str) -> bool:
-    """True when the transcript, less trailing punctuation, ends on a TRAILING word (English only)."""
+    """True when the transcript ends on a TRAILING word, less closing punctuation other than "?" and "!"."""
     last = re.search(r"([a-z]+)[^a-z0-9]*$", text.lower())
-    return bool(last and last.group(1) in TRAILING)
+    return bool(last and last.group(1) in TRAILING and not text.rstrip().endswith(("?", "!")))
 
 
 GREETINGS = {"hey", "hi", "hello", "ok", "okay", "yo", "so", "oh", "and", "um", "uh", "right", "well"}

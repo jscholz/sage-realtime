@@ -77,11 +77,12 @@ class Turn:
     separate_ms: float | None = None
     shadow_tasks: set = field(default_factory=set)
     shadow_logged: set[str | None] = field(default_factory=set)
-    hold: tuple | None = None       # (result, decision) of a hand-over kept back at a mid-sentence pause
+    hold: "Consultation | None" = None  # a hand-over kept back at a mid-sentence pause
     hold_timer: asyncio.TimerHandle | None = None
-    holds_left: int = 2             # joins still allowed in a row; 0 once a held hand-over was released
+    held_once: bool = False         # this request was held or joined once: it is never held again
     joining: "Turn | None" = None   # the held turn this utterance may continue
     prefix: str = ""                # that turn's words, once joined
+    joined: bool = False            # this turn's words went to the utterance that continued it
 
 
 def reviewable(reply):
@@ -336,7 +337,6 @@ class Assist:
         if on:
             self._attention_turn = None
             self.muted = True
-            self._clear_holds()
         await self.link.send(dict(type="session.update", session=dict(sage=dict(mute=on))))
 
     async def playback(self, reply_id: str, played_ms: float, at_sample: int, queued_ms=None):
@@ -362,6 +362,7 @@ class Assist:
         await self._output(call_id, dict(reply=text))
 
     async def aclose(self) -> None:
+        self._clear_holds()
         await self.link.aclose()
 
     async def append(self, pcm: bytes) -> None:
@@ -493,8 +494,6 @@ class Assist:
             self.quiet = settings.get("quiet", self.quiet)
         previous = self.speak
         self.speak = settings.get("speak", self.speak)
-        if self.muted or self.quiet or previous != self.speak:
-            self._clear_holds()
         if self.muted or (previous != self.speak and self.speak != "always"):
             self._attention_turn = None
             for pending in self.turns.values():
@@ -541,7 +540,8 @@ class Assist:
                 turn = Turn(uid, event.get("started_seq"))
                 if prior and prior.hold:  # A held request waits for these words, within bounds.
                     turn.joining = prior
-                    self._hold_timer(prior, JOIN_WAIT)
+                    prior.hold_timer.cancel()
+                    prior.hold_timer = asyncio.get_running_loop().call_later(JOIN_WAIT, self._release_hold, prior)
                 if evicted := remember(self.turns, uid, turn):
                     self._drop_say(evicted, "evicted")
             if "ended_seq" in event:
@@ -702,7 +702,7 @@ class Assist:
         if previous:
             await asyncio.gather(previous, return_exceptions=True)
         transcript = await self.transcriber.transcribe(audio, utterance_id=turn.uid, hints=self.names)
-        text = (turn.text + " " + transcript.text).strip()
+        text = (turn.text[len(turn.prefix):] + " " + transcript.text).strip()
         await self.transcript(Transcript(turn.uid, text, transcript.confidence))
 
     async def _updates(self, source: ExternalTranscripts):
@@ -739,16 +739,13 @@ class Assist:
                 turn.text = ""
                 self.log(dict(type="assist.dropped", utterance_id=uid, text=transcript.text, reason="self_speech"))
                 return
-        if turn.prefix + text == turn.text:
+        if turn.joined or turn.prefix + text == turn.text:
             return
         if not text or (self.voice_filter and turn.voice_ms is not None and not plausible_transcript(text, turn.voice_ms)):
             turn.text = ""
             self.log(dict(type="assist.dropped", utterance_id=uid, text=text, voice_ms=turn.voice_ms))
             return
-        held = self._join(turn)
-        text = turn.prefix + text
-        if not unfinished(text):
-            self._unhold(turn)  # Revised to a whole sentence: the fresh decision is sent at once.
+        text = self._join(turn, text)
         if not turn.asked:
             turn.decision = turn.waiting_handover = None
         turn.revision += 1
@@ -769,8 +766,6 @@ class Assist:
                     break
         self.log(dict(type="assist.transcript", utterance_id=uid, text=text[len(turn.prefix):], voice_ms=turn.voice_ms,
                       started_seq=turn.start, ended_seq=turn.end))
-        if held:
-            self._decision(turn, "joined", "trailing_word", text, held_utterance_id=held.uid)
         if self.muted:
             return
         await self._wake(turn)
@@ -842,34 +837,27 @@ class Assist:
             turn.waiting_say = None
             self._log_say_drop(turn, rid, reason)
 
-    def _hold(self, turn, result, decision):
-        """Keep back a hand-over whose transcript stops mid-sentence. True when it is held."""
-        retry = getattr(result, "promised", None) or decision is not result.decision
-        if retry and turn.hold:
-            return True  # The release settles a promise made meanwhile.
-        if retry or not (self.continuation_s and turn.holds_left and unfinished(turn.text)):
-            self._unhold(turn)
+    def _hold(self, turn, result):
+        """Keep back a call's hand-over whose transcript stops mid-sentence, once. True when it is held."""
+        if (self.audit != "separate" or self.speak != "always" or not self.continuation_s or result.promised
+                or turn.held_once or not unfinished(turn.text)):
+            self._unhold(turn)  # A retry, like a revision to a whole sentence, ends the hold and goes out now.
             return False
         if not turn.hold:
-            late = turn.uid != self.current  # The next utterance began before this decision.
-            if late and (list(self.turns)[-2:] != [turn.uid, self.current] or self.turns[self.current].text):
-                return False
-            if late:
+            if late := turn.uid != self.current:  # The next utterance began before this decision: it can still join.
+                if list(self.turns)[-2:] != [turn.uid, self.current] or self.turns[self.current].text:
+                    return False
                 self.turns[self.current].joining = turn
-            self._decision(turn, "hold", "trailing_word", decision.query)
-            self._hold_timer(turn, JOIN_WAIT if late else self.continuation_s)
-        turn.hold = (result, decision)
+            self._decision(turn, "hold", "trailing_word", result.decision.query)
+            turn.hold_timer = asyncio.get_running_loop().call_later(JOIN_WAIT if late else self.continuation_s, self._release_hold, turn)
+        turn.hold = result
         return True
-
-    def _hold_timer(self, turn, seconds):
-        if turn.hold_timer:
-            turn.hold_timer.cancel()
-        turn.hold_timer = asyncio.get_running_loop().call_later(seconds, self._release_hold, turn)
 
     def _unhold(self, turn):
         if turn.hold_timer:
             turn.hold_timer.cancel()
         held, turn.hold, turn.hold_timer = turn.hold, None, None
+        turn.held_once |= bool(held)
         return held
 
     def _clear_holds(self):
@@ -877,19 +865,23 @@ class Assist:
             self._unhold(turn)
 
     def _release_hold(self, turn):
-        # Nobody continued the sentence: it was a complete request after all.
-        if held := self._unhold(turn):
-            turn.holds_left = 0
-            self._start(self._act(turn, *held))
+        # Nobody continued the sentence: it was a complete request after all, unless it is no longer wanted.
+        held = self._unhold(turn)
+        if self.quiet or not self._consult_current(turn, held):
+            reason = "muted" if self.muted else "quiet" if self.quiet else "superseded"
+            self.log(dict(type="assist.dropped", utterance_id=turn.uid, decision="hold", reason=reason))
+        else:
+            self._start(self._act(turn, held, held.decision))
 
-    def _join(self, turn):
-        """Adopt the words of a request held at a pause that this utterance continues."""
+    def _join(self, turn, text):
+        """Adopt the words of a request held at a pause that this utterance continues. Returns the whole request."""
         held, turn.joining = turn.joining, None
         if held and not held.asked and self._unhold(held):
-            held.asked = True  # Its words now belong to this utterance.
-            turn.prefix, turn.holds_left = held.text + " ", held.holds_left - 1
+            held.asked = held.joined = True  # Its words now belong to this utterance: never sent, never revised.
+            turn.prefix, turn.held_once = held.text + " ", True
             self.lines = deque((line for line in self.lines if line[0] != held.uid), maxlen=self.lines.maxlen)
-            return held
+            self._decision(turn, "joined", "trailing_word", turn.prefix + text, held_utterance_id=held.uid)
+        return turn.prefix + text
 
     async def _release_handover(self, turn):
         if turn.waiting_say:
@@ -1256,16 +1248,16 @@ class Assist:
             turn.decision = decision
             await self._wake(turn)
 
-        await self._act(turn, result, decision, hold=True)
+        await self._act(turn, result, decision)
 
-    async def _act(self, turn, result, decision, hold=False):
+    async def _act(self, turn, result, decision):
         """Carry out a decision. A held hand-over re-enters here when it is released."""
         kind, merged = decision.decision, isinstance(result, AuditResult)
         rid, revision, promised = (result.rid, result.revision, None) if merged else (None, None, result.promised)
         if kind in ("delegate", "tool"):
-            if (turn.asked or self.muted or turn.revision != revision) if merged else not self._consult_current(turn, result):
+            if not merged and not self._consult_current(turn, result):
                 return
-            if hold and self._hold(turn, result, decision):
+            if self._hold(turn, result):
                 return
             last = next(reversed(turn.replies.values()), None)
             # A reply that ended before the user finished, such as a backchannel, answers nothing.
@@ -1326,10 +1318,7 @@ class Assist:
             # instead of answering from its own head (the LLM decision arrives ~1-2 s after it starts talking).
             turn.decision = Decision("delegate", turn.text)
             self._decision(turn, "delegate", "personal-request", turn.text)
-            if self._hold(turn, Consultation(turn.decision, "personal-request", turn.text, None, None), turn.decision):
-                turn.granted, turn.granted_at = True, self.clock()  # Granted by us: the release need not wait.
-            else:
-                await self._handover(turn, granted=True)
+            await self._handover(turn, granted=True)
         # Without a held reply (the voice did not want to speak) a plain grant lets it answer at its next free second.
         await self._send("response.create", sage=dict(held_id=turn.held) if turn.held else {})
         await self._release_handover(turn)

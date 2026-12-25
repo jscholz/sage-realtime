@@ -325,18 +325,19 @@ def neutral(logs):
 HALF, REST = "Robin, look up the weather in Lisbon and", "tell me if it rains on Friday."
 
 
-def paused(case):
-    """The same case with the question cut at a pause and finished by the next utterance."""
-    return SimpleNamespace(**dict(vars(case), question=HALF, follow=REST, paused=1))
+def paused(case, follow=REST):
+    """The same case with the question cut at a pause and finished by the next utterance, or left as it is."""
+    return SimpleNamespace(**dict(vars(case), question=HALF, follow=follow, paused=1))
 
 
-def pauses(off, on, switched=False):
-    """Name the effect of the continuation window on one replay. Every difference starts with a hold."""
+def pauses(off, on, case, modes):
+    """Name the effect of the continuation window on one replay. Only a hold changes anything, and only a call
+    with the separate supervisor holds."""
     if off == on:
         return "same"
     decisions = [e for e in on[1] if e["type"] == "assist.decision"]
+    assert "always" in modes and case.audit == "separate"
     assert any(e["decision"] == "hold" and e["reason"] == "trailing_word" for e in decisions)
-    assert not on[2] or off[2]
     before, after = ([(c["utterance_id"], c["query"]) for c in run[0] if c["type"] == "sage.handover"] for run in (off, on))
     if joined := [e for e in decisions if e["decision"] == "joined"]:
         note, = joined
@@ -344,19 +345,29 @@ def pauses(off, on, switched=False):
         held = note["query"].removesuffix(" " + rest)
         # The half sentence is never sent on its own, and the next utterance asks for the joined words alone.
         assert (note["held_utterance_id"], note["utterance_id"]) == ("u", "v") and held != note["query"]
+        assert not on[2] or off[2]
         assert ("u", held) not in after and {q for uid, q in after if uid == "v"} <= {note["query"]}
         return f"joined: {len(before)} -> {len(after)} hand-overs"
-    if Counter(after) == Counter(before):
-        return "released: same hand-overs, later"
-    if switched and "u" in dict(before) and "u" not in dict(after):
-        return "cleared by the mode change: not sent"
-    if not Counter(after) - Counter(before):
-        return "released: covered or no longer wanted"
-    # The transcript was revised during the hold, so the request carries the revised words.
-    texts = [e["text"] for e in on[1] if e["type"] == "assist.transcript" and e["utterance_id"] == "u"]
-    assert len(texts) > 1 and [uid for uid, _ in after] == [uid for uid, _ in before]
-    assert {q for _, q in set(after) - set(before)} == {texts[-1]}
-    return "revised: sent with the revised words"
+    # Not continued. The window invents no request and no agent answer: what goes out, went out without it too.
+    assert set(after) <= set(before) and not outputs(on[0]) - outputs(off[0])
+    held = [e for e in decisions if e["utterance_id"] == "u"]
+    held = held[next(i for i, e in enumerate(held) if e["decision"] == "hold") + 1:]
+    if [e for e in held if e["decision"] == "delegate" and e["reason"] != "supervisor"]:
+        # The retry is the conditional request that follows the voice's reply. It went out when the reply ended.
+        assert ("u", case.question) in after
+        return "ended by a retry: sent at once, with the held words"
+    if ("u", case.question) not in after:
+        if drop := [e for e in on[1] if e["type"] == "assist.dropped" and e.get("decision") == "hold"]:
+            return "dropped at release: " + drop[0]["reason"]
+        if [e for e in held if (e["decision"], e["reason"]) == ("held", "awaiting_grant")]:
+            assert len(modes) > 1
+            return "released after a switch to a meeting: waits for a grant, as any request there"
+        # With answer checks on, the answer that stands is checked.
+        assert [e for e in held if e["decision"] in ("covered", "check")]
+        return "covered during the hold: the voice's answer stands"
+    # A reply that the voice made in the meantime covers the request, as it covers one sent while it speaks.
+    covered = (outputs(off[0]) - outputs(on[0])).total()
+    return "released: sent later" + (", covered by a reply made meanwhile" if covered else "")
 
 
 async def main(ref):
@@ -379,9 +390,9 @@ async def main(ref):
             before = await replay(base, order, options, case, mix)
             off = dict(options, continuation_s=0)
             after = await replay(Assist, order, off, case, Counter())
-            for variant in (case, paused(case)):
+            for variant in (case, paused(case), paused(case, "")):
                 effects[pauses(await replay(Assist, order, off, variant, Counter()),
-                               await replay(Assist, order, options, variant, Counter()), len(modes) > 1)] += 1
+                               await replay(Assist, order, options, variant, Counter()), variant, order)] += 1
             counts["different"] += before != after
             counts["missing_outputs"] += (outputs(before[0]) - outputs(after[0])).total()
             try:
@@ -404,10 +415,10 @@ async def main(ref):
         total += counts["different"]
         print(name, len(cases), dict(counts))
         print("  base mix", dict(sorted(mix.items())))
-        print("  continuation_s 2.0 against 0, each case as is and with a paused question", dict(sorted(effects.items())))
+        print("  continuation_s 2.0 against 0, each case as is and with a paused question, continued or not", dict(sorted(effects.items())))
     print("different from", ref, "with continuation_s=0:", total)
     assert not failures, failures
 
 
 if __name__ == "__main__":
-    asyncio.run(main(sys.argv[1] if len(sys.argv) > 1 else "origin/main"))
+    asyncio.run(main(sys.argv[1] if len(sys.argv) > 1 else "176de30"))

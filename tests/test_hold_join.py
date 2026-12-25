@@ -1,8 +1,9 @@
-"""A hand-over held at a mid-sentence pause joins the words that follow. Offline, with the server Dialogue."""
+"""In a call, a hand-over held at a mid-sentence pause joins the words that follow, once. Offline."""
 import asyncio
+from itertools import count
+from uuid import UUID
 
-from test_assist import Link, LLM, settle
-from test_assist_v2 import reply
+from test_assist import Link, LLM, STT, settle
 from test_audit import Script, tool
 from test_one_answer import Rig
 import sage_assist.assist as module
@@ -15,16 +16,24 @@ BOTH = HALF + " " + REST
 NEVER = 30  # A window that no test outlasts.
 HOLD = [("delegate", "supervisor"), ("hold", "trailing_word")]
 JOINED = ("joined", "trailing_word")
+WORDS = "and or but because if when which um uh er hmm a an the my your to of for with about from by at is are"
+COMPLETE = ["Turn it on.", "Where are you from?", "What is this for?", "Hold on.", "I think so.", "What time is it?",
+            "Send it now!", "and then?", "Who should I send it to?", "Tell me what it is!", "What are you talking about? ",
+            "the report.", "", "...", "Meet me at 5", "Understand", "Thanks, that's all", "What should I do"]
+INCOMPLETE = ["Can you check my calendar for Friday and", "…Friday and", "Friday and…", "Check the, um", "Check the, um...  ",
+              "Send the report to", "Remind me to call the", "Email the team because", "Tell me WHEN", "Find flights from.",
+              "I was wondering if", "Book a table for four at", "What I want to know is", "Find out where they are,"]
 
 
 def table():
-    for text, expected in [
-            ("Can you check my calendar for Friday and", True), ("…Friday and", True), ("Friday and…", True),
-            ("and then?", True), ("Check the, um", True), ("Check the, um...  ", True), ("What should I DO", True),
-            ("What time is it?", False), ("the report.", False), ("", False), ("...", False), ("Send it now!", False),
-            ("Meet me at 5", False), ("Understand", False), ("Thanks, that's all", False)]:
-        assert unfinished(text) is expected, text
-    assert len(TRAILING) == 44 and all(word.isalpha() and word.islower() for word in TRAILING)
+    assert TRAILING == frozenset(WORDS.split())
+    for text in COMPLETE:
+        assert not unfinished(text), text
+    for text in INCOMPLETE:
+        assert unfinished(text), text
+    for word in TRAILING:
+        assert unfinished("Check it " + word) and unfinished(word.upper() + "...")
+        assert not unfinished(f"Check it {word}?") and not unfinished(f"Check it {word}! ")
 
 
 async def said(r, quiet=1):
@@ -35,8 +44,13 @@ async def said(r, quiet=1):
     return r.server.utterance_id
 
 
-def hands(r):
-    return [(c["utterance_id"], c["query"]) for c in r.link.of("sage.handover")]
+def hands(source):
+    link = getattr(source, "link", source)
+    return [(c["utterance_id"], c["query"]) for c in link.of("sage.handover")]
+
+
+def dropped(logs):
+    return [(e["utterance_id"], e["reason"]) for e in logs if e["type"] == "assist.dropped" and e.get("decision") == "hold"]
 
 
 async def calls():
@@ -63,18 +77,40 @@ async def calls():
     await r.hear(new, REST)
     await r.hear(new, "tell me if it rains.")
     assert r.a.turns[new].text == HALF + " tell me if it rains." and len(r.llm.contexts) == 2
+    # A late revision of the held utterance changes nothing: its words belong to the new one.
+    lines = list(r.a.lines)
+    await r.hear(first, "Look up the weather in Lisbon")
+    assert r.a.turns[first].text == HALF and list(r.a.lines) == lines and hands(r) == [(new, BOTH)]
+    assert len([e for e in r.logs if e["type"] == "assist.transcript"]) == 3 and len(r.llm.contexts) == 2
+    # A transcriber that delivers an utterance in parts appends to the continuation, not to the joined text.
+    r.a.transcriber = STT("Thanks.")
+    await r.a._listen(r.a.turns[new], None, None)
+    assert r.a.turns[new].text == HALF + " tell me if it rains. Thanks."
 
-    # Nobody continues: the request goes out as it was.
-    r = Rig(continuation_s=.05)
-    first = await said(r)
-    await r.hear(first, HALF)
-    assert not r.link.sent
-    await asyncio.sleep(.2)
-    await r.flush()
-    assert hands(r) == [(first, HALF)] and "ttl_ms" not in r.link.of("sage.handover")[0]
-    await r.finish()
-    r.answered(first)
-    assert r.decisions() == HOLD and not r.a.turns[first].hold
+    # Nobody continues: the request goes out as it was, as it does without the window, and is never held again.
+    sent = []
+    for window in (0, .05):
+        r = Rig(continuation_s=window)
+        first = await said(r)
+        await r.hear(first, HALF)
+        assert bool(r.link.sent) == (not window)
+        await asyncio.sleep(.2)
+        await r.flush()
+        assert r.a.turns[first].held_once == bool(window) and not r.a.turns[first].hold_timer
+        await r.finish()
+        await asyncio.sleep(.2)
+        r.answered(first)
+        assert r.decisions() == (HOLD if window else HOLD[:1]) and not r.a.turns[first].hold and not dropped(r.logs)
+        sent.append([{k: v for k, v in c.items() if k != "event_id"} for c in r.link.of("sage.handover")])
+    assert sent[0] == sent[1] == [dict(type="sage.handover", utterance_id=first, query=HALF, unless_replied=True)]
+
+    # A question or an exclamation is complete whatever its last word.
+    for text in ("Can you tell me what the weather is?", "Look up the weather in Lisbon and!"):
+        r = Rig(continuation_s=NEVER)
+        first = await said(r)
+        await r.hear(first, text)
+        assert hands(r) == [(first, text)] and r.decisions() == HOLD[:1] and not r.a.turns[first].hold_timer
+        await r.finish()
 
     # A revision that still stops mid-sentence keeps the same timer. A finished one is sent at once.
     r = Rig(("delegate", "delegate", "delegate"), continuation_s=NEVER)
@@ -89,17 +125,19 @@ async def calls():
     r.answered(first)
     assert r.decisions() == HOLD + [("delegate", "supervisor")] * 2
 
-    # Two joins in a row, then act, although the words still stop mid-sentence.
+    # One join only: the decision on the joined words is acted on although they still stop mid-sentence,
+    # and what follows is a request of its own.
     r = Rig(("delegate",) * 3, continuation_s=NEVER)
-    parts = ["Look up the weather and", "tell me if", "it rains in Lisbon or"]
+    parts = ["Look up the weather and", "tell me if", "it rains in Lisbon."]
+    uids = []
     for i, part in enumerate(parts):
-        uid = await said(r)
-        await r.hear(uid, part)
-        assert bool(r.link.sent) == (i == 2)
-    assert hands(r) == [(uid, " ".join(parts))] and r.a.turns[uid].holds_left == 0
+        uids.append(await said(r))
+        await r.hear(uids[-1], part)
+        assert len(r.link.of("sage.handover")) == max(0, i)
+    assert hands(r) == [(uids[1], " ".join(parts[:2])), (uids[2], parts[2])]
+    assert r.a.turns[uids[1]].held_once and not any(r.a.turns[uid].hold_timer for uid in uids)
+    assert r.decisions() == HOLD + [JOINED] + [("delegate", "supervisor")] * 2
     await r.finish()
-    r.answered(uid)
-    assert r.decisions() == (HOLD + [JOINED]) * 2 + [("delegate", "supervisor")]
 
     # The feature is off at zero.
     r = Rig(continuation_s=0)
@@ -107,6 +145,7 @@ async def calls():
     await r.hear(first, HALF)
     assert hands(r) == [(first, HALF)] and r.decisions() == [("delegate", "supervisor")]
     assert not r.a.turns[first].hold_timer
+    await r.finish()
 
     # The next utterance never gets a transcript: released after the bound, with the short lifetime of a late request.
     r = Rig(continuation_s=NEVER)
@@ -124,10 +163,11 @@ async def calls():
     assert (hand["utterance_id"], hand["query"], hand["ttl_ms"]) == (first, HALF, 2000)
     await r.a.transcript(Transcript(new, REST))
     assert r.a.turns[new].text == REST and not [e for e in r.logs if e.get("decision") == "joined"]
+    await r.finish()
 
 
 async def replies():
-    # A reply that completed, before or during the hold, covers the request when the hold ends.
+    # A reply that completed, before or during the hold, stands: the request is covered and nothing is handed over.
     for before in (True, False):
         r = Rig(continuation_s=.05)
         first = await said(r, quiet=0)
@@ -147,27 +187,27 @@ async def replies():
         assert [e["reply_id"] for e in r.logs if e.get("decision") == "covered"] == [rid]
         r.quiet()
 
-    # A promise made during the hold is settled by the release, once.
-    r = Rig(("delegate", "delegate"), continuation_s=.1, promise_delay=0)
+    # A promise made during the hold ends it: the retry goes out now with the held words, and only once.
+    r = Rig(("delegate", "delegate", "delegate"), continuation_s=.2, promise_delay=0)
     first = await said(r)
     await r.hear(first, HALF)
+    timer = r.a.turns[first].hold_timer
     done = await r.step("speak", "Let me check.", end_of_turn=True)
     rid, = [e["reply_id"] for e in done if e["type"] == "sage.reply.done"]
-    assert not r.link.sent
-    await asyncio.sleep(.25)
-    await r.flush()
     hand, = r.link.of("sage.handover")
-    assert (hand["query"], hand["unless_replied_after"]) == (HALF, rid)
+    assert (hand["utterance_id"], hand["query"], hand["unless_replied_after"]) == (first, HALF, rid)
+    assert timer.cancelled() and not r.a.turns[first].hold and r.decisions() == HOLD + [("delegate", "promise")]
+    await asyncio.sleep(.4)
     await r.finish()
     r.answered(first)
-    assert r.decisions()[-1] == ("retry", "promise")
+    assert len(r.link.of("sage.handover")) == 1 and not dropped(r.logs)
 
     # The speaker goes on over the reply to the half sentence: the joined request is the only one, and it is
     # conditional on a reply to the new utterance, not on the cut one.
     r = Rig(("delegate", "delegate"), continuation_s=NEVER, promise_delay=0)
     first = await said(r)
     await r.hear(first, HALF)
-    await r.step("speak", "Let me")
+    await r.step("speak", "It is")
     cut = await r.step("barge", user_speaking=True)
     assert [e["reason"] for e in cut if e["type"] == "sage.reply.done"] == ["interrupted"]
     new = r.server.utterance_id
@@ -180,18 +220,6 @@ async def replies():
     r.answered(new)
     assert not [d for d in r.decisions() if d[0] == "retry"]
 
-    # Merged audit: the tool decision is held and the joined words are audited once.
-    r = Rig(audit="merged", auditor=Script(tool(HALF), tool(BOTH)), promise_delay=0, continuation_s=NEVER)
-    first = await said(r)
-    await r.hear(first, HALF)
-    assert not r.link.sent and r.decisions() == [("tool", "audit"), ("hold", "trailing_word")]
-    new = await said(r)
-    await r.hear(new, REST)
-    assert hands(r) == [(new, BOTH)] and r.a.auditor.snapshots[1]["latest"] == BOTH
-    await r.finish()
-    r.answered(new)
-    assert r.decisions() == [("tool", "audit"), ("hold", "trailing_word"), JOINED, ("tool", "audit")]
-
 
 class Slow(LLM):
     def __init__(self, *args):
@@ -203,9 +231,13 @@ class Slow(LLM):
         return await super().complete(messages, **kwargs)
 
 
+def cut_reply(text, uid="u", rid="r"):
+    return dict(type="sage.reply.done", utterance_id=uid, reply_id=rid, reason="interrupted", source=dict(kind="model"), text=text)
+
+
 async def plain(decisions=("delegate", "delegate"), llm=None, **options):
     logs = []
-    a = Assist(Link(), decider=llm or LLM(list(decisions)), voice_filter=False, log=logs.append, **options)
+    a = Assist(Link(), decider=llm or LLM(list(decisions)), voice_filter=False, log=logs.append, clock=lambda: 0, **options)
 
     async def say(uid, text=None, start=1, end=True):
         await a.handle(dict(type="sage.utterance", utterance_id=uid, started_seq=start))
@@ -218,136 +250,190 @@ async def plain(decisions=("delegate", "delegate"), llm=None, **options):
     def decisions():
         return [(e["utterance_id"], e["decision"], e["reason"]) for e in logs if e["type"] == "assist.decision"]
 
-    return a, say, decisions
+    return a, say, decisions, logs
 
 
-async def cleared():
-    # Mute, quiet, a mode change and the end of the session each drop a held request for good.
+async def ends():
+    # The end of the session, by either door, cancels the timer: nothing is sent afterwards.
+    for end in (Assist.aclose, Assist.run):
+        a, say, decisions, logs = await plain(continuation_s=.05)
+        await say("u", HALF)
+        timer = a.turns["u"].hold_timer
+        assert a.turns["u"].hold and decisions() == [("u", "delegate", "supervisor"), ("u", "hold", "trailing_word")]
+        await end(a)
+        assert timer.cancelled() and not a.turns["u"].hold_timer, end.__name__
+        await asyncio.sleep(.15)
+        await settle()
+        assert not a.link.sent and not dropped(logs), end.__name__
+
+    # Whatever happens during the hold, the release decides: a request no longer wanted is dropped with a reason.
     async def mute(a):
         await a.mute(True)
-
-    async def muted(a):
         await a.handle(dict(type="session.updated", session=dict(sage=dict(mute=True))))
 
     async def quiet(a):
         await a.handle(dict(type="session.updated", session=dict(sage=dict(quiet=True))))
 
-    async def mode(a):
-        await a.handle(dict(type="session.updated", session=dict(sage=dict(speak="never"))))
+    async def voice_asked(a):
+        await a.handle(dict(type="response.function_call_arguments.done", name="ask_agent", call_id="c",
+                            arguments='{"request": "weather"}', sage=dict(utterance_id="u")))
 
-    async def ended(a):
-        await a.run()
+    async def revised(a):
+        a.decider.decisions[:] = ["leave"]
+        await a.transcript(Transcript("u", "Look up the weather in Lisbon, um"))
 
-    for clear in (mute, muted, quiet, mode, ended):
-        a, say, decisions = await plain(continuation_s=.05)
+    for change, reason in ((mute, "muted"), (quiet, "quiet"), (voice_asked, "superseded"), (revised, "superseded")):
+        a, say, decisions, logs = await plain(continuation_s=.05)
         await say("u", HALF)
-        turn = a.turns["u"]
-        timer = turn.hold_timer
-        assert turn.hold and decisions() == [("u", "delegate", "supervisor"), ("u", "hold", "trailing_word")]
-        await clear(a)
-        assert not turn.hold and not turn.hold_timer and timer.cancelled(), clear.__name__
-        await say("v", REST, start=6)
+        timer = a.turns["u"].hold_timer
+        await change(a)
+        assert a.turns["u"].hold_timer is timer and not timer.cancelled(), reason
         await asyncio.sleep(.15)
         await settle()
-        assert a.turns["v"].text == REST and not any(HALF in c["query"] for c in a.link.of("sage.handover")), clear.__name__
-        assert not [d for d in decisions() if d[1] == "joined"]
+        assert not a.link.of("sage.handover") and dropped(logs) == [("u", reason)] and not a.turns["u"].hold, change.__name__
+
+    # The voice asked the agent itself during the hold: nothing is left to join or to send.
+    a, say, decisions, logs = await plain(continuation_s=NEVER)
+    await say("u", HALF)
+    await voice_asked(a)
+    await say("v", REST, start=6)
+    assert hands(a) == [("v", REST)] and a.turns["v"].text == REST and not [d for d in decisions() if d[1] == "joined"]
+    await a.aclose()
 
     # The next utterance began before the decision arrived: it still joins, unless its own words came first.
     for early in (False, True):
         llm = Slow(["delegate", "delegate"])
-        a, say, decisions = await plain(llm=llm, continuation_s=NEVER)
+        a, say, decisions, logs = await plain(llm=llm, continuation_s=NEVER)
         await say("u", HALF)
         await say("v", REST if early else None, start=6)
         llm.gate.set()
         await settle()
         if early:
-            assert [(c["utterance_id"], c["query"]) for c in a.link.of("sage.handover")] == [("u", HALF), ("v", REST)]
+            assert hands(a) == [("u", HALF), ("v", REST)]
             assert not [d for d in decisions() if d[1] in ("hold", "joined")]
             continue
         assert not a.link.sent and a.turns["v"].joining is a.turns["u"]
         await a.transcript(Transcript("v", REST))
         await settle()
-        assert [(c["utterance_id"], c["query"]) for c in a.link.of("sage.handover")] == [("v", BOTH)]
+        assert hands(a) == [("v", BOTH)]
         assert [d[1] for d in decisions()] == ["delegate", "hold", "joined", "delegate"]
 
-    # The voice asked the agent itself during the hold: nothing is left to join or to send.
-    a, say, decisions = await plain(continuation_s=.05)
+    # Two utterances began before the decision arrived: too late to join, so the request goes out as it is.
+    llm = Slow(["delegate"])
+    a, say, decisions, logs = await plain(llm=llm, continuation_s=NEVER)
     await say("u", HALF)
-    await a.handle(dict(type="response.function_call_arguments.done", name="ask_agent", call_id="c",
-                        arguments='{"request": "weather"}', sage=dict(utterance_id="u")))
-    await say("v", REST, start=6)
+    await say("v", start=6)
+    await say("w", start=11)
+    llm.gate.set()
+    await settle()
+    assert hands(a) == [("u", HALF)] and decisions() == [("u", "delegate", "supervisor")] and not a.turns["w"].joining
+
+    # A revision during the hold that still stops mid-sentence is what the release sends.
+    a, say, decisions, logs = await plain(continuation_s=.05)
+    await say("u", HALF)
+    await a.transcript(Transcript("u", "Look up the weather in Lisbon, um"))
     await asyncio.sleep(.15)
     await settle()
-    assert [(c["utterance_id"], c["query"]) for c in a.link.of("sage.handover")] == [("v", REST)]
-    assert a.turns["v"].text == REST
+    assert hands(a) == [("u", "Look up the weather in Lisbon, um")] and not dropped(logs)
+    assert [d[1] for d in decisions()] == ["delegate", "hold", "delegate"]
+
+    # After a join the half request can never go out, not even as the retry of a promise that was cut.
+    a, say, decisions, logs = await plain(continuation_s=NEVER, promise_delay=0)
+    await say("u", HALF)
+    await say("v", REST, start=6)
+    assert hands(a) == [("v", BOTH)] and a.turns["u"].asked
+    await a.handle(cut_reply("Let me check"))
+    await settle()
+    assert hands(a) == [("v", BOTH)] and [d[1] for d in decisions()] == ["delegate", "hold", "joined", "delegate"]
+
+    # A reply cut during the hold answers nothing: the release retries once, with the held words.
+    a, say, decisions, logs = await plain(continuation_s=.05)
+    await say("u", HALF)
+    await a.handle(cut_reply("It is"))
+    await settle()
+    assert not a.link.sent
+    await asyncio.sleep(.15)
+    await settle()
+    hand, = a.link.of("sage.handover")
+    assert (hand["utterance_id"], hand["query"], hand["unless_replied_after"]) == ("u", HALF, "r")
+    assert decisions()[2:] == [("u", "retry", "interrupted")]
+
+    # A cut promise is a retry too. It ends the hold at once, so words that follow are a request of their own.
+    a, say, decisions, logs = await plain(continuation_s=NEVER)
+    await say("u", HALF)
+    await a.handle(cut_reply("Let me check"))
+    await settle()
+    hand, = a.link.of("sage.handover")
+    assert (hand["utterance_id"], hand["query"], hand["unless_replied_after"]) == ("u", HALF, "r")
+    assert not a.turns["u"].hold_timer
+    await say("v", REST, start=6)
+    assert hands(a) == [("u", HALF), ("v", REST)] and not [d for d in decisions() if d[1] == "joined"]
 
 
-async def meetings():
-    name = "Robin"
+NAME = "Robin"
+ASKED = f"Hey {NAME}, look up the weather in Lisbon and"
+OWN = f"{NAME}, can you check my calendar for Friday and"
 
-    async def meeting(decisions, **options):
-        a, say, logged = await plain(decisions, names=[name], **options)
-        a.observe_grant_delay(0)
-        await a.handle(dict(type="session.updated", session=dict(sage=dict(speak="never"))))
 
-        async def offer(uid, text, start):
-            await say(uid, start=start)
+async def outside(window, speak, audit, held, first, rest, decisions):
+    """One paused request outside the hold's scope: every command and every log entry."""
+    logs, ids = [], count()
+    options = dict(audit=audit, auditor=Script(*[tool(d) if d else "leave" for d in decisions])) if audit != "separate" else {}
+    a = Assist(Link(), decider=LLM(["delegate" if d else "leave" for d in decisions]), names=[NAME] if speak != "always" else None,
+               voice_filter=False, log=logs.append, clock=lambda: 0, uuid_factory=lambda: UUID(int=next(ids)), promise_delay=0,
+               continuation_s=window, **options)
+    a.observe_grant_delay(0)
+    await a.handle(dict(type="session.updated", session=dict(sage=dict(speak=speak))))
+    for uid, text, start in (("u", first, 1), ("v", rest, 6)):
+        await a.handle(dict(type="sage.utterance", utterance_id=uid, started_seq=start))
+        await a.handle(dict(type="sage.utterance", utterance_id=uid, started_seq=start, ended_seq=start + 2))
+        if held:
             await a.handle(dict(type="sage.reply_held", held_id="h" + uid, utterance_id=uid))
-            await a.transcript(Transcript(uid, text))
-            await settle()
-
-        def sent():
-            return [(c["type"], c.get("utterance_id") or c["sage"]["held_id"], c.get("query")) for c in a.link.sent]
-
-        return a, offer, sent, logged
-
-    # The voice is granted at once (it may start to answer). Only the hand-over waits, and it joins.
-    half = f"Hey {name}, look up the weather in Lisbon and"
-    a, offer, sent, logged = await meeting(("delegate", "delegate"), continuation_s=NEVER)
-    await offer("u", half, 1)
-    assert sent() == [("response.create", "hu", None)]
-    assert logged() == [("u", "grant", "addressed"), ("u", "delegate", "supervisor"), ("u", "hold", "trailing_word")]
-    await offer("v", REST, 6)
-    assert sent()[1:] == [("response.create", "hv", None), ("sage.handover", "v", half + " " + REST)]
-    assert [d[1] for d in logged()][3:] == ["joined", "grant", "delegate"]
-
-    # Released by the timer, the request no longer waits for a grant it already had.
-    a, offer, sent, logged = await meeting(("delegate",), continuation_s=.05)
-    await offer("u", half, 1)
-    await asyncio.sleep(.2)
+        await a.transcript(Transcript(uid, text))
+        await asyncio.sleep(.02 if uid == "u" else 0)  # The window passes after the first; a join could follow the second.
+        await settle()
+    await asyncio.sleep(.02)
     await settle()
-    assert sent() == [("response.create", "hu", None), ("sage.handover", "u", half)]
+    assert not any(turn.hold or turn.hold_timer or turn.held_once or turn.prefix for turn in a.turns.values())
+    return a.link.sent, logs
 
-    # A request about the owner's own data is handed over at the grant, before any supervisor: held alike.
-    half = f"{name}, can you check my calendar for Friday and"
-    rest = "tell me if the afternoon is free."
-    for join in (True, False):
-        a, offer, sent, logged = await meeting(("leave", "leave"), continuation_s=NEVER if join else .05)
-        await offer("u", half, 1)
-        assert sent() == [("response.create", "hu", None)]
-        assert logged() == [("u", "grant", "addressed"), ("u", "delegate", "personal-request"),
-                            ("u", "hold", "trailing_word"), ("u", "leave", "supervisor")]
-        if join:
-            await offer("v", rest, 6)
-            assert sent()[1:] == [("sage.handover", "v", half + " " + rest), ("response.create", "hv", None)]
-        else:
-            await asyncio.sleep(.2)
-            await settle()
-            assert sent()[1:] == [("sage.handover", "u", half)]
-        assert len(a.link.of("sage.handover")) == 1
 
-    # A completed reply to the half sentence (it was granted) is treated as it is without the hold: checked.
-    a, offer, sent, logged = await meeting(("delegate",), continuation_s=.05)
-    await offer("u", f"Hey {name}, look up the weather in Lisbon and", 1)
-    await a.handle(reply("It is sunny in Lisbon."))
-    await asyncio.sleep(.2)
-    await settle()
-    assert not a.link.of("sage.handover") and ("u", "hold", "trailing_word") in logged()
+async def unchanged():
+    # Meetings, and the merged and shadow audits anywhere, never hold: the window changes no command and no log.
+    count = 0
+    for speak in ("never", "when_addressed", "always"):
+        for audit in ("separate", "merged", "shadow"):
+            if (speak, audit) == ("always", "separate"):
+                continue
+            for held in (False, True):
+                for first in (ASKED, OWN, HALF):
+                    for decisions in ((HALF, REST), (HALF, None), (None, REST)):
+                        off, on = [await outside(window, speak, audit, held, first, REST, decisions) for window in (0, .005)]
+                        assert off == on, (speak, audit, held, first, decisions)
+                        count += bool(off[0])
+    assert count > 60
+
+    # The voice offered no reply to a request by name that stops on "and": the plain grant, then the hand-over.
+    sent, logs = await outside(.05, "never", "separate", False, ASKED, REST, (HALF, None))
+    assert [(c["type"], c.get("utterance_id"), c.get("query")) for c in sent] == [
+        ("response.create", None, None), ("sage.handover", "u", ASKED)]
+    assert sent[0]["sage"] == {} and sent[1]["unless_replied"]
+    assert [(e["utterance_id"], e["decision"], e["reason"]) for e in logs if e["type"] == "assist.decision"] == [
+        ("u", "delegate", "supervisor"), ("u", "held", "awaiting_grant"), ("u", "grant", "addressed"),
+        ("v", "leave", "supervisor")]
+
+    # A request about the owner's own data is handed over at the grant, at once and logged once.
+    sent, logs = await outside(.05, "never", "separate", True, OWN, REST, (None, None))
+    assert [(c["type"], c.get("utterance_id"), c.get("query")) for c in sent] == [
+        ("sage.handover", "u", OWN), ("response.create", None, None)]
+    assert [(e["decision"], e["reason"]) for e in logs if e["type"] == "assist.decision"][:2] == [
+        ("grant", "addressed"), ("delegate", "personal-request")]
+    assert len([e for e in logs if e.get("reason") == "personal-request"]) == 1
 
 
 def test_hold_join():
     table()
-    for scenario in (calls, replies, cleared, meetings):
+    for scenario in (calls, replies, ends, unchanged):
         asyncio.run(scenario())
 
 
