@@ -20,7 +20,8 @@ from .transport import DeciderSink, SageRealtimeTransport, TranscriptSink, Trans
 BLOCK = RATE // 10
 
 
-async def run(case, transport: Transport, *, tts: TTS | None = None, voice=None, save_capture=None):
+async def run(case, transport: Transport, *, tts: TTS | None = None, voice=None, save_capture=None,
+              capture=None, stop_after_reply=False, uplink=None):
     cfg = case["acoustics"]
     mic = Microphone(**{k: v for k, v in cfg.items() if k != "jitter_ms"})
     jitter = random.Random(42)
@@ -35,7 +36,8 @@ async def run(case, transport: Transport, *, tts: TTS | None = None, voice=None,
             voiced = pcm[np.abs(pcm) > 1e-3]
             pcm = pcm * (line["level"] / max(1e-8, float(np.sqrt(np.mean(voiced ** 2))) if len(voiced) else 1.0))
         pending.append((line, pcm))
-    capture = Capture(save_capture) if save_capture is not None else None
+    if save_capture is not None:
+        capture = Capture(save_capture)
     wire = isinstance(transport, SageRealtimeTransport)
     if wire:
         transport.capture = capture
@@ -63,7 +65,8 @@ async def run(case, transport: Transport, *, tts: TTS | None = None, voice=None,
             capture.report(args)
 
     async def answer(cid):
-        agent = case["agent"]
+        # A model may delegate in a scenario with no scripted backend.
+        agent = case.get("agent") or dict(delay=1, answer="No backend is available for that request.")
         await asyncio.sleep(agent["delay"])
         events.append((elapsed(), dict(type="answered", call_id=cid)))
         await transport.answer_call(cid, agent["answer"])
@@ -126,6 +129,16 @@ async def run(case, transport: Transport, *, tts: TTS | None = None, voice=None,
                 scheduled.append(lines[-1])
             pending.remove((line, pcm))
 
+    # A separate FIFO keeps delayed microphone packets off the speaker clock.
+    delayed = asyncio.Queue() if uplink and uplink.kind == "jitter" else None
+
+    async def send_delayed():
+        while True:
+            due, pcm = await delayed.get()
+            await asyncio.sleep(max(0, due - elapsed()))
+            await transport.send_audio(pcm, RATE)
+            delayed.task_done()
+
     await transport.connect(case["settings"])
     try:
         loop = asyncio.get_running_loop()
@@ -135,6 +148,8 @@ async def run(case, transport: Transport, *, tts: TTS | None = None, voice=None,
         begun, drained = set(), set()
         async with asyncio.TaskGroup() as group:
             workers.append(group.create_task(receive()))
+            if delayed is not None:
+                workers.append(group.create_task(send_delayed()))
             for i in range(0, len(near), BLOCK):
                 end = min(len(near), i+BLOCK)
                 if inject and i >= round(inject["at"]*RATE):
@@ -144,6 +159,8 @@ async def run(case, transport: Transport, *, tts: TTS | None = None, voice=None,
                     if rid not in drained and not queued[rid]:
                         ends.append(i)
                         drained.add(rid)
+                if stop_after_reply and drained and not queue:
+                    break
                 rendered = np.zeros(end-i, np.float32)
                 j, active = i, set()
                 while queue and j < end:
@@ -168,16 +185,23 @@ async def run(case, transport: Transport, *, tts: TTS | None = None, voice=None,
                 position = end
                 for rid in active:
                     await report(rid, end)
+                if uplink:
+                    block, due = uplink.process(block, j-i, end/RATE)
                 pcm = (block.clip(-1, 1)*32767).astype("<i2")
-                await transport.send_audio(pcm, RATE)
+                if delayed is None:
+                    await transport.send_audio(pcm, RATE)
+                else:
+                    delayed.put_nowait((due, pcm))
                 if capture:
                     capture.append(pcm, rendered)
+            if delayed is not None:
+                await delayed.join()
             await asyncio.sleep(.1)
             for worker in workers:
                 worker.cancel()
     finally:
         await transport.close()
     result = summarize(events, lines, played)
-    if capture:
+    if save_capture is not None:
         capture.save(result)
     return result

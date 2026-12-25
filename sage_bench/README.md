@@ -223,3 +223,131 @@ two seconds of answer arrival (`handover_spoken_within_s`).
 
 Run `python tests/test_sage_bench.py` for the localhost CPU tests. The
 optional private capture test estimates the echo path in memory.
+
+## Speech fidelity
+
+Run from the repo root with the server already running. Install the `bench`
+and `assist-whisper` extras and configure the local Piper command and voice
+as above. Supply an already downloaded faster-whisper model directory or
+cached name via `--stt-model` or `SAGE_BENCH_STT_MODEL` (default `small.en`).
+Scoring uses CPU int8 and never downloads a model.
+
+```sh
+python bench/speech_fidelity.py --label before --output runs/before.json \
+  --url 'ws://127.0.0.1:18080/v1/realtime?record=1' \
+  --health http://127.0.0.1:18080/api/health --repeats 3 --reference-tts
+python bench/speech_fidelity.py --label after --output runs/after.json \
+  --repeats 3 --reference-tts
+python bench/speech_fidelity.py --compare runs/before.json runs/after.json
+```
+
+The default URL omits the recording query. Recording can leave a separate
+copy on the server. The JSON contains **private audio**, transcripts, case
+texts, the session ID when available and the optional initial health snapshot.
+Keep it under ignored `runs/`. Never commit it, the Piper cache or private
+cases. Use `--cases runs/cases.local.json` to replace the built-in
+[public cases](../bench/speech_cases.json) with an array like this one.
+
+```json
+[
+  {"id":"sample","kind":"result","text":"The tide is rising."},
+  {"id":"journey","kind":"prompt","text":"Tell me a long story about a river.","min_seconds":90}
+]
+```
+
+Select a kind or ID with `--only prompt` or `--only shore`. Each repeat
+opens a fresh session with no echo. Results use `sage.inject` with a direct
+verbatim reading request to avoid a handover preamble. The server caps
+the result at 700 characters. The model can paraphrase. WER always compares
+speech with the **server reply**, including for spoken Piper prompts.
+`min_seconds` flags short replies and keeps them in the results. Sessions
+stop after reply playback drains or at `--timeout` seconds (default the
+larger of 120 and twice the requested minimum plus 30). Missing and
+incomplete replies are reported. HTTP 503 triggers a delayed retry.
+Restart the same command to skip saved ID/repeat pairs, including timeouts.
+Increasing repeats or expanding the selection fills in missing pairs.
+Use a new output for a different server configuration or changed cases.
+
+Each reply's `pcm16le` is base64 mono 24 kHz signed little-endian PCM.
+Chunk offsets index that array in samples. The bench playback clock supplies
+zero-filled gaps. Even unplayed bytes are retained. `audio_after_text_ended`
+counts audio deltas from units after the first end-of-turn unit, excluding
+audio in that unit. This can include normal synthesis tails. Unit records
+preserve optional speech diagnostics. Span positions use the first reported
+speech position in the latest positioned chunk at or before the error.
+
+Whisper processes independent windows (default `--window 15` seconds,
+quiet cuts within one second) with VAD, word timestamps and no previous
+text context. English normalization handles punctuation, hyphens, common
+units, cardinal numbers, decimals and some year readings. A split in the
+server text can join at zero cost only against a matching heard word.
+Alternate readings of dates, abbreviations or names can still score as
+errors. `--reference-tts` runs the same scorer on Piper reading each server
+reply to estimate this error floor.
+
+The table pools edit counts over normalized reference words. A dash means
+no denominator. Seconds count received samples excluding inserted gaps.
+Bucket rows give the starting second of each ten-second playback interval,
+with one contribution per reply reaching it. Errors follow heard word
+starts, with deleted words interpolated between anchors. Each contiguous
+error span counts once in its starting bucket. A slip recovers within eight
+words on either side and under ten seconds. Longer spans and unrecovered
+tails count as derails, including a final isolated mismatch. Inspect the
+stored spans, raw STT words and reference scores before attributing an
+error to synthesis.
+
+### Pacing and uplink experiments
+
+To compare clean room tone with packet concealment, keep the seed, noise
+level and cases fixed. Use separate output files for each condition.
+
+```sh
+python bench/speech_fidelity.py --only prompt --room-noise -48 --seed 7 \
+  --uplink clean --output runs/clean.json
+python bench/speech_fidelity.py --only prompt --room-noise -48 --seed 7 \
+  --uplink conceal:0.1:20 --output runs/conceal.json
+python bench/speech_fidelity.py --compare runs/clean.json runs/conceal.json
+```
+
+Only the microphone samples during reply playback are affected by default.
+`--uplink-always` includes prompts and idle time. `--room-noise DB` mixes
+white noise at the given RMS dBFS before impairment (off by default).
+The random streams restart each session with `--seed` (default 0).
+
+- `clean` is the default. It passes the microphone signal through.
+- `loss:P:MS` independently replaces each MS-millisecond packet with silence
+  with probability P between 0 and 1.
+- `conceal:P:MS` repeats the previous output packet with a linear fade to
+  half amplitude on each loss. The first missing packet uses silence.
+- `jitter:MS` holds microphone blocks for up to MS milliseconds. Blocks
+  arriving during the hold leave together in order. The runner drains
+  pending audio before disconnecting. Speaker playback and acknowledgements
+  stay on the device clock.
+
+The JSON stores unit and reply character counts including whitespace,
+produced audio seconds, text and speech token counts, and speech diagnostics.
+Text tokens exclude the audio-start row of each nonempty condition. For
+recorded sessions, `--trace-dir DIR` fills missing speech records from
+`DIR/<session id>/events.jsonl` by reply ID and unit number. Missing counts
+and incomplete totals remain null. Wire records take precedence.
+
+Pace divides characters by received audio seconds. A unit crossing a bucket
+or transcription boundary contributes in proportion to its audio samples.
+The tables show mean, minimum and maximum chars/s across contributing
+replies, the count of units with audio and no text (including tails), and
+peak lag in characters. `stretches` merges overlapping five-second intervals
+below 9 or above 16.5 chars/s, checked every second and at reply end.
+
+At each transcription window end, `lag_curve` subtracts the original text
+position of the last correctly aligned word from cumulative characters
+received on the device clock. An unmatched window carries the previous
+position forward. `max_lag_at` is relative to first playback. Estimated lag
+seconds divide peak characters by overall reply pace. Word starts, queued
+audio, punctuation and recognition errors can all affect this estimate.
+A bucket with no window ending in it has no lag sample. Each error row
+uses up to ten preceding seconds of pace and peak lag, also sampling lag
+just before the error. Reference TTS has no unit timing.
+
+The window summaries pool errors and reference words by pace and by lag
+(under 15, 15 to under 30, and at least 30 characters). Counts are windows.
+These associations alone cannot establish what caused a slip or derail.

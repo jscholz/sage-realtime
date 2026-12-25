@@ -1,0 +1,80 @@
+[
+  {
+    "id": "shore",
+    "kind": "result",
+    "text": "The tide had turned by the time the clouds lifted. A thin line of foam marked the place where the water had been, and small crabs were already moving between the stones. Beyond the bend the sand was smooth and pale. Each wave left a darker patch near the edge, just long enough for the next wave to reach it."
+  },
+  {
+    "id": "garden",
+    "kind": "result",
+    "text": "A small garden can look quite different at dusk. The bright flowers fade into the shadows while the white ones seem to float above the ground. Warm air rises from the path and carries the scent of crushed leaves. Near the wall, a moth moves from bloom to bloom without ever settling on a single petal for long."
+  },
+  {
+    "id": "clay",
+    "kind": "result",
+    "text": "The bowl began as a lump of soft clay. With wet hands the potter pressed down in the middle and slowly drew the sides upward. A small ridge formed near the rim. Instead of smoothing it away, the potter added another just below it. Once dry, the bowl would be ready for its first trip through the kiln. The glaze would come later."
+  },
+  {
+    "id": "supplies",
+    "kind": "result",
+    "text": "Pack the following supplies for the workshop: a roll of brown paper, a soft pencil, a block of wax, a shallow tray, a cotton cloth, and a short length of string. For the second activity add a small sponge, a clean jar with a lid, and a spare sheet of card. Keep the paper and card flat. Place the other items together in a cloth bag."
+  },
+  {
+    "id": "steps",
+    "kind": "result",
+    "text": "1. Fold the square in half with the patterned side facing out. 2. Open the fold and turn the square a quarter turn. 3. Fold both edges in to meet the central crease. 4. Bring the lower corners up to form two triangles. 5. Turn the paper over and press the top edge down. 6. Open the pocket and gently push the sides apart."
+  },
+  {
+    "id": "inventory",
+    "kind": "result",
+    "text": "The top shelf holds four green cups, two blue cups, and a single white cup. The middle shelf holds four green plates, two white plates, and a single blue plate. The bottom shelf holds two green bowls, four blue bowls, and a single white bowl. There are no spare cups or plates in the drawer, but there is one more bowl."
+  },
+  {
+    "id": "measurements",
+    "kind": "result",
+    "text": "The dry sample weighed 2.75 kg before the trial and 3.08 kg after soaking. The larger tray measured 42 cm across and the smaller one measured 28 cm. Each tray received 350 ml of water at 19 degrees Celsius. After 45 minutes the surface was still damp. The final reading was 12.5% higher than the average of the previous three readings."
+  },
+  {
+    "id": "calendar",
+    "kind": "result",
+    "text": "The survey began on March 14, 2024, and ended on May 21, 2025. The first count took place at 8:15 in the morning, the second at 12:30, and the last at 4:45 in the afternoon. Observers returned on the first Monday of each month. The only gaps in the record were on September 2 and December 2, when the footpath was closed."
+  },
+  {
+    "id": "totals",
+    "kind": "result",
+    "text": "Of the 12,480 seeds collected, 9,360 were ready for storage and 3,120 needed further drying. The first group filled 78 packets of 120 seeds each. The second group filled another 26 packets of the same size. A random sample of 240 seeds was set aside for a germination test. The target rate was 92%, compared with 89% last season."
+  },
+  {
+    "id": "minerals",
+    "kind": "result",
+    "text": "The mineral display begins with quartz and feldspar, followed by chalcedony, chrysoprase, and rhodochrosite. A separate tray contains small crystals of azurite and malachite beside a polished slice of labradorite. Look closely at the thin bands of colour in the agate and compare them with the broad patches of green in the serpentine."
+  },
+  {
+    "id": "formats",
+    "kind": "result",
+    "text": "Export the table as CSV and the diagram as SVG. Save a PNG preview beside the original and use UTF-8 for all text files. The index should list the MIME type, the size in bytes, and a short description for each entry. The PDF version includes a glossary of the terms DPI, RGB, and CMYK along with a note on colour profiles."
+  },
+  {
+    "id": "signals",
+    "kind": "result",
+    "text": "The receiver uses quadrature amplitude modulation and a low-pass filter. The ADC samples the signal at 48 kilohertz. A short FFT shows a narrow peak above the background noise. Compare the RMS level before and after filtering, then record the signal-to-noise ratio in decibels. Repeat the measurement with the same gain and a wider bandwidth."
+  },
+  {
+    "id": "story",
+    "kind": "prompt",
+    "min_seconds": 90,
+    "text": "Tell me a long original story about a migrating bird following a river from the hills to the sea. Spend at least three minutes describing the journey and the surprises along the way."
+  },
+  {
+    "id": "water",
+    "kind": "prompt",
+    "min_seconds": 90,
+    "text": "Give me a detailed three minute explanation of the water cycle. Follow a drop of water through clouds, soil, roots and rivers and explain what happens at every step."
+  },
+  {
+    "id": "museum",
+    "kind": "prompt",
+    "min_seconds": 120,
+    "text": "Imagine a museum of everyday objects. Give me a long guided tour lasting at least four minutes. Visit ten rooms in order and explain the history and purpose of a different object in each one."
+  }
+]
