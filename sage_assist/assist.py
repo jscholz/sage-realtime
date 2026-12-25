@@ -1084,9 +1084,9 @@ class Assist:
         request, _ = self.running.pop(cid)
         self.abandoned.add(cid)
         self.lines.append((None, "[backend request cancelled]"))
-        if self.on_cancel:
-            await self._hook("on_cancel", request)
         await self._send("sage.cancel", target=cid)  # The server neither waits for the result nor reports a timeout.
+        if self.on_cancel:  # After the server knows: a slow hook must not keep the call alive.
+            await self._hook("on_cancel", request)
 
     @staticmethod
     def _changed(original, change):
