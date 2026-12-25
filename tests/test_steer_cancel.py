@@ -9,7 +9,7 @@ from sage_assist.supervisor import SCHEMA, SUPERVISOR, STEER, consult_context
 
 ASK = "Find flights from Berlin to Lisbon on Thursday."
 CHANGE = "Actually, make it Friday."
-STEERED = "Make it Friday instead of Thursday."
+STEERED = "Find flights from Berlin to Lisbon on Friday."
 OTHER = "Find a hotel in Lisbon."
 OPEN = []  # Sessions whose agent never answers stay referenced until their loop ends and cancels them.
 
@@ -167,28 +167,23 @@ async def refused():
         cid = await c.asked()
         new = await c.say(CHANGE)
         assert c.cancelled == [c.requests[0]] and c.cancelled[0] is c.requests[0] and c.cancels() == [cid]
-        assert c.hands() == [("u1", ASK), (new, f"{ASK} {STEERED}")]
+        assert c.hands() == [("u1", ASK), (new, STEERED)]
         assert c.decisions()[1:] == [(new, "steer", "supervisor"), (new, "delegate", "steer_restart")]
         assert bool(c.of("assist.warning")) == (steer is broken) and (steer is not broken or c.of("assist.warning")[0]["hook"] == "on_steer")
         if steer is not broken:
             assert c.steered == [(c.requests[0], STEERED)]
         again = await c.call(new)
-        assert c.requests[1].query == f"{ASK} {STEERED}" and c.requests[1].utterance_id == new
+        assert c.requests[1].query == STEERED and c.requests[1].utterance_id == new
         # The old call's late answer is dropped. The new call's is the one answer.
         await c.answer(cid, "Three flights on Thursday.")
         assert not c.outputs() and not c.of("assist.result") and not c.a.abandoned
         await c.answer(again, "Two flights on Friday.")
         assert c.outputs() == [(again, dict(reply="Two flights on Friday."))] and not c.of("assist.error")
-    # A query that does not end a sentence gets a full stop before the change.
-    c = Call(("delegate", "Find flights to Lisbon"), ("steer", STEERED), steer=False)
-    await c.asked()
-    await c.say(CHANGE)
-    assert c.hands()[-1] == ("u2", "Find flights to Lisbon. " + STEERED)
     # Without on_cancel the restart is the same, minus the hook.
     c = Call(("delegate", ""), ("steer", STEERED), steer=False, hooks=("steer",))
     cid = await c.asked()
     await c.say(CHANGE)
-    assert c.cancels() == [cid] and not c.cancelled and c.hands()[-1] == ("u2", f"{ASK} {STEERED}")
+    assert c.cancels() == [cid] and not c.cancelled and c.hands()[-1] == ("u2", STEERED)
 
 
 async def cancelled():
@@ -247,8 +242,8 @@ async def race():
         assert not c.steered and not c.cancelled and not c.cancels() and not c.a.running
         assert c.outputs() == [(cid, dict(reply="Three flights."))]
         assert c.decisions()[-1] == (new, then, "call_finished")
-        # The change alone would mean nothing to the agent: it is asked with the request it changes.
-        assert c.hands() == [("u1", ASK)] + ([(new, f"{ASK} {STEERED}")] if kind == "steer" else [])
+        # The supervisor's query is the whole request with the change applied: it is asked as it is.
+        assert c.hands() == [("u1", ASK)] + ([(new, STEERED)] if kind == "steer" else [])
     # The call finishes while on_steer is refusing: its answer is out, so only the new request follows.
     c = Call(("delegate", ""), ("steer", STEERED))
 
@@ -261,7 +256,7 @@ async def race():
     await c.say(CHANGE)
     await settle()
     assert not c.cancelled and not c.cancels() and c.outputs() == [(cid, dict(reply="Three flights."))]
-    assert c.hands() == [("u1", ASK), ("u2", f"{ASK} {STEERED}")]
+    assert c.hands() == [("u1", ASK), ("u2", STEERED)]
 
 
 async def never_offered():

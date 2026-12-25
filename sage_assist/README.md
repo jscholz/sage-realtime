@@ -636,15 +636,16 @@ before any `request_wrapper`) and its prompt gains a passage
 (`prompts/steer.txt`) that offers two more decisions:
 
 * `steer`: the latest words change, narrow or add to the running request.
-  Assist logs `assist.decision` `steer` with `call_id` and `text` and calls
+  The supervisor rewrites the whole request with the change applied ("Find
+  flights from Berlin to Lisbon on Friday."); that is `text`. Assist logs
+  `assist.decision` `steer` with `call_id` and `text` and calls
   `on_steer(request, text)`. **Return true only if the single answer your
   agent callable returns for that `call_id` will reflect the change.** The
   new utterance then gets no hand-over of its own: the answer arrives
   through the running call. Return false if you cannot promise that.
   Assist then cancels the running call as below (calling `on_cancel` if
   given) and hands over a new request for the new utterance, whose query is
-  the original query followed by the change (`delegate`, reason
-  `steer_restart`). A hook that raises counts as false and logs
+  that rewritten request (`delegate`, reason `steer_restart`). A hook that raises counts as false and logs
   `assist.warning`.
 * `cancel`: clear intent to withdraw the running request, not a mere
   "stop", "thanks" or "wait". Assist logs `assist.decision` `cancel` with
@@ -663,8 +664,7 @@ steer, none after a cancel, and the new call's after a restart.
 The limits:
 
 * If the running call finishes while the supervisor is deciding, no hook is
-  called: `steer` becomes a `delegate` of the original request with the
-  change, and `cancel` becomes `leave` (both with reason `call_finished`).
+  called: `steer` becomes a `delegate` of the rewritten request, and `cancel` becomes `leave` (both with reason `call_finished`).
   A call that finishes while `on_steer` is still deciding and then refuses
   is not cancelled either: its answer is out, and the new request follows.
 * If the session was muted, made quiet, switched to a meeting or closed

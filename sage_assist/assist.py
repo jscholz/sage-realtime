@@ -1088,11 +1088,6 @@ class Assist:
         if self.on_cancel:  # After the server knows: a slow hook must not keep the call alive.
             await self._hook("on_cancel", request)
 
-    @staticmethod
-    def _changed(original, change):
-        stop = "" if original.rstrip().endswith((".", "!", "?")) else "."
-        return f"{original.rstrip()}{stop} {change}"
-
     async def _steer(self, turn, result):
         kind, text, cid = result.decision.decision, result.decision.query, result.running
         if self._closed or self.muted or self.quiet or self.speak != "always":
@@ -1103,7 +1098,7 @@ class Assist:
         if cid not in self.running:
             # The call finished while the supervisor was thinking: its answer is on its way and cannot change. A
             # change is asked afresh with the request it changes; a withdrawal has nothing left to withdraw.
-            late = (Decision("delegate", self._changed(result.original, text), result.decision.form) if kind == "steer"
+            late = (Decision("delegate", text, result.decision.form) if kind == "steer"
                     else Decision("delegate", result.text) if result.promised else Decision("leave"))
             return await self._execute(turn, replace(result, decision=late, reason="call_finished", running=None))
         request, original = self.running[cid]
@@ -1121,7 +1116,7 @@ class Assist:
             await self._abandon(cid)
         # The agent could not take the change: ask again, with the change, on behalf of the new utterance.
         turn.steered = False
-        turn.decision = Decision("delegate", self._changed(original, text), request.form)
+        turn.decision = Decision("delegate", text, request.form)
         self._decision(turn, "delegate", "steer_restart", turn.decision.query, call_id=cid)
         await self._handover(turn)
 
