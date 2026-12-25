@@ -24,6 +24,16 @@ class Decision:
     form: str = "short"
 
 
+def consult_context(latest: str, conversation=(), *, camera=False, quiet=False, attention=False, promised=None) -> dict:
+    """The note the supervisor reads. Built here only, so an offline evaluation sends what a session sends."""
+    context = dict(camera=camera, quiet=quiet, conversation=list(conversation), latest=latest)
+    if attention:
+        context["attention"] = True
+    if promised is not None:
+        context["promised"] = promised
+    return context
+
+
 async def consult(llm: Decider, context: dict, options: dict | None = None, *, strict=False, profile=None) -> Decision:
     try:
         context = dict(context, conversation=context.get("conversation", [])[-6:])
