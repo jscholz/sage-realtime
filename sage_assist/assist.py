@@ -53,6 +53,8 @@ class Turn:
     waiting_handover: str | None = None
     handled: set[str] = field(default_factory=set)
     handed_over: bool = False
+    personal: bool = False          # call: handed over on the transcript, whatever the voice says
+    echo: bool = False              # its only transcript was the agent's own speech
     pending_call: str | None = None
     handover_id: str | None = None
     early: asyncio.Task | None = None
@@ -726,9 +728,11 @@ class Assist:
             if not text:
                 turn.text = ""
                 self.log(dict(type="assist.dropped", utterance_id=uid, text=transcript.text, reason="self_speech"))
+                turn.echo = True  # The agent's own echo asked nothing: no promise made to it is honoured.
                 return
         if text == turn.text:
             return
+        turn.echo = False
         if not text or (self.voice_filter and turn.voice_ms is not None and not plausible_transcript(text, turn.voice_ms)):
             turn.text = ""
             self.log(dict(type="assist.dropped", utterance_id=uid, text=text, voice_ms=turn.voice_ms))
@@ -769,6 +773,15 @@ class Assist:
                 break
         else:
             self.lines.append((uid, "You: " + text))
+        if (self._unchecked_call and self.personal_handover and not self.quiet
+                and not turn.handed_over and not turn.dispatched
+                and personal_request(text, self.profile.abilities if self.profile else "")):
+            # The owner's own data: the voice model can only invent it, and a finished invention would
+            # cover a later hand-over. Ask the agent now, unconditionally, and skip the supervisor.
+            turn.personal, turn.asked = True, False
+            turn.decision = Decision("delegate", text)
+            self._decision(turn, "delegate", "personal-request", text)
+            await self._handover(turn)
         if self.auditor:
             # Freeze history once. A reply can arrive before its transcript.
             history = [line for key, line in self.lines if key not in (uid, ("reply", uid))]
@@ -894,9 +907,11 @@ class Assist:
         turn.asked = True
         turn.after = after
         condition = dict(unless_replied_after=after) if after else dict(unless_replied=True)
+        if turn.personal:
+            condition = {}  # No reply covers it, and it keeps the default lifetime.
         # A retry after a cut reply keeps the default lifetime. It must outlast
         # a reply to the next utterance, and nothing retries it on expiry.
-        if turn.uid != self.current and not cut:
+        if turn.uid != self.current and not cut and not turn.personal:
             condition["ttl_ms"] = 2000
         try:
             revision = turn.revision
@@ -921,7 +936,8 @@ class Assist:
         kind = self._classify(turn, reply)
         if kind == "fabrication-risk":
             self._schedule_check(turn, reply, kind)
-        elif not transcript and self.promises and not turn.asked and kind in ("promise", "decline-or-deflect"):
+        elif (not transcript and self.promises and not turn.asked and not turn.personal and not turn.echo
+              and kind in ("promise", "decline-or-deflect")):  # A personal request is already with the agent.
             self._separate(turn, self._promise(turn, reply))
 
     async def _promise(self, turn, reply):
@@ -930,7 +946,7 @@ class Assist:
             await self._consult(turn, turn.text or reply["text"], [], reply)
             return
         await asyncio.sleep(self.promise_delay)
-        if not self.muted and not turn.asked and turn.uid == self.current:
+        if not self.muted and not turn.asked and not turn.echo and turn.uid == self.current:
             await self._consult(turn, turn.text or reply["text"], [line for _, line in self.lines], reply)
 
     def _schedule_check(self, turn, reply, reason):

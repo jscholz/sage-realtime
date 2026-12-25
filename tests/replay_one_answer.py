@@ -118,6 +118,8 @@ async def replay(cls, modes, options, case, mix):
         while served < len(hands := link.of("sage.handover")):
             hand, first = hands[served], not served
             served += 1
+            if unconditional(hand) and status == "covered":
+                status = None  # No reply covers an unconditional command on the server.
             if status:
                 await receipt(hand, status)
             elif first and case.receipt == "expired":
@@ -297,6 +299,36 @@ def classify(before, after, case, strict=True):
     return counts
 
 
+def unconditional(command):
+    return command["type"] == "sage.handover" and not (command.get("unless_replied") or command.get("unless_replied_after"))
+
+
+def personal(after):
+    """A request about the user's own data goes to the agent on its transcript, once, whatever the voice says."""
+    new, actual, _ = after
+    counts = Counter()
+    # A switch to a meeting brings its checks back. A call has none.
+    assert not [e for e in actual if e.get("speak") == "always" and (
+        e["type"] == "assist.check_started" or e["type"] == "assist.command" and e["event"]["type"] == "sage.inject")]
+    for uid in dict.fromkeys(c["utterance_id"] for c in new if unconditional(c)):
+        mine = [e for e in actual if e.get("utterance_id") == uid or (
+            e["type"] == "assist.command" and e["event"].get("utterance_id") == uid)]
+        hands = [e for e in mine if e["type"] == "assist.command" and e["event"]["type"] == "sage.handover"]
+        decisions = [(e["decision"], e["reason"]) for e in mine if e["type"] == "assist.decision"
+                     and e["decision"] not in ("grant", "quiet", "resume", "check", "confirmed", "inject")]
+        first = next(i for i, e in enumerate(mine) if e.get("reason") == "personal-request")
+        assert mine[first - 1]["type"] == "assist.transcript" and mine[first - 1]["text"] == mine[first]["query"]
+        assert mine[first + 1] is hands[0] and hands[0]["speak"] == "always"
+        assert all(unconditional(e["event"]) and "ttl_ms" not in e["event"] for e in hands)
+        # Nothing but an expired command is sent again, and no reply covers it.
+        later = decisions[decisions.index(("delegate", "personal-request")) + 1:]
+        assert later == [("retry", "expired")] * (len(hands) - 1) and len(hands) <= 2, decisions
+        counts["personal_handover"] += 1
+    assert outputs(new).total() == len(outputs(new)) <= counts["personal_handover"] + sum(
+        c["type"] == "sage.handover" and not unconditional(c) for c in new)
+    return counts
+
+
 def neutral(logs):
     """What must not change: transcripts, grants, quiet and the decisions that are not about checks or coverage."""
     kept = []
@@ -333,6 +365,14 @@ async def main(ref):
             before = await replay(base, order, options, case, mix)
             after = await replay(Assist, order, options, case, Counter())
             counts["different"] += before != after
+            if expect != same and any(map(unconditional, after[0])):
+                # Check the hand-over itself, then every other class with the option off.
+                try:
+                    counts.update(personal(after))
+                except (AssertionError, ValueError, KeyError, IndexError, StopIteration):
+                    failures.append((name, i, "personal"))
+                    counts["unexpected"] += 1
+                after = await replay(Assist, order, dict(options, personal_handover=False), case, Counter())
             counts["missing_outputs"] += (outputs(before[0]) - outputs(after[0])).total()
             try:
                 if expect == same:
