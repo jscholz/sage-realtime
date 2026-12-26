@@ -26,6 +26,7 @@ from .wake import addressed, dismissed, follow_up, unfinished
 
 HISTORY = 256
 WAIT_SECONDS = 30
+PENDING = "pending:"  # in place of a call id: a hand-over that has not reached the agent yet
 READ_ON = "Read the next part aloud in exactly these words"
 JOIN_WAIT = 8  # Seconds a held hand-over waits for the transcript of the utterance that continues it.
 
@@ -1046,7 +1047,8 @@ class Assist:
 
     async def _consult(self, turn, text, lines, promised=None):
         cid = self._steerable(turn)
-        original = self.running[cid][1] if cid else ""
+        original = (self.running[cid][1] if cid in self.running
+                    else self.turns[cid.removeprefix(PENDING)].decision.query if cid else "")
         context = consult_context(text, lines, camera=self.camera, quiet=self.quiet, attention=self._attentive(turn),
                                   promised=promised["text"] if promised else None, running=original or None)
         reason = self._classify(turn, promised) if promised else "supervisor"
@@ -1069,8 +1071,25 @@ class Assist:
         order = list(self.turns)
         earlier = set(order[:order.index(turn.uid)]) if turn.uid in order else set()
         # A call without a known utterance (the voice asked by itself, or its utterance was evicted) counts as earlier.
-        return next((cid for cid, (request, _) in reversed(self.running.items())
-                     if request.utterance_id in earlier or request.utterance_id not in order), None)
+        cid = next((cid for cid, (request, _) in reversed(self.running.items())
+                    if request.utterance_id in earlier or request.utterance_id not in order), None)
+        # A hand-over that is on its way to the agent counts: "never mind" often comes within its first second.
+        sent = next((uid for uid in reversed(order) if uid in earlier and self._sent(self.turns[uid])), None)
+        return cid or (sent and PENDING + sent)
+
+    @staticmethod
+    def _sent(turn):
+        return turn.handed_over and turn.asked and not turn.dispatched and turn.decision is not None
+
+    async def _arrived(self, uid):
+        """The call that a hand-over became, once the agent has it. It takes about a second."""
+        for _ in range(30):
+            if cid := next((cid for cid, (request, _) in self.running.items() if request.utterance_id == uid), None):
+                return cid
+            if not self._sent(self.turns.get(uid) or Turn(uid, 0)) or self._closed:
+                break
+            await asyncio.sleep(.1)
+        return None
 
     async def _hook(self, name, *args):
         try:
@@ -1090,6 +1109,8 @@ class Assist:
 
     async def _steer(self, turn, result):
         kind, text, cid = result.decision.decision, result.decision.query, result.running
+        if cid.startswith(PENDING):
+            cid = await self._arrived(cid.removeprefix(PENDING)) or cid
         if self._closed or self.muted or self.quiet or self.speak != "always":
             # The session changed while the supervisor was thinking: as at any decision that comes too late.
             reason = "muted" if self.muted else "quiet" if self.quiet else "superseded"

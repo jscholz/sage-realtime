@@ -388,9 +388,43 @@ async def reading():
     assert len(c.link.of("sage.inject")) == 1 and not c.of("assist.read_stopped")
 
 
+async def on_its_way():
+    # "Never mind" within the first second: the hand-over is sent but the agent does not have it yet. The
+    # decisions are offered all the same and act on the call once it has arrived.
+    for kind, script in (("cancel", ("cancel", "")), ("steer", ("steer", STEERED))):
+        c = Call(("delegate", ""), script, steer=False)
+        await c.say(ASK)
+        assert c.hands() == [("u1", ASK)] and not c.a.running
+        c.llm.before = lambda c=c: c.call("u1")  # the call starts while the supervisor is deciding
+        new = await c.say("Never mind." if kind == "cancel" else CHANGE)
+        await settle()
+        assert offered(c.llm.requests[-1][0][0]["content"]) == ["steer", "cancel"]
+        assert json.loads(c.llm.requests[-1][0][1]["content"])["running"] == ASK
+        assert c.cancels() == ["call_u1"] and len(c.cancelled) == 1 and (new, kind, "supervisor") in c.decisions()
+        assert c.hands() == [("u1", ASK)] + ([(new, STEERED)] if kind == "steer" else [])
+    # The hand-over never becomes a call (the server dropped it): nothing to cancel, and no hook runs.
+    c = Call(("delegate", ""), ("cancel", ""))
+    await c.say(ASK)
+    hand, = c.link.of("sage.handover")
+
+    async def expire():
+        c.a.retries = 0
+        await c.a.handle(dict(type="sage.command", id=hand["event_id"], status="cancelled", utterance_id="u1"))
+
+    c.llm.before = expire
+    new = await c.say("Never mind.")
+    await settle()
+    assert not c.cancelled and not c.cancels() and c.decisions()[-1] == (new, "leave", "call_finished")
+    # Without hooks a hand-over on its way changes nothing either.
+    c = Call(("delegate", ""), ("leave", ""), hooks=())
+    await c.say(ASK)
+    await c.say("Never mind.")
+    assert c.llm.requests[-1][1] is SCHEMA and "running" not in c.llm.requests[-1][0][1]["content"]
+
+
 def test_steer_cancel():
     for scenario in (unchanged, steered, refused, cancelled, one_hook, race, never_offered, latest, revised, during_hook,
-                     switched, reading):
+                     switched, reading, on_its_way):
         asyncio.run(scenario())
 
 

@@ -663,6 +663,10 @@ steer, none after a cancel, and the new call's after a restart.
 
 The limits:
 
+* A hand-over that has been sent but has not reached the agent yet counts
+  as running: the decisions are offered, and Assist waits up to three
+  seconds for the call to start before it acts on one. If it never starts,
+  the decision is treated like one for a call that finished.
 * If the running call finishes while the supervisor is deciding, no hook is
   called: `steer` becomes a `delegate` of the rewritten request, and `cancel` becomes `leave` (both with reason `call_finished`).
   A call that finishes while `on_steer` is still deciding and then refuses
