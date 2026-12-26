@@ -47,8 +47,28 @@ uplink during the reply (10% of 40 ms blocks concealed, with room noise).
 Overall word error rate was 5.4 to 5.5% in all of these against 5.4% for the
 default on plain texts, and 11 to 15% against 13.7% on technical texts.
 
-No setting controls the pace today. A speech budget that follows the amount of
-text in each unit is the open piece of work; the benchmark is its yardstick.
+A speech budget that follows the amount of text was tried and rejected. On
+the branch `speech-pace` (not merged), each spoken unit got as many speech
+tokens as the reply's text so far was owed and had not yet had, at 1.5, 1.8
+and 2.1 tokens per character, between 8 and 34 per unit, in place of the fixed
+second. Word error rate by text pace, three repeats per case:
+
+| Text pace (characters per second) | Fixed second | 1.8 per character | 1.5 | 2.1 |
+|---|---|---|---|---|
+| Plain texts, 12 to 16.5 | 3.8% | 11.0% | 18.0% | 13.7% |
+| Plain texts, 9 to 12 | 3.7% | 18.0% | 30.6% | 18.4% |
+| Plain texts, under 9 | 14.1% | 19.7% | 81.0% | 23.2% |
+| Technical texts, 12 to 16.5 | 18.5% | 23.5% | n/a | 14.5% |
+| Technical texts, 9 to 12 | 11.5% | 22.8% | n/a | 25.7% |
+
+The speech-token model evidently depends on the one-second chunk it was
+trained with: cut to the length of the text, its speech gets worse, not
+better. In 434 recorded reply openings, where the model was free to end the
+first chunk early, it did so in 39% of them, often after a handful of tokens
+for ten or more characters, so its own "end" is no measure of the words
+either. No setting controls the pace today. What sets it is how much text
+the language model writes per second, which is where further work would
+have to look.
 
 ## Finding 2: very long unbroken speech turns into non-words
 
