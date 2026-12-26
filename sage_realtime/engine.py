@@ -558,7 +558,7 @@ class Session(SessionOperations):
             self.reply_text, self.reply_tokens = "", 0
         piece = self.thinker.decode_text([s.token_id for s in spoken])
         self.reply_text += piece
-        max_new = min_new = 26
+        max_new = min_new = self._pace(end_of_turn)
         flush = False
         if end_of_turn:
             min_new = 0
@@ -637,9 +637,21 @@ class Session(SessionOperations):
         tokens are one second; digits and symbols are said as whole words),
         but a stop to the rare case where the model never signals the end and
         would otherwise babble on."""
+        return int(2.3 * self._spoken_length()) + 15
+
+    def _spoken_length(self) -> int:
         text = self.reply_text
-        spoken_length = len(text) + 3 * sum(c.isdigit() for c in text) + 6 * sum(c in "£$€%" for c in text)
-        return int(2.3 * spoken_length) + 15
+        return len(text) + 3 * sum(c.isdigit() for c in text) + 6 * sum(c in "£$€%" for c in text)
+
+    def _pace(self, end_of_turn: bool) -> int:
+        """Speech samples for this unit. Fixed, the model stretches one or two words over a full second
+        when the text is slow and falls behind when it is fast (docs/model-limits.md, Finding 1). With
+        speech_tokens_per_char set, a unit gets what the reply's text so far is owed and has not had."""
+        rate = self.policy.speech_tokens_per_char
+        if not rate or end_of_turn:  # The closing chunk runs until the model says the words are done.
+            return 26
+        owed = rate * self._spoken_length() - self.reply_tokens
+        return int(min(max(owed, self.policy.speech_pace_min), self.policy.speech_pace_max)) + 1  # the last sample is dropped
 
     def _finish_tail(self, unit: Unit) -> None:
         while self.tail_open:

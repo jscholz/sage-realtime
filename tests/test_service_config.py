@@ -156,7 +156,7 @@ class ConfigTests(unittest.TestCase):
             assist=None, frontend_prompt=str(Path(__file__).resolve().parents[1] / "sage_realtime/prompts/frontend.txt"),
             sound_cache="float32", weights=None, checkpoint=None, sound=None, voice=None, voices={}, vad_model=None,
             bits=16, vision=True, tail="spread", store="runs", ttl_days=7, also_sweep=(), keep_frames=True,
-            unprompted_replies=False, speak_admitted=True, reply_min_speech_ms=250, reply_min_rms=.005, prime_silence_units=2, record_default=False, token=None, name="Sage Realtime", max_session_seconds=1800, idle_seconds=300,
+            unprompted_replies=False, speak_admitted=True, reply_min_speech_ms=250, reply_min_rms=.005, speech_tokens_per_char=0.0, speech_pace_min=8, speech_pace_max=34, prime_silence_units=2, record_default=False, token=None, name="Sage Realtime", max_session_seconds=1800, idle_seconds=300,
             max_pending_requests=4, queue_limit=16, history_limit=500, decision=None, context_window=(8000, 5000), frame_memory=30,
             assist_bias=3., assist_units=3, assist_after=1, assist_min_speech_ms=300, barge_in=True,
             batching=False, precision_switch=False, max_conversations=2, admit_busy_max=.9, admit_wait_max=.5,

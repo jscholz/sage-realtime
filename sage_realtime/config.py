@@ -49,6 +49,10 @@ class Policy(Settings):
     speak_admitted: bool = True
     reply_min_speech_ms: Number = 250
     reply_min_rms: Level = .005
+    # Experimental. Speech tokens owed per character of reply text; 0 keeps one fixed second of speech per unit.
+    speech_tokens_per_char: Annotated[float, Field(ge=0, le=5)] = 0.0
+    speech_pace_min: Annotated[int, Field(strict=True, ge=2, le=26)] = 8
+    speech_pace_max: Annotated[int, Field(strict=True, ge=26, le=60)] = 34
     prime_silence_units: Count = 2
     echo_guard_rms: Level = .015
     speaking_rms: Level = .002
