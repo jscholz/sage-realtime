@@ -164,6 +164,8 @@ class Rig:
         self.server = dialogue.Dialogue(session, clock=lambda: self.now)
         self.result = asyncio.get_running_loop().create_future()
         self.link, self.llm, self.cursor = Link(), Judge(decisions, speak), 0
+        # These scenarios script the voice's whole reply. Stopping it is tested in test_personal_silence.py.
+        options.setdefault("personal_interrupts", False)
         self.a = Assist(self.link, decider=self.llm, agent=self.agent, voice_filter=False,
                         clock=lambda: self.now, log=self.logs.append, **options)
 
@@ -182,7 +184,8 @@ class Rig:
                     unless_replied=cmd.get("unless_replied", False), after=cmd.get("unless_replied_after"))
             elif cmd["type"] == "sage.cancel":
                 status, events = self.server.cancel_target(cmd["target"])
-                assert status == "applied", status
+                # A reply can end in the second its cancellation was sent: the server then has nothing to stop.
+                assert status == "applied" or cmd["target"].startswith("item_"), status
             else:
                 assert cmd["type"] == "conversation.item.create", cmd
                 item = cmd["item"]

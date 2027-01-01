@@ -208,13 +208,13 @@ async def same_as_base():
             order = modes if i % 2 else modes[::-1]
             before = await replay.replay(base, order, options, case, Counter())
             # The base does not hold a request at a pause: compare with the continuation window off.
-            after = await replay.replay(Assist, order, dict(options, continuation_s=0), case, Counter())
+            after = await replay.replay(Assist, order, dict(options, continuation_s=0, personal_interrupts=False), case, Counter())
             assert before == after, (modes, options, i, case)
     # In a call, a request about the user's data is handed over on its transcript, once.
     # (Other delegations in a call now reach the agent too: see test_delegate_always.py.)
     changed = Counter()
     for case in cases:
-        after = await replay.replay(Assist, ("always",), {}, case, Counter())
+        after = await replay.replay(Assist, ("always",), dict(personal_interrupts=False), case, Counter())
         if replay.personal_requests(after):
             assert ASK in (case.question, case.follow), case
             changed.update(replay.personal(after))

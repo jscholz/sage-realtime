@@ -565,14 +565,14 @@ async def same_as_base():
             order = modes if i % 2 else modes[::-1]
             before = await replay.replay(base, order, options, case, Counter())
             # The base does not hold a request at a pause: compare with the continuation window off.
-            after = await replay.replay(Assist, order, dict(options, continuation_s=0), case, seen)
+            after = await replay.replay(Assist, order, dict(options, continuation_s=0, personal_interrupts=False), case, seen)
             assert before == after, (modes, options, i, case)
     assert seen["sage.handover"] and seen["conversation.item.create"] and not seen["compared"] and not seen["sage.cancel"]
     # A call is what differs. Every comparison there follows a completed reply, at most one per agent call
     # (replay() asserts both), and a call is withdrawn only on its verdict.
     seen = Counter()
     for case in cases:
-        sent, logs, _ = await replay.replay(Assist, ("always",), {}, case, seen)
+        sent, logs, _ = await replay.replay(Assist, ("always",), dict(personal_interrupts=False), case, seen)
         agreed = [e["call_id"] for e in logs if e.get("reason") == "backend_agrees"]
         assert agreed == [c["target"] for c in sent if c["type"] == "sage.cancel"], case
         assert not agreed or case.verdict == "CONFIRMED"

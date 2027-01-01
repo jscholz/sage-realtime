@@ -76,6 +76,9 @@ class Turn:
     audit_context: dict | None = None
     audited_reply: str | None = None
     speaking: bool = False
+    active: str | None = None       # the reply being spoken to this utterance
+    answered: bool = False          # the agent's answer for it has been returned
+    silenced: set[str] = field(default_factory=set)
     dispatched: bool = False
     injected: bool = False
     waiting_say: tuple[Decision, str | None] | None = None
@@ -188,6 +191,7 @@ class Assist:
                  supervisor_options: dict | None = None, check_options: dict | None = None,
                  continuation_s: float = 2.0, spoken_words: int = 90, long_spoken_words: int = 110,
                  long_parts: int = 6, truncated_note: str = "",
+                 personal_interrupts: bool = True,
                  rate: int = 24000, float32: bool = False, on_event=None, on_utterance=None,
                  clock: Callable[[], float] = monotonic, uuid_factory=uuid4, log: Callable[[dict], None] = lambda event: None):
         self.clock = clock
@@ -229,6 +233,7 @@ class Assist:
         self.promise_delay, self.continuation_s = promise_delay, continuation_s
         self._closed = False
         self.spoken_words, self.long_spoken_words, self.truncated_note = spoken_words, long_spoken_words, truncated_note
+        self.personal_interrupts = personal_interrupts
         self.long_parts, self.reading = long_parts, {}  # reading: the id a spoken part answers to -> what follows it
         self.supervisor_options, self.check_options = supervisor_options, check_options
         if self.names and isinstance(link, RealtimeLink) and link.settings.get("speak") != "never":
@@ -390,8 +395,21 @@ class Assist:
         if await self._repeats(turn, cid, text):
             return False
         form = turn.decision.form if turn.decision else "short"
+        turn.answered = True
         await self._output(cid, dict(reply=self._shape(cid, turn.uid, text, form)))
         return True
+
+    async def _silence(self, turn):
+        """Stop the voice's own reply to a request about the owner's data. The voice starts answering about
+        a second before the words are known, it can only invent, and the server hands nothing over while a
+        reply is being spoken: the agent would be asked only after the invention was heard in full."""
+        rid = turn.active
+        if (not rid or rid in turn.silenced or turn.answered or not self.personal_interrupts
+                or not self._unchecked_call or self.muted):
+            return
+        turn.silenced.add(rid)
+        self._decision(turn, "silenced", "personal-request", turn.text, reply_id=rid)
+        await self._send("sage.cancel", target=rid)
 
     def _shape(self, cid, uid, text, form="short", key=None, part=1):
         """What is said of an answer: a short answer in full, a long one up to a sentence end. The integrator
@@ -630,13 +648,20 @@ class Assist:
         elif kind == "sage.unit":
             self.second = event.get("input_seq")
             for admitted in event.get("admitted", ()):
+                if turn:
+                    turn.answered = True  # A result or an inject is what this utterance's next reply reads out.
                 if admitted.get("kind") == "result":
                     for pending in self.turns.values():
                         if pending.pending_call == admitted.get("id"):
                             pending.pending_call = None
+                            pending.answered = True
             self.quiet = event.get("quiet", self.quiet)
             if self.quiet:
                 self._attention_turn = None
+            if turn and event.get("action") == "speak" and event.get("reply_id"):
+                turn.active = event["reply_id"]
+                if turn.personal:
+                    await self._silence(turn)
             if cut and (target := self.turns.get(cut.utterance_id)):
                 target.voice_ms = cut.voice_ms
                 if self.transcriber:
@@ -705,6 +730,8 @@ class Assist:
                     self._attention_overlap = 2 if event.get("reason") == "interrupted" else 0
                 turn.partial = ""
                 turn.speaking = False
+                if turn.active == rid:
+                    turn.active = None
                 if reviewable(event):
                     self._drop_say(turn, "model_reply")
                     remember(turn.replies, rid, event)
@@ -889,6 +916,7 @@ class Assist:
             turn.personal, turn.asked = True, False
             turn.decision = decision = Decision("delegate", text)
             self._decision(turn, "delegate", "personal-request", text)
+            await self._silence(turn)
             await self._act(turn, Consultation(decision, "personal-request", text, None, None), decision)
         elif not turn.handed_over:
             turn.personal = False  # A held request revised into something else is the supervisor's again.
@@ -1346,6 +1374,8 @@ class Assist:
             return
         if wrapped and await self._repeats(turn, request.call_id, reply):
             return
+        if turn:
+            turn.answered = True  # From here a reply to this utterance is the answer being read.
         reply = self._shape(request.call_id, request.utterance_id, reply, request.form)
         self.observe_agent_answer(reply)
         await self._output(request.call_id, dict(reply=reply))

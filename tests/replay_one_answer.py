@@ -530,11 +530,11 @@ async def main(ref):
         for i, case in enumerate(cases):
             order = modes if i % 2 else modes[::-1]
             before = await replay(base, order, options, case, mix)
-            off = dict(options, continuation_s=0)
+            off = dict(options, continuation_s=0, personal_interrupts=False)
             after = await replay(Assist, order, off, case, Counter())
             for variant in (case, paused(case), paused(case, "")):
                 effects[pauses(await replay(Assist, order, off, variant, Counter()),
-                               await replay(Assist, order, options, variant, Counter()), variant, order,
+                               await replay(Assist, order, dict(options, personal_interrupts=False), variant, Counter()), variant, order,
                                bool(options.get("checks")))] += 1
             counts["different"] += before != after
             if expect != same and personal_requests(after):
