@@ -275,7 +275,7 @@ they finish. Commands with ids receive one or more `sage.command` events.
 
 | command | outcomes |
 |---|---|
-| `sage.handover {query, utterance_id?, unless_replied?, ttl_ms?}` | `queued` -> `applied` (+ `call_id` of the `ask_agent` it became) / `covered` (+ `reply_id`, reason `model_replied` or `model_delegated` with the model's own `call_id`) / `expired` (ttl, default 12000) / `cancelled` |
+| `sage.handover {query, utterance_id?, unless_replied?, ttl_ms?}` | `queued` -> `applied` (+ `call_id` of the `ask_agent` it became; in `always` calls a plain hand-over is applied in the next second even while the model is speaking, one with `unless_replied` or `unless_replied_after` waits for the reply to end) / `covered` (+ `reply_id`, reason `model_replied` or `model_delegated` with the model's own `call_id`) / `expired` (ttl, default 12000) / `cancelled` |
 | `sage.quiet {on}` | `applied` |
 | `sage.inject {query, content, status?, utterance_id?, expires_ms?, call_id?, correction_of?}` | `queued` -> `admitted` (the model took it; it usually speaks it next) / `expired` (reason `superseded`: a newer utterance than `utterance_id` began; or `timeout`) / `cancelled` |
 | `response.create {sage: {held_id?}}` (a grant) | `applied` / `rejected` reason `stale_held` (that offer expired, was dropped or was already granted) / `rejected` reason `not_needed` (speak is `always` or no offer matches) |
@@ -335,6 +335,14 @@ are never swallowed. Without `utterance_id` a hand-over is never covered.
 
 ## 4. Conditional hand-over, promises, quiet, reconnects
 
+- **During a reply**: in `always` calls a plain hand-over (no `unless_replied`,
+  no `unless_replied_after`) queued while the model is speaking is `applied`
+  in the next second, one per second: the `ask_agent` call goes out while the
+  reply continues, its `sage` carries no `reply_id`, and its result waits for
+  the end of the reply, then is admitted and spoken like any other. A
+  conditional hand-over waits for the reply to end, as does every hand-over
+  with `never` or `when_addressed`, while quiet or muted, or when the server
+  sets `handover_during_reply` to false; its `ttl_ms` must then outlast the reply.
 - `unless_replied: true` (with `utterance_id`): at the step where the hand-over
   would go out, if a reply **to that utterance** started, the server does not
   hand over and answers `covered` with that `reply_id` (and the text so far).

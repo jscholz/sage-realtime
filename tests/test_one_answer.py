@@ -12,6 +12,7 @@ from test_assist_v2 import ASK, CLAIM, reply
 from test_audit import Script, session, hear, tool
 from trace_harness import Second, Session, dialogue
 from sage_assist import Assist, Completion, Transcript
+from sage_realtime.config import Policy
 
 
 PLAIN = {"type", "event_id", "utterance_id", "query"}  # a hand-over that no reply covers, with the default lifetime
@@ -111,7 +112,7 @@ async def incident(words, age=3, onset_first=False, dispatched=False, ready=Fals
             now = start + min(2, age - .1)
             await a.transcript(Transcript("utt_1", QUESTION))
             await flush()
-            # The delegation is sent at once and waits on the server for the reply to end.
+            # The delegation is sent at once. The server asks the agent in its next second.
             assert len(link.of("sage.handover")) == 1 and not a.covered and not requests, logs
     now = start + age
     cut = await step("barge", user_speaking=onset_first)
@@ -156,12 +157,12 @@ async def incident(words, age=3, onset_first=False, dispatched=False, ready=Fals
 class Rig:
     """Assist wired to the server Dialogue. Commands keep their own time to live."""
 
-    def __init__(self, decisions=("delegate", "leave"), speak=True, **options):
+    def __init__(self, decisions=("delegate", "leave"), speak=True, policy=None, **options):
         self.now = 37.147
         self.steps, self.logs, self.requests, self.spoken, self.receipts = deque(), [], [], [], []
         session = BargeSession(SimpleNamespace(steps=self.steps, llm=None), "")
         session.voice_results = True
-        self.server = dialogue.Dialogue(session, clock=lambda: self.now)
+        self.server = dialogue.Dialogue(session, clock=lambda: self.now, **(dict(policy=policy) if policy else {}))
         self.result = asyncio.get_running_loop().create_future()
         self.link, self.llm, self.cursor = Link(), Judge(decisions, speak), 0
         self.a = Assist(self.link, decider=self.llm, agent=self.agent, voice_filter=False,
@@ -271,9 +272,29 @@ async def late_decisions():
         # A cut reply is nothing to compare the agent's answer with.
         assert r.decisions() == [("delegate", "supervisor"), ("leave", "supervisor")] and not r.llm.compared
 
-    # The model answers the new utterance for three seconds while the decision arrives.
-    # The hand-over must outlive that reply. Two seconds did not.
+    # The model answers the new utterance for three seconds while the decision arrives. The agent is asked
+    # in the next second, while the voice is still speaking, and its answer follows the reply.
     r = Rig()
+    new = await cut_reply(r, None)
+    await r.step("speak", "Sure, I")
+    await r.hear("utt_1")
+    hand, = r.link.of("sage.handover")
+    assert set(hand) == PLAIN and not r.requests and r.receipts == []
+    for _ in range(2):
+        await r.step("speak", " can")
+        assert len(r.requests) == 1 and r.receipts == ["applied"]
+    await r.step("speak", " do.", end_of_turn=True)
+    await r.hear(new, "I can try to do that.")
+    await r.step()
+    assert len(r.requests) == 1 and r.receipts == ["applied"]
+    await r.finish()
+    r.answered()
+    assert (new, "model", "completed", "Sure, I can can do.") in r.spoken
+    assert not r.llm.compared  # The completed reply answered another utterance.
+
+    # A server that does not hand over during a reply (handover_during_reply off): the hand-over waits
+    # there and must outlive that reply. Two seconds did not.
+    r = Rig(policy=Policy(handover_during_reply=False))
     new = await cut_reply(r, None)
     await r.step("speak", "Sure, I")
     await r.hear("utt_1")

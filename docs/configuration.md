@@ -123,6 +123,7 @@ except `result_playback_slack` which is in seconds.
 | dialogue.py | `tail_overlap_ms=400`, `tail_overlap_rms=.08` | Count sustained double talk overlapping a reported tail. |
 | dialogue.py | `playback_grace_s=.5`, `playback_lead_s=.2`, `result_playback_slack=.5` | Estimated playback end, initial buffering and result release. |
 | dialogue.py and server/app.py | `grant_ttl_s=8`, `held_ttl_s=20`, `wanted_ttl_s=12` | Unused grant, held offer and handover lifetimes. A handover may specify `ttl_ms`. |
+| dialogue.py | `handover_during_reply=true` | In `always` calls, apply a plain handover while the model is speaking; its result waits for the end of the reply. Conditional handovers wait for the reply. False makes every handover wait. |
 | dialogue.py and server/app.py | `max_pending_requests=4`, `call_timeout_s=120`, `result_authorization_s=60`, `correction_grant_s=60` | Pending calls, call deadline, authorized results and corrections. |
 | dialogue.py and server/app.py | `queue_limit=16`, `history_limit=500` | Queued work and remembered turn or command entries. Outstanding commands remain addressable. |
 | server/app.py | `assist_bias=3`, `assist_units=3`, `assist_after=1`, `assist_min_speech_ms=300` | Turn-taking bias, duration, onset and minimum speech. Session preset overrides bias. Direct engine calls retain zero bias and zero minimum speech. |

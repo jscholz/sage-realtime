@@ -19,6 +19,7 @@ from __future__ import annotations
 import time
 import uuid
 from dataclasses import dataclass
+from types import SimpleNamespace
 
 import numpy as np
 
@@ -624,6 +625,18 @@ class Dialogue:
             candidate = self.wanted[0]
             if candidate.id or allowed:  # direct requests need permission
                 asked = candidate
+        if (asked is None and not blocked and self.session.generating and self.policy.handover_during_reply
+                and self.permit == "always" and len(self.pending) < self.max_pending and not self.full()):
+            # The model cannot take a hand-over while it is speaking, and a reply can run for half a minute
+            # (1 Jan: 27 s about Paris; the hand-over expired twice and the agent was asked after it). A plain
+            # hand-over therefore starts the agent's work now. The model is not told: its result is admitted
+            # at the end of the reply like any other. One that yields to a reply still waits for that reply.
+            # An answer waiting for the end of this reply does not hold it back: the model is not asked anything.
+            # Calls only (speak "always"): with "never" or "when_addressed" a reply is a granted one, and a
+            # hand-over still waits for it to end, so a result's authorisation is decided exactly as before.
+            plain = next((w for w in self.wanted if w.id and not w.unless_replied and not w.after), None)
+            if plain:
+                self._request(SimpleNamespace(query=plain.query), None, now, out, plain)
         silent = self.mute or (not cancel and not asked and (self.quiet or not allowed) and not self.session.generating)
         options = {}
         if not allowed and results:

@@ -174,7 +174,8 @@ class ConfigTests(unittest.TestCase):
             near_cold_train_coherence=.70, near_train_rms=.002, aec_search_rms=.006,
             tail_closing_probability=.9, tail_overlap_probability=.98,
             tail_min_remaining_s=0., tail_min_clean=.02, tail_queued_s=.05, tail_overlap_ms=400,
-            tail_overlap_rms=.08, grant_ttl_s=8., held_ttl_s=20., wanted_ttl_s=12., call_timeout_s=120.,
+            tail_overlap_rms=.08, grant_ttl_s=8., held_ttl_s=20., wanted_ttl_s=12., handover_during_reply=True,
+            call_timeout_s=120.,
             result_authorization_s=60., correction_grant_s=60., result_playback_slack=.5,
             playback_grace_s=.5, playback_lead_s=.2))
         self.assertEqual(HostedConfig().model_dump(), dict(

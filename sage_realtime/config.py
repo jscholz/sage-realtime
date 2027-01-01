@@ -104,6 +104,7 @@ class Policy(Settings):
     grant_ttl_s: Level = 8.
     held_ttl_s: Level = 20.
     wanted_ttl_s: Level = Field(12., le=600)
+    handover_during_reply: bool = True
     call_timeout_s: Level = 120.
     result_authorization_s: Level = 60.
     correction_grant_s: Level = 60.

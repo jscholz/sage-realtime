@@ -11,6 +11,7 @@ from test_one_answer import PLAIN, Judge, Rig, cut_reply
 from test_personal_handover import DENTIST, INVENTED, Slow
 import replay_one_answer as replay
 from sage_assist import Assist, Completion
+from sage_realtime.config import Policy
 from sage_assist.supervisor import COMPARE, adds_to_reply, classify_reply, substantive
 
 BUTTONS = "What do these buttons do?"
@@ -333,9 +334,57 @@ async def expired():
     def failed(r):
         return [e["status"] for e in r.logs if e["type"] == "assist.handover_failed"]
 
-    # The verdict arrives at the start of a 31-second reply. The hand-over expires twice on the
-    # server and is sent a third time. The agent is asked once, and its answer follows the reply.
+    # The verdict arrives at the start of a 31-second reply. The agent is asked in the next second, while
+    # the voice is still speaking. Nothing expires, nothing is sent again, and the answer follows the reply.
     r = Rig(("delegate",))
+    await r.step(user_speaking=True, dt=0)
+    await r.step("speak", "Well,")
+    await r.hear("utt_1")
+    assert not r.requests
+    for _ in range(30):
+        await r.step("speak", " and")
+        assert len(r.requests) == 1 and r.receipts == ["applied"]
+    r.result.set_result("Paris.")  # the agent answers while the voice is still speaking
+    await r.flush()
+    await r.step("speak", " and")
+    assert [s[1] for s in r.spoken] == [] and len(r.link.of("conversation.item.create")) == 1
+    await r.step("speak", " done.", end_of_turn=True)
+    assert [s[1] for s in r.spoken] == ["model"]
+    await r.step("result", end_of_turn=True)
+    await r.step()
+    await r.finish()
+    r.answered()
+    assert len(hands(r)) == 1 and set(hands(r)[0]) == PLAIN and not failed(r)
+    assert r.receipts == ["applied"] and [s[1] for s in r.spoken] == ["model", "result"]
+    assert r.decisions() == [("delegate", "supervisor")]
+
+    # A late verdict for the previous utterance, during a 15-second reply to the next one.
+    r = Rig(("delegate", "leave"))
+    await r.step(user_speaking=True, dt=0)
+    await r.step("speak", "I'm ready when you are.", end_of_turn=True)
+    await r.step()
+    await r.step(user_speaking=True)
+    new = r.server.utterance_id
+    await r.step()
+    await r.step("speak", "So,")
+    await r.hear("utt_1")
+    for _ in range(14):
+        await r.step("speak", " and")
+        assert len(r.requests) == 1 and r.receipts == ["applied"]
+    await r.step("speak", " done.", end_of_turn=True)
+    await r.step()
+    await r.step()
+    await r.finish()
+    r.answered()
+    assert new != "utt_1" and [h["utterance_id"] for h in hands(r)] == ["utt_1"] and not failed(r)
+    assert [s[:2] for s in r.spoken] == [("utt_1", "model"), (new, "model"), ("utt_1", "result")]
+    assert len(r.llm.compared) == 1
+
+    # A server that does not hand over during a reply (handover_during_reply off) keeps the hand-over
+    # until the reply ends. It expires twice there and is sent a third time. The agent is asked once,
+    # and its answer follows the reply.
+    waits = Policy(handover_during_reply=False)
+    r = Rig(("delegate",), policy=waits)
     await r.step(user_speaking=True, dt=0)
     await r.step("speak", "Well,")
     await r.hear("utt_1")
@@ -351,8 +400,8 @@ async def expired():
     assert r.receipts == ["expired", "expired", "applied"] and [s[1] for s in r.spoken] == ["model", "result"]
     assert r.decisions() == [("delegate", "supervisor"), ("retry", "expired"), ("retry", "expired")]
 
-    # A late verdict for the previous utterance, during a 15-second reply to the next one.
-    r = Rig(("delegate", "leave"))
+    # The same server, a late verdict for the previous utterance during a 15-second reply to the next one.
+    r = Rig(("delegate", "leave"), policy=waits)
     await r.step(user_speaking=True, dt=0)
     await r.step("speak", "I'm ready when you are.", end_of_turn=True)
     await r.step()
@@ -374,7 +423,7 @@ async def expired():
     assert len(r.llm.compared) == 1
 
     # Three attempts, then it is given up.
-    r = Rig(("delegate",))
+    r = Rig(("delegate",), policy=waits)
     await r.step(user_speaking=True, dt=0)
     await r.step("speak", "Well,")
     await r.hear("utt_1")
