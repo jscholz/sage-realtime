@@ -186,6 +186,11 @@ class Rig:
                 status, events = self.server.cancel_target(cmd["target"])
                 # A reply can end in the second its cancellation was sent: the server then has nothing to stop.
                 assert status == "applied" or cmd["target"].startswith("item_"), status
+            elif cmd["type"] == "sage.inject" and cmd.get("call_id"):  # an answer after a stopped reply
+                status, events = self.server.enqueue_injection(
+                    cmd["event_id"], cmd["query"], cmd["content"], "ok", cmd.get("utterance_id"), self.now + 12,
+                    call=cmd["call_id"])
+                assert status == "queued", status
             else:
                 assert cmd["type"] == "conversation.item.create", cmd
                 item = cmd["item"]

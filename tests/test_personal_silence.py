@@ -58,7 +58,11 @@ async def scenarios():
     await a.handle(dict(type="response.function_call_arguments.done", name="ask_agent", call_id="c",
                         arguments='{"request": "dentist"}', sage=dict(utterance_id="u", origin="handover")))
     await settle()
-    assert len(asked) == 1 and len(of("conversation.item.create")) == 1
+    # After a stopped reply the answer comes as an instruction to say it from its first word, for that call.
+    (answer,), = [of("sage.inject")]
+    assert len(asked) == 1 and not of("conversation.item.create")
+    assert (answer["call_id"], answer["content"]) == ("c", "It is at half past two.") and "utterance_id" not in answer
+    assert "first word" in answer["query"]
     await a.handle(unit("u", "r3", "It is at half past two.", 14, admitted=[dict(kind="result", id="c")]))
     await a.handle(unit("u", "r3", "", 15))
     assert len(of("sage.cancel")) == 2
@@ -71,6 +75,16 @@ async def scenarios():
     assert len(of("sage.handover")) == 1 and not of("sage.cancel")
     await a.handle(unit("u", "r1", "Your", 7))
     assert [c["target"] for c in of("sage.cancel")] == ["r1"]
+    await a.aclose()
+
+    # Nothing was stopped: the answer is returned as the call's result, as always.
+    a, of, silenced, asked = await session()
+    await a.transcript(Transcript("u", ASK))
+    await settle()
+    await a.handle(dict(type="response.function_call_arguments.done", name="ask_agent", call_id="c",
+                        arguments='{"request": "dentist"}', sage=dict(utterance_id="u", origin="handover")))
+    await settle()
+    assert len(of("conversation.item.create")) == 1 and not of("sage.inject") and not of("sage.cancel")
     await a.aclose()
 
     # Not for a request that is not about the owner's data, not when switched off, not while muted, not in a meeting.
@@ -108,8 +122,9 @@ async def with_server():
     await r.step()
     assert [q.utterance_id for q in r.requests] == ["utt_1"] and r.receipts[-1] == "applied"
     await r.finish()
-    assert r.spoken == [("utt_1", "result", "completed", "Paris.")], r.spoken
+    assert r.spoken == [("utt_1", "inject", "completed", "Paris.")], r.spoken
     assert len(r.link.of("sage.cancel")) == 1 and len(r.link.of("sage.handover")) == 1 and not r.llm.checks
+    assert len(r.link.of("sage.inject")) == 1 and not r.link.of("conversation.item.create") and not r.server.pending
 
 
 def test_personal_silence():

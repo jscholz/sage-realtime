@@ -27,6 +27,7 @@ from .wake import addressed, dismissed, follow_up, unfinished
 HISTORY = 256
 WAIT_SECONDS = 30
 PENDING = "pending:"  # in place of a call id: a hand-over that has not reached the agent yet
+RESTART = "Disregard what you began to say. Say this answer from its first word, in exactly these words"
 READ_ON = "Read the next part aloud in exactly these words"
 JOIN_WAIT = 8  # Seconds a held hand-over waits for the transcript of the utterance that continues it.
 
@@ -395,9 +396,24 @@ class Assist:
         if await self._repeats(turn, cid, text):
             return False
         form = turn.decision.form if turn.decision else "short"
-        turn.answered = True
-        await self._output(cid, dict(reply=self._shape(cid, turn.uid, text, form)))
+        await self._return(turn, cid, turn.uid, text, form)
         return True
+
+    async def _return(self, turn, cid, uid, text, form):
+        """Hand the agent's answer to the voice to be spoken. After a reply of the voice's own was stopped, the
+        model's last words are half a sentence, and it has been heard to finish that sentence instead of
+        reading the answer ("…is at 3" / "p.m. on Thursday."). The answer then comes with an instruction to
+        begin it from its first word."""
+        if turn:
+            turn.answered = True  # From here a reply to this utterance is the answer being read.
+        if turn and turn.silenced:
+            event_id = self.uuid_factory().hex
+            spoken = self._shape(cid, uid, text, form, event_id)
+            await self._send("sage.inject", event_id=event_id, call_id=cid, query=RESTART, content=spoken)
+        else:
+            spoken = self._shape(cid, uid, text, form)
+            await self._output(cid, dict(reply=spoken))
+        return spoken
 
     async def _silence(self, turn):
         """Stop the voice's own reply to a request about the owner's data. The voice starts answering about
@@ -1374,11 +1390,7 @@ class Assist:
             return
         if wrapped and await self._repeats(turn, request.call_id, reply):
             return
-        if turn:
-            turn.answered = True  # From here a reply to this utterance is the answer being read.
-        reply = self._shape(request.call_id, request.utterance_id, reply, request.form)
-        self.observe_agent_answer(reply)
-        await self._output(request.call_id, dict(reply=reply))
+        self.observe_agent_answer(await self._return(turn, request.call_id, request.utterance_id, reply, request.form))
 
     async def _output(self, cid, output):
         item = wire.output_item(cid, output)

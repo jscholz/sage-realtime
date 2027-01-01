@@ -472,8 +472,14 @@ for any further reply the voice starts before the agent's answer is back
 (decision `silenced`, reason `personal-request`, with the `reply_id`). The
 listener hears the first word or two cut off, then the agent's answer. The
 agent is asked two seconds after the transcript instead of after the
-invention. Set `personal_interrupts=False` to let the voice finish. Not in
-meetings, and not while muted.
+invention. After a stopped reply the model's last words are half a sentence,
+and it has been heard to finish that sentence instead of reading the answer
+("…is at 3", then "p.m. on Thursday."). So the answer to such a request is
+not returned as the call's function output but as `sage.inject` with the
+`call_id` and an instruction to say it from its first word; the reply that
+reads it has source `inject`, and `assist.result` keeps the `call_id`. Set
+`personal_interrupts=False` to let the voice finish. Not in meetings, and
+not while muted.
 
 Accepted consequences in default calls:
 
