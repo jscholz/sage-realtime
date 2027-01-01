@@ -15,7 +15,7 @@ from .agent import Agent, Request, answer
 from .decider import Decider
 from .link import RealtimeLink, SageLink
 from .playback import valid_playback, wire_playback
-from .self_speech import SelfSpeechFilter
+from .self_speech import SelfSpeechFilter, _word
 from .shaping import shape, wants_reading
 from .profile import DEFAULT_USER_NAME, Profile
 from .supervisor import (CHECK, HANDOFF, STEERING, Decision, adds_to_reply, check_question, check_verdict, classify_reply, consult,
@@ -236,6 +236,7 @@ class Assist:
         self._closed = False
         self.spoken_words, self.long_spoken_words, self.truncated_note = spoken_words, long_spoken_words, truncated_note
         self.personal_interrupts = personal_interrupts
+        self.cut = deque(maxlen=4)  # (second, utterance, words) of replies this session stopped
         self.long_parts, self.reading = long_parts, {}  # reading: the id a spoken part answers to -> what follows it
         self.supervisor_options, self.check_options = supervisor_options, check_options
         if self.names and isinstance(link, RealtimeLink) and link.settings.get("speak") != "never":
@@ -417,6 +418,17 @@ class Assist:
             spoken = self._shape(cid, uid, text, form)
             await self._output(cid, dict(reply=spoken))
         return spoken
+
+    def _cut_echo(self, turn, text):
+        """Whether an utterance is only words of a reply stopped in the seconds before it began."""
+        heard = [w for w in (_word(t) for t in text.split()) if w]
+        for second, owner, words in self.cut:
+            if owner == turn.uid or not heard or not -2 <= turn.start - second <= 4:
+                continue
+            rest = iter(words)
+            if all(word in rest for word in heard):  # in order, gaps allowed
+                return True
+        return False
 
     async def _silence(self, turn):
         """Stop the voice's own reply to a request about the owner's data. The voice starts answering about
@@ -754,6 +766,8 @@ class Assist:
                 if turn.active == rid:
                     turn.active = None
                     turn.ended.set()
+                if rid in turn.silenced and event["text"].strip():
+                    self.cut.append((self.second or 0, uid, [_word(w) for w in event["text"].split()]))
                 if reviewable(event):
                     self._drop_say(turn, "model_reply")
                     remember(turn.replies, rid, event)
@@ -882,6 +896,14 @@ class Assist:
                 self.log(dict(type="assist.dropped", utterance_id=uid, text=transcript.text, reason="self_speech"))
                 turn.echo = True  # The agent's own echo asked nothing: no promise made to it is honoured.
                 return
+        if text and self._cut_echo(turn, text):
+            # The first words of a reply we stopped come back through a loudspeaker a moment later ("What time
+            # should I come in" was heard as the listener asking "What time?", and answered a second time). The
+            # general filter does not judge lines this short.
+            turn.text = ""
+            self.log(dict(type="assist.dropped", utterance_id=uid, text=transcript.text, reason="self_speech"))
+            turn.echo = True
+            return
         if turn.joined or turn.prefix + text == turn.text:
             return
         turn.steered = False  # New words are judged anew.

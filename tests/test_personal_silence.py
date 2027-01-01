@@ -87,6 +87,25 @@ async def scenarios():
     assert len(of("conversation.item.create")) == 1 and not of("sage.inject") and not of("sage.cancel")
     await a.aclose()
 
+    # The stopped words come back through a loudspeaker and are heard as a short utterance: it asks nothing.
+    a, of, silenced, asked = await session()
+    await a.handle(unit("u", "r1", "What time should I come in", 5))
+    await a.transcript(Transcript("u", ASK))
+    await settle()
+    await a.handle(done("u", "r1", "What time should I come in", "cancelled"))
+    for uid, words, echo in (("v", "What time?", True), ("w", "Should I come", True), ("x", "What about Friday?", False)):
+        await a.handle(dict(type="sage.utterance", utterance_id=uid, started_seq=7, ended_seq=8))
+        await a.transcript(Transcript(uid, words))
+        await settle()
+        assert a.turns[uid].echo == echo and bool(a.turns[uid].text) != echo, uid
+    assert len(of("sage.handover")) == 1  # "What about Friday?" went to the supervisor, which left it
+    # Later the same words are the listener's own.
+    await a.handle(dict(type="sage.utterance", utterance_id="y", started_seq=20, ended_seq=21))
+    await a.transcript(Transcript("y", "What time?"))
+    await settle()
+    assert not a.turns["y"].echo and a.turns["y"].text == "What time?"
+    await a.aclose()
+
     # Not for a request that is not about the owner's data, not when switched off, not while muted, not in a meeting.
     a, of, silenced, asked = await session(supervisor=False)
     await a.handle(unit("u", "r1", "Paris", 5))
