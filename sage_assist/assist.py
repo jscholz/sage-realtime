@@ -27,6 +27,7 @@ from .wake import addressed, dismissed, follow_up, unfinished
 HISTORY = 256
 WAIT_SECONDS = 30
 PENDING = "pending:"  # in place of a call id: a hand-over that has not reached the agent yet
+RESTART = "Disregard what you began to say. Say this answer from its first word, in exactly these words"
 READ_ON = "Read the next part aloud in exactly these words"
 JOIN_WAIT = 8  # Seconds a held hand-over waits for the transcript of the utterance that continues it.
 
@@ -78,6 +79,8 @@ class Turn:
     speaking: bool = False
     active: str | None = None       # the reply being spoken to this utterance
     ended: asyncio.Event | None = None  # set when that reply is over
+    answered: bool = False          # the agent's answer for it has been returned
+    silenced: set[str] = field(default_factory=set)
     dispatched: bool = False
     injected: bool = False
     waiting_say: tuple[Decision, str | None] | None = None
@@ -190,6 +193,7 @@ class Assist:
                  supervisor_options: dict | None = None, check_options: dict | None = None,
                  continuation_s: float = 2.0, spoken_words: int = 90, long_spoken_words: int = 110,
                  long_parts: int = 6, truncated_note: str = "",
+                 personal_interrupts: bool = True,
                  rate: int = 24000, float32: bool = False, on_event=None, on_utterance=None,
                  clock: Callable[[], float] = monotonic, uuid_factory=uuid4, log: Callable[[dict], None] = lambda event: None):
         self.clock = clock
@@ -231,6 +235,7 @@ class Assist:
         self.promise_delay, self.continuation_s = promise_delay, continuation_s
         self._closed = False
         self.spoken_words, self.long_spoken_words, self.truncated_note = spoken_words, long_spoken_words, truncated_note
+        self.personal_interrupts = personal_interrupts
         self.long_parts, self.reading = long_parts, {}  # reading: the id a spoken part answers to -> what follows it
         self.supervisor_options, self.check_options = supervisor_options, check_options
         if self.names and isinstance(link, RealtimeLink) and link.settings.get("speak") != "never":
@@ -392,8 +397,38 @@ class Assist:
         if await self._repeats(turn, cid, text):
             return False
         form = turn.decision.form if turn.decision else "short"
-        await self._output(cid, dict(reply=self._shape(cid, turn.uid, text, form)))
+        await self._return(turn, cid, turn.uid, text, form)
         return True
+
+    async def _return(self, turn, cid, uid, text, form):
+        """Hand the agent's answer to the voice to be spoken. After a reply of the voice's own was stopped, the
+        model's last words are half a sentence, and it has been heard to finish that sentence instead of
+        reading the answer ("…is at 3" / "p.m. on Thursday."). The answer then comes with an instruction to
+        begin it from its first word."""
+        if turn:
+            turn.answered = True  # From here a reply to this utterance is the answer being read.
+        if turn and turn.silenced:
+            event_id = self.uuid_factory().hex
+            spoken = self._shape(cid, uid, text, form, event_id)
+            await self._send("sage.inject", event_id=event_id, call_id=cid, query=RESTART, content=spoken)
+            if turn.pending_call == cid:
+                turn.pending_call = None  # This call's answer is no result the server will admit under its id.
+        else:
+            spoken = self._shape(cid, uid, text, form)
+            await self._output(cid, dict(reply=spoken))
+        return spoken
+
+    async def _silence(self, turn):
+        """Stop the voice's own reply to a request about the owner's data. The voice starts answering about
+        a second before the words are known, it can only invent, and the server hands nothing over while a
+        reply is being spoken: the agent would be asked only after the invention was heard in full."""
+        rid = turn.active
+        if (not rid or rid in turn.silenced or turn.answered or not self.personal_interrupts
+                or not self._unchecked_call or self.muted):
+            return
+        turn.silenced.add(rid)
+        self._decision(turn, "silenced", "personal-request", turn.text, reply_id=rid)
+        await self._send("sage.cancel", target=rid)
 
     def _shape(self, cid, uid, text, form="short", key=None, part=1):
         """What is said of an answer: a short answer in full, a long one up to a sentence end. The integrator
@@ -636,12 +671,15 @@ class Assist:
                     for pending in self.turns.values():
                         if pending.pending_call == admitted.get("id"):
                             pending.pending_call = None
+                            pending.answered = True
             self.quiet = event.get("quiet", self.quiet)
             if self.quiet:
                 self._attention_turn = None
             if turn and event.get("action") == "speak" and event.get("reply_id"):
                 if turn.active != event["reply_id"]:
                     turn.active, turn.ended = event["reply_id"], asyncio.Event()
+                if turn.personal:
+                    await self._silence(turn)
             elif turn and turn.active and event.get("action") != "speak":
                 turn.active = None  # The voice is listening again: whatever it was saying is over.
                 turn.ended.set()
@@ -900,6 +938,7 @@ class Assist:
             turn.personal, turn.asked = True, False
             turn.decision = decision = Decision("delegate", text)
             self._decision(turn, "delegate", "personal-request", text)
+            await self._silence(turn)
             await self._act(turn, Consultation(decision, "personal-request", text, None, None), decision)
         elif not turn.handed_over:
             turn.personal = False  # A held request revised into something else is the supervisor's again.
@@ -1365,9 +1404,7 @@ class Assist:
             return
         if wrapped and await self._repeats(turn, request.call_id, reply):
             return
-        reply = self._shape(request.call_id, request.utterance_id, reply, request.form)
-        self.observe_agent_answer(reply)
-        await self._output(request.call_id, dict(reply=reply))
+        self.observe_agent_answer(await self._return(turn, request.call_id, request.utterance_id, reply, request.form))
 
     async def _output(self, cid, output):
         item = wire.output_item(cid, output)

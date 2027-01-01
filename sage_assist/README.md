@@ -466,6 +466,25 @@ backend's. Set `personal_handover=False` to turn the early hand-over off,
 together with the meeting hand-over at the grant. The supervisor then
 decides about these requests like any other.
 
+The voice usually starts to answer about a second before the words of the
+question are known, and the server hands nothing over while a reply is being
+spoken. Left alone, the listener hears an invented answer in full, the agent
+is asked only after it, and the true answer follows as a correction. So for
+these requests Assist also stops the voice's own reply: with the hand-over
+it sends `sage.cancel` for the reply being spoken to that utterance, and
+for any further reply the voice starts before the agent's answer is back
+(decision `silenced`, reason `personal-request`, with the `reply_id`). The
+listener hears the first word or two cut off, then the agent's answer. The
+agent is asked two seconds after the transcript instead of after the
+invention. After a stopped reply the model's last words are half a sentence,
+and it has been heard to finish that sentence instead of reading the answer
+("…is at 3", then "p.m. on Thursday."). So the answer to such a request is
+not returned as the call's function output but as `sage.inject` with the
+`call_id` and an instruction to say it from its first word; the reply that
+reads it has source `inject`, and `assist.result` keeps the `call_id`. Set
+`personal_interrupts=False` to let the voice finish. Not in meetings, and
+not while muted.
+
 Accepted consequences in default calls:
 
 * Every supervisor delegation costs a backend call, even when the voice
