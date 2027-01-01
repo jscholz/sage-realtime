@@ -76,6 +76,8 @@ class Turn:
     audit_context: dict | None = None
     audited_reply: str | None = None
     speaking: bool = False
+    active: str | None = None       # the reply being spoken to this utterance
+    ended: asyncio.Event | None = None  # set when that reply is over
     dispatched: bool = False
     injected: bool = False
     waiting_say: tuple[Decision, str | None] | None = None
@@ -637,6 +639,12 @@ class Assist:
             self.quiet = event.get("quiet", self.quiet)
             if self.quiet:
                 self._attention_turn = None
+            if turn and event.get("action") == "speak" and event.get("reply_id"):
+                if turn.active != event["reply_id"]:
+                    turn.active, turn.ended = event["reply_id"], asyncio.Event()
+            elif turn and turn.active and event.get("action") != "speak":
+                turn.active = None  # The voice is listening again: whatever it was saying is over.
+                turn.ended.set()
             if cut and (target := self.turns.get(cut.utterance_id)):
                 target.voice_ms = cut.voice_ms
                 if self.transcriber:
@@ -705,6 +713,9 @@ class Assist:
                     self._attention_overlap = 2 if event.get("reason") == "interrupted" else 0
                 turn.partial = ""
                 turn.speaking = False
+                if turn.active == rid:
+                    turn.active = None
+                    turn.ended.set()
                 if reviewable(event):
                     self._drop_say(turn, "model_reply")
                     remember(turn.replies, rid, event)
@@ -1303,6 +1314,14 @@ class Assist:
 
     async def _repeats(self, turn, cid, reply):
         """In a call, withdraw an answer to our hand-over that the voice has already given."""
+        if turn.active and self._unchecked_call:
+            # The agent can be done while the voice is still answering the same words (the server asks it at
+            # once, also during a reply). The server would keep the result until that reply ends anyway; only
+            # then is there a complete reply to compare it with.
+            try:
+                await asyncio.wait_for(turn.ended.wait(), 90)
+            except asyncio.TimeoutError:
+                pass
         said = self._said(turn)
         if not (said and self.decider and self._unchecked_call) or self.muted:
             return False  # Nothing to compare: the result is not delayed.

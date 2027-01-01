@@ -390,6 +390,10 @@ utterance that completed (not cut replies, results or injects):
 * False: the result is not sent. Assist abandons the call with
   `sage.cancel {target: call_id}`, so the server stops waiting for it, and
   logs decision `confirmed` with reason `backend_agrees` and the `call_id`.
+* The server asks the agent at once, also while the voice is speaking, so
+  the agent can be done before the voice is. Assist keeps such an answer
+  until the reply to that utterance has ended (at most 90 seconds) and
+  compares it then: there is nothing complete to compare with before.
 * No decider, an error, a timeout or anything but a JSON object
   with `speak: false`: the answer is spoken. Two answers are better than a
   lost one.

@@ -335,7 +335,8 @@ async def expired():
         return [e["status"] for e in r.logs if e["type"] == "assist.handover_failed"]
 
     # The verdict arrives at the start of a 31-second reply. The agent is asked in the next second, while
-    # the voice is still speaking. Nothing expires, nothing is sent again, and the answer follows the reply.
+    # the voice is still speaking. Nothing expires, nothing is sent again. The agent's answer is kept until
+    # the reply has ended, compared with it once, and then follows it.
     r = Rig(("delegate",))
     await r.step(user_speaking=True, dt=0)
     await r.step("speak", "Well,")
@@ -347,9 +348,10 @@ async def expired():
     r.result.set_result("Paris.")  # the agent answers while the voice is still speaking
     await r.flush()
     await r.step("speak", " and")
-    assert [s[1] for s in r.spoken] == [] and len(r.link.of("conversation.item.create")) == 1
+    assert [s[1] for s in r.spoken] == [] and not r.link.of("conversation.item.create") and not r.llm.compared
     await r.step("speak", " done.", end_of_turn=True)
-    assert [s[1] for s in r.spoken] == ["model"]
+    assert [s[1] for s in r.spoken] == ["model"] and len(r.link.of("conversation.item.create")) == 1
+    assert len(r.llm.compared) == 1 and r.llm.compared[0]["voice"].endswith("done.")
     await r.step("result", end_of_turn=True)
     await r.step()
     await r.finish()
@@ -357,6 +359,24 @@ async def expired():
     assert len(hands(r)) == 1 and set(hands(r)[0]) == PLAIN and not failed(r)
     assert r.receipts == ["applied"] and [s[1] for s in r.spoken] == ["model", "result"]
     assert r.decisions() == [("delegate", "supervisor")]
+
+    # The same, but the agent's answer adds nothing to what the voice is saying: it is withdrawn when the reply
+    # has ended, not spoken after it (an answer compared mid-reply would find nothing complete to compare with).
+    r = Rig(("delegate",), False)
+    await r.step(user_speaking=True, dt=0)
+    await r.step("speak", "The capital of France")
+    await r.hear("utt_1")
+    await r.step("speak", " is")
+    assert len(r.requests) == 1
+    r.result.set_result("Paris.")
+    await r.flush()
+    await r.step("speak", " Paris,")
+    assert not r.llm.compared and not r.link.of("sage.cancel") and not r.link.of("conversation.item.create")
+    await r.step("speak", " of course.", end_of_turn=True)
+    await r.step()
+    await r.step()
+    assert len(r.llm.compared) == 1 and [c["target"] for c in r.link.of("sage.cancel")] == [r.requests[0].call_id]
+    assert not r.link.of("conversation.item.create") and [s[1] for s in r.spoken] == ["model"]
 
     # A late verdict for the previous utterance, during a 15-second reply to the next one.
     r = Rig(("delegate", "leave"))
